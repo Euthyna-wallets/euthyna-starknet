@@ -20,6 +20,7 @@ pub mod errors {
     pub const BAD_DOMAIN: felt252 = 'BAD_DOMAIN';
     pub const BAD_PAYLOAD: felt252 = 'BAD_PAYLOAD';
     pub const ALREADY_REQUESTED: felt252 = 'ALREADY_REQUESTED';
+    pub const NOT_SHARED_GATE: felt252 = 'NOT_SHARED_GATE';
 }
 
 /// Max ed25519 message size forwarded to the NEAR arm (Solana packet limit).
@@ -40,6 +41,12 @@ pub trait IVaultHub<T> {
     fn request_signature(ref self: T, path_id: felt252, domain: u64, payload: ByteArray);
     /// Called by a registered gate after a proven agent authorization (secp256k1, 32-byte hash).
     fn request_gate_signature(ref self: T, path_id: felt252, payload_hash: u256);
+    /// The shared role gate this hub deployed (batched, bundler-proven role requests).
+    fn get_shared_gate(self: @T) -> ContractAddress;
+    /// Called by the shared gate only, for a role of `vault` proven in a batch.
+    fn request_shared_signature(
+        ref self: T, vault: ContractAddress, path_id: felt252, payload_hash: u256,
+    );
 }
 
 /// Hash bound in the event: the 32-byte hash itself for secp256k1, keccak256 of the message for
@@ -82,6 +89,7 @@ pub mod VaultHub {
         vaults: Map<ContractAddress, bool>,
         gates: Map<ContractAddress, ContractAddress>,
         requested: Map<(ContractAddress, felt252, u64, u256), bool>,
+        shared_gate: ContractAddress,
     }
 
     #[event]
@@ -116,9 +124,23 @@ pub mod VaultHub {
         pub payload_hash: u256,
     }
 
+    /// Deploys the shared role gate (address fixed by the hub address and the gate class).
     #[constructor]
-    fn constructor(ref self: ContractState, vault_class_hash: ClassHash) {
+    fn constructor(
+        ref self: ContractState,
+        vault_class_hash: ClassHash,
+        shared_gate_class_hash: ClassHash,
+        proof_validity_blocks: u64,
+        fact_registry: ContractAddress,
+    ) {
         self.vault_class_hash.write(vault_class_hash);
+        let mut calldata = array![];
+        get_contract_address().serialize(ref calldata);
+        proof_validity_blocks.serialize(ref calldata);
+        fact_registry.serialize(ref calldata);
+        let (gate, _) = deploy_syscall(shared_gate_class_hash, 0, calldata.span(), false)
+            .unwrap_syscall();
+        self.shared_gate.write(gate);
     }
 
     #[abi(embed_v0)]
@@ -181,6 +203,18 @@ pub mod VaultHub {
             let vault = get_caller_address();
             assert(self.vaults.read(vault), errors::NOT_A_VAULT);
             self.emit_request(vault, path_id, domain, payload_hash(domain, @payload));
+        }
+
+        fn get_shared_gate(self: @ContractState) -> ContractAddress {
+            self.shared_gate.read()
+        }
+
+        fn request_shared_signature(
+            ref self: ContractState, vault: ContractAddress, path_id: felt252, payload_hash: u256,
+        ) {
+            assert(get_caller_address() == self.shared_gate.read(), errors::NOT_SHARED_GATE);
+            assert(self.vaults.read(vault), errors::NOT_A_VAULT);
+            self.emit_request(vault, path_id, DOMAIN_SECP256K1, payload_hash);
         }
 
         fn request_gate_signature(ref self: ContractState, path_id: felt252, payload_hash: u256) {

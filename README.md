@@ -22,11 +22,11 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Suite | Command | Toolchain | Result |
 |---|---|---|---|
-| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 78 / 78 |
+| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 87 / 87 |
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 12 / 12 |
-| Client offline | `cd client && npm test` | Node 22 | 15 / 15 |
+| Client offline | `cd client && npm test` | Node 22 | 22 / 22 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints | 4 / 4 |
 
 Live runs on public test networks (2026-12-05):
@@ -78,6 +78,22 @@ Live runs on public test networks (2026-12-05):
   commit with `-C target-cpu=native` (`--features stwo_proving`, cairo-lang 0.14.3a3 in a venv).
   Sepolia 0.14.4 only accepts proofs of its virtual OS program: use the PRIVACY-0.14.4-RC.3 commit
   (`91dd392c`, Cairo 2.22 classes). It needs an RPC v0.10 endpoint and more than 8 GB of memory.
+
+- Bundled role payments (`SharedGate`, `client/relayer/bundler.mjs`, `client/scripts/bundler_live.mjs`):
+  hub v3 `0x0724abd5…4287` deploys the shared gate `0x0133e348…e665` for every vault; a vault
+  registered 20 roles in one action (1.38 STRK). Real STARK proofs, one `publish_batch` per batch:
+
+  | Payments per proof | L2 gas of the publication | per payment |
+  |---|---|---|
+  | 1 | 78.2 M | 78.2 M |
+  | 2 | 80.2 M | 40.1 M |
+  | 3 | 82.2 M | 27.4 M |
+  | 5 | 86.2 M | 17.2 M |
+
+  About 76.2 M fixed per publication + 2.0 M per payment. A batch of 5 proved in 649 s on 2 vCPU
+  with swap; larger batches need a machine with more memory, and must be proved within the gate's
+  proof validity (450 blocks, ~13 min on Sepolia today). The NEAR arm for hub v3 is not deployed yet
+  (3.5 NEAR of storage).
 
 Not yet run live: `PrivateRoleAccount` on Sepolia (declaring it costs ~16 STRK; declares cost
 ~135k L2 gas per Sierra felt) and a real STARK proof of the gate / accounts (StarkWare's

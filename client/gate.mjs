@@ -114,3 +114,50 @@ export function authorizeCalldata({ chainId, gate, agentId, tx, policy, budget, 
     ],
   };
 }
+
+// ------------------------------------------------------------------ shared gate (bundled roles)
+
+export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V1");
+export const AUTHORIZE_BATCH_SELECTOR = BigInt(hash.getSelectorFromName("authorize_batch"));
+
+/** A role request, signed by the role's key (agent or employee); sent to the bundler only. */
+export function roleRequest({ chainId, gate, roleId, tx, policy, note, newSalt, stateBlocks = [], roleKey }) {
+  const payloadHash = ethSigningHash(tx);
+  const sig = ec.starkCurve.sign(`0x${agentRequestHash({ chainId, gate, agentId: roleId, payloadHash }).toString(16)}`, roleKey);
+  return { roleId: BigInt(roleId), tx, policy, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s, payloadHash };
+}
+
+const encodeRoleRequest = (q) => [
+  q.roleId,
+  ...encodeTx(q.tx),
+  ...encodePolicy(q.policy),
+  BigInt(q.note?.windowStart ?? 0n), ...u256(q.note?.spent ?? 0n), BigInt(q.note?.salt ?? 0n), BigInt(q.newSalt ?? 0n),
+  ...span(q.stateBlocks, (b) => u256(b)),
+  BigInt(q.r),
+  BigInt(q.s),
+];
+
+/** Calldata of the virtual `__execute__`: one call to `authorize_batch(Span<RoleRequest>)`. */
+export function authorizeBatchExecuteCalldata(gate, requests) {
+  const calldata = [BigInt(requests.length), ...requests.flatMap(encodeRoleRequest)];
+  return [1n, BigInt(gate), AUTHORIZE_BATCH_SELECTOR, BigInt(calldata.length), ...calldata];
+}
+
+/** Entries of a batch L2->L1 message payload [class_hash, TAG, n, 9 felts per entry]. */
+export function decodeBatchMessage(payload) {
+  const felts = payload.map(BigInt);
+  if (felts[1] !== BATCH_TAG) throw new Error("not a batch message");
+  const n = Number(felts[2]);
+  const entries = [];
+  for (let i = 0; i < n; i++) {
+    const [roleId, vault, pathId, policyCommitment, budgetEpoch, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + 9 * i, 12 + 9 * i);
+    entries.push({ roleId, vault, pathId, policyCommitment, budgetEpoch, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
+  }
+  return entries;
+}
+
+/** Calldata of `publish_batch(Span<BatchEntry>)`. */
+export const publishBatchCalldata = (entries) => [
+  BigInt(entries.length),
+  ...entries.flatMap((e) => [e.roleId, e.vault, e.pathId, e.policyCommitment, e.budgetEpoch, ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
+];

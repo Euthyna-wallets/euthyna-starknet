@@ -94,7 +94,12 @@ fn setup() -> Setup {
     let (hub, _) = declare("VaultHub")
         .unwrap()
         .contract_class()
-        .deploy(@array![(*vault_class.class_hash).into()])
+        .deploy(
+            @array![
+                (*vault_class.class_hash).into(),
+                (*declare("SharedGate").unwrap().contract_class().class_hash).into(), 450, 0,
+            ],
+        )
         .unwrap();
     let bob: Secp256k1CurveKeyPair = KeyPairTrait::from_secret_key(0xb0b_u256);
     let bob_address = public_key_point_to_eth_address(bob.public_key);

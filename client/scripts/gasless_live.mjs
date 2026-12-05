@@ -111,7 +111,7 @@ if (cmd === "deploy") {
   const account = new Account({ provider, address: deployer.address, signer: deployer.private_key });
   const latest = await provider.getBlockWithTxHashes("latest");
   const price = (BigInt(latest.l2_gas_price.price_in_fri) * 105n) / 100n;
-  const bounds = (l2) => ({ resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: l2, max_price_per_unit: price }, l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 400_000_000n } } });
+  const bounds = (l2) => ({ resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: l2, max_price_per_unit: price }, l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 2_000_000_000n } } });
   const { contract, casm } = artifact("EuthynaVault");
   const declared = await account.declareIfNot({ contract, casm, compiledClassHash: hash.computeCompiledClassHashBlake(casm) }, bounds(BigInt(contract.sierra_program.length) * 150_000n));
   if (declared.transaction_hash) await provider.waitForTransaction(declared.transaction_hash);

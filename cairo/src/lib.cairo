@@ -12,6 +12,8 @@
 //!   wallets on other chains, Starknet calls and owner approvals of private accounts.
 //! - `webauthn`: passkey (secp256r1) signatures over a challenge, for owners and guardians.
 //! - `vault_hub`: vault factory, gate registry, single source of NEAR signature requests.
+//! - `shared_gate`: one gate for every vault's roles, proven and published in batches by a
+//!   bundler (the relayer).
 //! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
 pub mod eth_tx;
 pub mod fact_registry;
@@ -20,6 +22,7 @@ pub mod policy;
 pub mod pool_types;
 pub mod private_role_account;
 pub mod role_gate;
+pub mod shared_gate;
 pub mod testing;
 pub mod vault;
 pub mod vault_hub;

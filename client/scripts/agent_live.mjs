@@ -112,7 +112,7 @@ if (cmd === "pay") {
   const MASK = (1n << 128n) - 1n;
   const { transaction_hash } = await submitter.execute(
     { contractAddress: state.gate, entrypoint: "publish", calldata: [agentId, payloadHash & MASK, payloadHash >> 128n, nullifier, newNote].map((x) => num.toHex(x)) },
-    { tip: 0n, proof, proofFacts, resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: BigInt(process.env.PUBLISH_GAS ?? 200_000_000), max_price_per_unit: price }, l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 400_000_000n } } },
+    { tip: 0n, proof, proofFacts, resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: BigInt(process.env.PUBLISH_GAS ?? 200_000_000), max_price_per_unit: price }, l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 2_000_000_000n } } },
   );
   const receipt = await sn.waitForTransaction(transaction_hash);
   console.log(`2. publish ${transaction_hash}: ${receipt.execution_status}, fee ${Number(BigInt(receipt.actual_fee.amount)) / 1e18} STRK, resources ${JSON.stringify(receipt.execution_resources)}`);
