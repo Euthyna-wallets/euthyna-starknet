@@ -1,0 +1,171 @@
+// Euthyna relayer: the only component that pays gas (Starknet, NEAR, destination chains).
+// Owners and agents only sign messages; the relayer cannot do anything they did not sign:
+// - Starknet: it submits signed proposals / approvals and executes approved actions (the vault
+//   checks every signature and the threshold);
+// - NEAR: it relays `SignRequested` events to the keyless signer arm (the MPC network verifies the
+//   event on Starknet before signing);
+// - destination chains: it assembles the signed transaction and broadcasts it.
+// Adapters (Starknet, NEAR, EVM) are injected so the logic is tested offline.
+import { hash } from "starknet";
+import { keccak256, recoverAddress, serializeTransaction } from "viem";
+import { buildSignPayload } from "../payload.mjs";
+import * as v from "../vault.mjs";
+
+const PROPOSED = BigInt(hash.getSelectorFromName("Proposed"));
+const SIGN_REQUESTED = BigInt(hash.getSelectorFromName("SignRequested"));
+const hex = (x) => `0x${BigInt(x).toString(16)}`;
+
+/** JSON (strings) -> vault action with bigints. */
+export function parseAction(json) {
+  const [[name, value]] = Object.entries(json);
+  const big = (x) => BigInt(x);
+  switch (name) {
+    case "SignForeign":
+      return { SignForeign: { pathId: big(value.pathId), domain: big(value.domain), payload: String(value.payload).replace(/^0x/, "") } };
+    case "Call":
+      return { Call: value.map((c) => ({ to: big(c.to), selector: big(c.selector), calldata: c.calldata.map(big) })) };
+    case "ApproveHash":
+      return { ApproveHash: { account: big(value.account), hash: big(value.hash) } };
+    case "AddOwner":
+    case "RemoveOwner":
+    case "AddGuardian":
+    case "RemoveGuardian":
+      return { [name]: v.owner(value.kind, value.id) };
+    default:
+      return { [name]: big(value) };
+  }
+}
+
+export const parseEvmTx = (json) =>
+  JSON.parse(typeof json === "string" ? json : JSON.stringify(json), (k, val) =>
+    ["maxPriorityFeePerGas", "maxFeePerGas", "gas", "value"].includes(k) ? BigInt(val) : val,
+  );
+
+export const evmTxHash = (tx) => BigInt(keccak256(serializeTransaction({ type: "eip1559", accessList: [], ...tx })));
+
+export const requestKey = ({ vault, pathId, domain, payloadHash }) =>
+  [vault, pathId, domain, payloadHash].map((x) => BigInt(x).toString(16)).join(":");
+
+export class Relayer {
+  /**
+   * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock } , rpcUrl }
+   * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallets(vault, pathId) -> { evm, solana } }
+   * @param evm { broadcast(chainId, rawTx) -> txHash | null } (null: no RPC for that chain)
+   */
+  constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {} }) {
+    Object.assign(this, { starknet, near, evm, hub: BigInt(hub), buildPayload, log });
+    this.pending = new Map(); // requestKey -> { foreign, resolve }
+    this.done = new Map(); // requestKey -> result
+    this.cursor = null;
+  }
+
+  /** Signed proposal (gasless owner) or, without signature, a proposal by the relayer account
+   *  itself (only when the relayer is an owner, e.g. on test networks). */
+  async propose({ vault, action, signer, signature }) {
+    const actionHash = v.actionHash(action);
+    const calls = signer
+      ? [{ contractAddress: vault, entrypoint: "propose_with_signature", calldata: [actionHash, ...v.approveWithSignatureCalldata({ id: 0, signer, signature }).slice(1)] }]
+      : [{ contractAddress: vault, entrypoint: "propose", calldata: [actionHash] }];
+    const { transactionHash, receipt } = await this.starknet.invoke(calls);
+    const event = receipt.events.find((e) => BigInt(e.from_address) === BigInt(vault) && BigInt(e.keys[0]) === PROPOSED);
+    if (!event) throw new Error("no Proposed event");
+    return { transactionHash, id: BigInt(event.keys[1]), actionHash };
+  }
+
+  async approve({ vault, id, signer, signature }) {
+    const { transactionHash } = await this.starknet.invoke([
+      { contractAddress: vault, entrypoint: "approve_with_signature", calldata: v.approveWithSignatureCalldata({ id, signer, signature }) },
+    ]);
+    return { transactionHash };
+  }
+
+  /** Executes an approved proposal. For `SignForeign`, `foreign` carries what is signed
+   *  (`{ evmTx }` or `{ solanaMessage }`); the relayer checks it is exactly the payload the owners
+   *  approved, gets the MPC signature and returns (and broadcasts) the signed transaction. */
+  async execute({ vault, id, action, foreign }) {
+    let expected = null;
+    if (action.SignForeign) {
+      const { pathId, domain, payload } = action.SignForeign;
+      expected = { vault, pathId, domain, payloadHash: v.requestPayloadHash(domain, payload) };
+      this.checkForeign(expected, foreign);
+    }
+    const { transactionHash } = await this.starknet.invoke([
+      { contractAddress: vault, entrypoint: "execute", calldata: v.executeCalldata(id, action) },
+    ]);
+    if (!expected) return { transactionHash };
+    const signed = await this.fulfill({ ...expected, foreign }, transactionHash);
+    return { transactionHash, ...signed };
+  }
+
+  checkForeign({ domain, payloadHash }, foreign) {
+    if (BigInt(domain) === v.DOMAIN_SECP256K1) {
+      if (!foreign?.evmTx) throw new Error("evmTx required for a secp256k1 request");
+      if (evmTxHash(foreign.evmTx) !== BigInt(payloadHash)) throw new Error("evmTx does not match the approved hash");
+    } else {
+      if (!foreign?.solanaMessage) throw new Error("solanaMessage required for an ed25519 request");
+      if (v.requestPayloadHash(1, foreign.solanaMessage) !== BigInt(payloadHash)) throw new Error("message does not match the approved hash");
+    }
+  }
+
+  /** Agent requests (role gate `publish`): the agent registers what it wants signed, the watcher
+   *  fulfills it when the hub emits the matching `SignRequested`. */
+  expect({ vault, pathId, domain = 0n, foreign }) {
+    const payloadHash = BigInt(domain) === 0n ? evmTxHash(foreign.evmTx) : v.requestPayloadHash(1, foreign.solanaMessage);
+    const request = { vault, pathId, domain, payloadHash };
+    const key = requestKey(request);
+    this.pending.set(key, { ...request, foreign });
+    return { key, payloadHash };
+  }
+
+  /** One polling round over `SignRequested` events of the hub. */
+  async poll() {
+    const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED)]], fromBlock: this.cursor });
+    for (const event of events) {
+      const [pathId, domain, low, high] = event.data.map(BigInt);
+      const request = { vault: BigInt(event.keys[1]), pathId, domain, payloadHash: (high << 128n) | low };
+      const key = requestKey(request);
+      const pending = this.pending.get(key);
+      if (!pending || this.done.has(key)) continue;
+      try {
+        await this.fulfill(pending, event.transaction_hash);
+      } catch (e) {
+        this.log(`request ${key} failed: ${e.message}`);
+      }
+    }
+    if (lastBlock !== undefined) this.cursor = lastBlock + 1;
+  }
+
+  async fulfill(request, starknetTxHash) {
+    const key = requestKey(request);
+    if (this.done.has(key)) return this.done.get(key);
+    const { payload } = await this.buildPayload({
+      rpcUrl: this.starknet.rpcUrl,
+      txHash: starknetTxHash,
+      match: (e) =>
+        BigInt(e.from_address) === this.hub &&
+        BigInt(e.keys[0]) === SIGN_REQUESTED &&
+        requestKey({ vault: e.keys[1], pathId: e.data[0], domain: e.data[1], payloadHash: (BigInt(e.data[3]) << 128n) | BigInt(e.data[2]) }) === key,
+    });
+    const isEvm = BigInt(request.domain) === v.DOMAIN_SECP256K1;
+    const message = isEvm ? null : Buffer.from(request.foreign.solanaMessage).toString("hex");
+    const sig = await this.near.sign(payload, message);
+    const wallets = await this.near.wallets(request.vault, request.pathId);
+    let result;
+    if (isEvm) {
+      const signature = { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id };
+      const signer = await recoverAddress({ hash: v.hex32(request.payloadHash), signature });
+      if (signer.toLowerCase() !== wallets.evm.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallets.evm}`);
+      const tx = request.foreign.evmTx;
+      const raw = serializeTransaction({ type: "eip1559", accessList: [], ...tx }, signature);
+      // Broadcast failures (unfunded wallet, nonce...) do not lose the signature: it is returned.
+      const broadcast = await this.evm.broadcast(tx.chainId, raw).catch((e) => ({ error: String(e.details ?? e.shortMessage ?? e.message).slice(0, 200) }));
+      result = { chain: `eip155:${tx.chainId}`, wallet: wallets.evm, signedTransaction: raw, broadcast };
+    } else {
+      result = { chain: "solana", wallet: wallets.solana, signature: Buffer.from(sig.signature).toString("hex") };
+    }
+    this.done.set(key, result);
+    this.pending.delete(key);
+    this.log(`signed ${key} -> ${result.wallet}`);
+    return result;
+  }
+}

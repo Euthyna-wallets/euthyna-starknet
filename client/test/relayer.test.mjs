@@ -1,0 +1,148 @@
+// Relayer logic with mocked Starknet / NEAR / EVM adapters. The "MPC" signs with a local key, so
+// signature assembly and the vault-wallet check run for real.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { hash, shortString } from "starknet";
+import { privateKeyToAccount, sign as viemSign } from "viem/accounts";
+import { Relayer, evmTxHash, parseAction } from "../relayer/core.mjs";
+import { createServer } from "../relayer/server.mjs";
+import * as v from "../vault.mjs";
+
+const HUB = 0x4a5bn;
+const VAULT = 0x7a017n;
+const PATH = BigInt(shortString.encodeShortString("evm/ops"));
+const PROPOSED = hash.getSelectorFromName("Proposed");
+const SIGN_REQUESTED = hash.getSelectorFromName("SignRequested");
+const MPC_KEY = `0x${"42".repeat(32)}`;
+const mpcWallet = privateKeyToAccount(MPC_KEY).address;
+const tx = { chainId: 84532, nonce: 3, to: "0x2222222222222222222222222222222222222222", value: 1000n, data: "0x", gas: 21000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n };
+const split = (x) => [BigInt(x) & ((1n << 128n) - 1n), BigInt(x) >> 128n];
+
+function mocks() {
+  const calls = [];
+  const broadcasts = [];
+  const signRequests = [];
+  let events = [];
+  const starknet = {
+    rpcUrl: "mock",
+    async invoke(c) {
+      calls.push(...c);
+      const evts = [];
+      for (const call of c) {
+        if (call.entrypoint.startsWith("propose")) evts.push({ from_address: `0x${VAULT.toString(16)}`, keys: [PROPOSED, "0x7"], data: [] });
+      }
+      return { transactionHash: `0x${calls.length}`, receipt: { events: evts } };
+    },
+    async events() {
+      const out = events;
+      events = [];
+      return { events: out, lastBlock: 10 };
+    },
+  };
+  const near = {
+    async sign(payload, message) {
+      signRequests.push({ payload, message });
+      const s = await viemSign({ hash: v.hex32(payload.hash), privateKey: MPC_KEY });
+      return { big_r: { affine_point: `02${s.r.slice(2)}` }, s: { scalar: s.s.slice(2) }, recovery_id: Number(s.yParity) };
+    },
+    async wallets() {
+      return { evm: mpcWallet, solana: "So1ana" };
+    },
+  };
+  const evm = { async broadcast(chainId, raw) { broadcasts.push({ chainId, raw }); return "0xbroadcast"; } };
+  // The payload builder is mocked: it hands the requested hash to the fake MPC.
+  const buildPayload = async ({ match }) => {
+    const event = lastEvent;
+    assert.ok(match(event), "event must match the request");
+    return { payload: { hash: (BigInt(event.data[3]) << 128n) | BigInt(event.data[2]) } };
+  };
+  let lastEvent;
+  const emit = (request) => {
+    lastEvent = { from_address: `0x${HUB.toString(16)}`, keys: [SIGN_REQUESTED, `0x${request.vault.toString(16)}`], data: [request.pathId, request.domain, ...split(request.payloadHash)].map((x) => `0x${BigInt(x).toString(16)}`), transaction_hash: "0xabc" };
+    events.push(lastEvent);
+    return lastEvent;
+  };
+  const relayer = new Relayer({ starknet, near, evm, hub: HUB, buildPayload });
+  return { relayer, calls, broadcasts, signRequests, emit, starknet, near };
+}
+
+test("gasless proposal: the relayer submits the owner's signature", async () => {
+  const { relayer, calls } = mocks();
+  const action = { SignForeign: { pathId: PATH, domain: 0n, payload: v.hex32(evmTxHash(tx)).slice(2) } };
+  const signer = v.owner(v.OWNER_ETHEREUM, "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A");
+  const out = await relayer.propose({ vault: VAULT, action, signer, signature: [1n, 2n, 3n, 4n, 0n] });
+  assert.equal(out.id, 7n);
+  assert.equal(calls[0].entrypoint, "propose_with_signature");
+  assert.deepEqual(calls[0].calldata, [v.actionHash(action), 1n, BigInt(signer.id), 5n, 1n, 2n, 3n, 4n, 0n]);
+});
+
+test("execute SignForeign: checks the tx, signs through NEAR, assembles and broadcasts", async () => {
+  const { relayer, calls, broadcasts, emit } = mocks();
+  const payloadHash = evmTxHash(tx);
+  const action = { SignForeign: { pathId: PATH, domain: 0n, payload: v.hex32(payloadHash).slice(2) } };
+  emit({ vault: VAULT, pathId: PATH, domain: 0n, payloadHash });
+  const out = await relayer.execute({ vault: VAULT, id: 7n, action, foreign: { evmTx: tx } });
+  assert.equal(calls[0].entrypoint, "execute");
+  assert.equal(out.wallet, mpcWallet);
+  assert.equal(out.broadcast, "0xbroadcast");
+  assert.equal(broadcasts[0].chainId, 84532);
+});
+
+test("execute refuses a transaction other than the one the owners approved", async () => {
+  const { relayer, calls } = mocks();
+  const action = { SignForeign: { pathId: PATH, domain: 0n, payload: v.hex32(evmTxHash(tx)).slice(2) } };
+  await assert.rejects(relayer.execute({ vault: VAULT, id: 7n, action, foreign: { evmTx: { ...tx, value: 999_999n } } }), /does not match/);
+  assert.equal(calls.length, 0, "nothing sent to Starknet");
+});
+
+test("agent request: fulfilled by the watcher when the hub emits it, once", async () => {
+  const { relayer, emit, signRequests } = mocks();
+  const { key, payloadHash } = relayer.expect({ vault: VAULT, pathId: PATH, foreign: { evmTx: tx } });
+  await relayer.poll(); // nothing yet
+  assert.equal(signRequests.length, 0);
+  emit({ vault: VAULT, pathId: PATH, domain: 0n, payloadHash });
+  await relayer.poll();
+  assert.equal(relayer.done.get(key).wallet, mpcWallet);
+  emit({ vault: VAULT, pathId: PATH, domain: 0n, payloadHash });
+  await relayer.poll();
+  assert.equal(signRequests.length, 1, "no second signature");
+});
+
+test("watcher ignores requests of other vaults and unknown requests", async () => {
+  const { relayer, emit, signRequests } = mocks();
+  const { payloadHash } = relayer.expect({ vault: VAULT, pathId: PATH, foreign: { evmTx: tx } });
+  emit({ vault: 0x999n, pathId: PATH, domain: 0n, payloadHash });
+  emit({ vault: VAULT, pathId: PATH, domain: 0n, payloadHash: 123n });
+  await relayer.poll();
+  assert.equal(signRequests.length, 0);
+});
+
+test("HTTP API: propose, execute and request status", async () => {
+  const { relayer, emit } = mocks();
+  const server = createServer({ relayer, adapters: {} }).listen(0);
+  const port = server.address().port;
+  const post = (p, body) =>
+    new Promise((resolve) => {
+      const req = http.request({ port, path: p, method: "POST", headers: { "Content-Type": "application/json" } }, (res) => {
+        let d = "";
+        res.on("data", (c) => (d += c));
+        res.on("end", () => resolve({ code: res.statusCode, body: JSON.parse(d) }));
+      });
+      req.end(JSON.stringify(body));
+    });
+  const jsonTx = { ...tx, value: tx.value.toString(), gas: "21000", maxFeePerGas: "2000000000", maxPriorityFeePerGas: "1000000000" };
+  const payloadHash = evmTxHash(tx);
+  const action = { SignForeign: { pathId: `0x${PATH.toString(16)}`, domain: "0", payload: v.hex32(payloadHash) } };
+  const proposed = await post("/v1/propose", { vault: `0x${VAULT.toString(16)}`, action });
+  assert.equal(proposed.code, 200);
+  assert.equal(BigInt(proposed.body.id), 7n);
+  emit({ vault: VAULT, pathId: PATH, domain: 0n, payloadHash });
+  const executed = await post("/v1/execute", { vault: `0x${VAULT.toString(16)}`, id: "7", action, foreign: { evmTx: jsonTx } });
+  assert.equal(executed.code, 200, JSON.stringify(executed.body));
+  assert.equal(executed.body.wallet, mpcWallet);
+  const bad = await post("/v1/execute", { vault: "0x1", id: "7", action, foreign: { evmTx: { ...jsonTx, value: "1" } } });
+  assert.equal(bad.code, 400);
+  server.close();
+  assert.deepEqual(parseAction({ SetThreshold: "2" }), { SetThreshold: 2n });
+});

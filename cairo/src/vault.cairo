@@ -32,6 +32,7 @@ pub const APPROVAL_TAG: felt252 = 'EUTHYNA_VAULT_APPROVAL_V1';
 pub const ACTION_TAG: felt252 = 'EUTHYNA_VAULT_ACTION_V1';
 pub const RECOVERY_TAG: felt252 = 'EUTHYNA_VAULT_RECOVERY_V1';
 pub const OWNERS_TAG: felt252 = 'EUTHYNA_VAULT_OWNERS_V1';
+pub const PROPOSE_TAG: felt252 = 'EUTHYNA_VAULT_PROPOSE_V1';
 
 pub mod errors {
     pub const NOT_OWNER: felt252 = 'NOT_OWNER';
@@ -128,6 +129,12 @@ pub trait IEuthynaVault<T> {
     fn is_hash_approved(self: @T, account: ContractAddress, hash: felt252) -> bool;
     fn approval_digest(self: @T, id: u64) -> felt252;
     fn propose(ref self: T, action_hash: felt252) -> u64;
+    /// Gasless proposal: any owner kind signs `propose_digest(action_hash)`, anyone relays.
+    fn propose_with_signature(
+        ref self: T, action_hash: felt252, signer: Owner, signature: Span<felt252>,
+    ) -> u64;
+    /// Bound to a per-vault nonce: a relayed proposal signature can be used once.
+    fn propose_digest(self: @T, action_hash: felt252) -> felt252;
     /// Starknet owner, calling directly.
     fn approve(ref self: T, id: u64);
     /// Any owner kind, signature relayed by anyone.
@@ -252,7 +259,7 @@ pub mod EuthynaVault {
     };
     use crate::vault_hub::{IVaultHubDispatcher, IVaultHubDispatcherTrait};
     use super::{
-        APPROVAL_TAG, Action, Owner, Proposal, RECOVERY_TAG, Recovery, SIGNER_ETHEREUM,
+        APPROVAL_TAG, Action, Owner, PROPOSE_TAG, Proposal, RECOVERY_TAG, Recovery, SIGNER_ETHEREUM,
         SIGNER_PASSKEY, SIGNER_STARKNET, VaultConfig, action_hash, errors, is_admin_action,
         is_valid_signer_signature, owners_hash,
     };
@@ -269,6 +276,7 @@ pub mod EuthynaVault {
         guardian_threshold: u32,
         recovery_delay: u64,
         next_proposal: u64,
+        propose_nonce: u64,
         proposals: Map<u64, Proposal>,
         /// (proposal, signer kind, signer id) -> approved
         approved: Map<(u64, u8, felt252), bool>,
@@ -423,17 +431,23 @@ pub mod EuthynaVault {
 
         fn propose(ref self: ContractState, action_hash: felt252) -> u64 {
             let owner = self.caller_owner();
-            let id = self.next_proposal.read() + 1;
-            self.next_proposal.write(id);
-            self
-                .proposals
-                .write(
-                    id,
-                    Proposal { action_hash, proposed_at: get_block_timestamp(), executed: false },
-                );
-            self.emit(Proposed { id, action_hash });
-            self.record_approval(id, owner);
-            id
+            self.create_proposal(action_hash, owner)
+        }
+
+        fn propose_with_signature(
+            ref self: ContractState, action_hash: felt252, signer: Owner, signature: Span<felt252>,
+        ) -> u64 {
+            assert(self.is_owner(signer), errors::NOT_OWNER);
+            assert(
+                is_valid_signer_signature(signer, self.propose_digest(action_hash), signature),
+                errors::INVALID_SIGNATURE,
+            );
+            self.propose_nonce.write(self.propose_nonce.read() + 1);
+            self.create_proposal(action_hash, signer)
+        }
+
+        fn propose_digest(self: @ContractState, action_hash: felt252) -> felt252 {
+            self.digest(PROPOSE_TAG, self.propose_nonce.read(), action_hash)
         }
 
         fn approve(ref self: ContractState, id: u64) {
@@ -545,6 +559,20 @@ pub mod EuthynaVault {
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
+        fn create_proposal(ref self: ContractState, action_hash: felt252, owner: Owner) -> u64 {
+            let id = self.next_proposal.read() + 1;
+            self.next_proposal.write(id);
+            self
+                .proposals
+                .write(
+                    id,
+                    Proposal { action_hash, proposed_at: get_block_timestamp(), executed: false },
+                );
+            self.emit(Proposed { id, action_hash });
+            self.record_approval(id, owner);
+            id
+        }
+
         fn digest(self: @ContractState, tag: felt252, id: u64, content: felt252) -> felt252 {
             core::poseidon::poseidon_hash_span(
                 array![

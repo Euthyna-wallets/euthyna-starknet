@@ -14,6 +14,7 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `cairo/` | Scarb package (Cairo 2.22) `euthyna_starknet`: `EuthynaVault`, `VaultHub`, `RoleGate`, `PrivateRoleAccount`, EIP-1559 encoding, Herodotus Satellite interface, test-network `AuthorizedEmitter` |
 | `strk20-integration/` | Tests of `PrivateRoleAccount` inside StarkWare's privacy pool test crate (`run.sh` fetches `starkware-libs/starknet-privacy` at a pinned commit) |
 | `near/euthyna-signer/` | NEAR signer arm: MPC-verified `SignRequested` event of the hub → MPC signature on the vault wallet (secp256k1 / ed25519) |
+| `client/relayer/` | Relayer service: pays all gas (Starknet, NEAR, destination chains), submits owners' signed proposals / approvals, executes, relays `SignRequested` to the NEAR arm, assembles and broadcasts. HTTP API + hub watcher |
 | `client/` | JS: vault actions and approvals (`vault.mjs`), gate encoders, budget notes, MPC payloads, vault wallets, `sign.mjs`, 1Click routes, Satellite reads, live scripts |
 | `scripts/vectors/` | Ethereum reference vectors (pyrlp / eth-utils, cross-checked with viem) |
 
@@ -21,11 +22,11 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Suite | Command | Toolchain | Result |
 |---|---|---|---|
-| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 77 / 77 |
+| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 78 / 78 |
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 12 / 12 |
-| Client offline | `cd client && npm test` | Node 22 | 9 / 9 |
+| Client offline | `cd client && npm test` | Node 22 | 15 / 15 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints | 4 / 4 |
 
 Live runs on public test networks (2026-12-05):
@@ -51,6 +52,13 @@ Live runs on public test networks (2026-12-05):
   MPC-derived address (11.7 s).
 - Herodotus Satellite on Starknet Sepolia answers the gate's interface.
 - NEAR Intents 1Click quotes Base USDC → Starknet STRK → Solana USDC.
+
+- Relayer service, over HTTP only: proposal + execution on the Sepolia vault → NEAR MPC → signed
+  Base Sepolia transaction from the vault wallet `evm/ops` (`0xa0323e152e9203b836b7b1b9925743412bfc4529`,
+  31 s); broadcast reached Base Sepolia and was refused only for funds (`have 0`). Re-sending the
+  same transaction is refused by the hub (`ALREADY_REQUESTED`).
+- The Sepolia vault predates `propose_with_signature` (gasless proposals by Ethereum / passkey
+  owners): redeclaring the vault class costs ~44 STRK.
 
 Not yet run live: `PrivateRoleAccount` on Sepolia (declaring it costs ~16 STRK; declares cost
 ~135k L2 gas per Sierra felt) and a real STARK proof of the gate / accounts (StarkWare's

@@ -10,6 +10,7 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:live": "LIVE=1 node --test test/*.test.mjs",
-    "vectors": "node scripts/vectors.mjs"
+    "vectors": "node scripts/vectors.mjs",
+    "relayer": "node relayer/server.mjs"
   }
 }

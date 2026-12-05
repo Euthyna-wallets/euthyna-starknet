@@ -824,3 +824,34 @@ fn test_guardian_changes_wait_for_the_admin_delay() {
     vault_d(s).execute(id, action);
     assert_eq!(vault_d(s).get_guardians().len(), 2);
 }
+
+// ---------------------------------------------------------------- gasless (relayer)
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_ethereum_owner_proposes_without_gas_and_signature_is_single_use() {
+    let s = setup();
+    let action = sign_action(0x55);
+    let h = action_hash(@action);
+    let signature = eth_signature(s.bob, vault_d(s).propose_digest(h));
+    // The relayer (any account) submits Bob's signed proposal.
+    cheat_caller_address(s.vault, STRANGER.try_into().unwrap(), CheatSpan::TargetCalls(1));
+    let id = vault_d(s).propose_with_signature(h, owner_bob(s), signature);
+    assert_eq!(vault_d(s).approvals(id), 1);
+    // Replaying the same signature fails: the propose nonce moved.
+    let err = vault_safe(s).propose_with_signature(h, owner_bob(s), signature).unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_SIGNATURE');
+    // A passkey-less stranger key is refused.
+    let mallory: Secp256k1CurveKeyPair = KeyPairTrait::from_secret_key(0xbad_u256);
+    let err = vault_safe(s)
+        .propose_with_signature(
+            h, owner_bob(s), eth_signature(mallory, vault_d(s).propose_digest(h)),
+        )
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_SIGNATURE');
+    // Alice approves, the relayer executes: nobody but the relayer paid Starknet gas.
+    cheat_caller_address(s.vault, alice(), CheatSpan::TargetCalls(1));
+    vault_d(s).approve(id);
+    vault_d(s).execute(id, action);
+    assert!(hub_d(s).is_requested(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 0x55));
+}
