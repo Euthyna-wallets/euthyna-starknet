@@ -4,7 +4,7 @@
 //   node scripts/signer_live.mjs reject  <account> <starknet-tx>   (event not from the hub -> refused)
 //   node scripts/signer_live.mjs wallets <account> <vault> <path>  (EVM + Solana wallets of a vault)
 //   node scripts/signer_live.mjs keys    <account>                 (access keys left)
-//   node scripts/signer_live.mjs lock    <account>                 (delete every full-access key)
+//   node scripts/signer_live.mjs lock    <account> <hub>           (delete every full-access key, only if the arm runs for <hub>)
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,7 +34,9 @@ if (cmd === "create") {
 if (cmd === "deploy") {
   const [wasm, hub] = rest;
   const account = load(accountId);
-  console.log("deploy", status(await account.deployContract(fs.readFileSync(wasm))));
+  const deployed = await account.deployContract(fs.readFileSync(wasm));
+  console.log("deploy", status(deployed));
+  if (deployed.status.SuccessValue === undefined) process.exit(1);
   const init = await account.callFunctionRaw({
     contractId: accountId,
     methodName: "new",
@@ -67,6 +69,11 @@ if (cmd === "keys") {
 }
 
 if (cmd === "lock") {
+  // Never lock an account that does not run the signer: without keys it could never be fixed.
+  const expectedHub = rest[0];
+  const config = await provider.callFunction({ contractId: accountId, method: "get_config", args: {} }).catch(() => null);
+  if (!config) throw new Error(`${accountId} does not run the signer arm: not locking`);
+  if (!expectedHub || BigInt(config.hub) !== BigInt(expectedHub)) throw new Error(`hub ${config.hub} differs from ${expectedHub}: not locking`);
   const account = load(accountId);
   const { keys } = await provider.query({ request_type: "view_access_key_list", account_id: accountId, finality: "final" });
   for (const k of keys.filter((k) => k.access_key.permission === "FullAccess")) {
