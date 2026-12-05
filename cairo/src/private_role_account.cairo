@@ -6,6 +6,8 @@
 //!   only `approve` the pool (to fund deposits).
 //! - Owner (secp256k1 key, the NEAR MPC address derived for the Euthyna vault): anything, including
 //!   `set_policy_commitment` / `set_agent_public_key` (self-calls).
+//! - Vault (the Euthyna vault on Starknet): same rights as the owner, by approving the exact hash
+//!   through its multisig (`Action::ApproveHash`); signature `[2]`.
 //!
 //! Security note: the pool falls back to `is_valid_signature` when custom validation fails
 //! (`privacy::utils::assert_valid_signature`, cases II/III). `is_valid_signature` therefore accepts
@@ -23,6 +25,7 @@ pub const ISRC5_ID: felt252 = 0x3f918d17e5ee77373b56385708f855659a07f75997f365cf
 /// Signature kinds on the public (`__validate__`) path.
 pub const SIG_KIND_AGENT: felt252 = 0;
 pub const SIG_KIND_OWNER: felt252 = 1;
+pub const SIG_KIND_VAULT: felt252 = 2;
 
 pub mod errors {
     pub const INVALID_CALLER: felt252 = 'INVALID_CALLER';
@@ -41,6 +44,7 @@ pub mod errors {
 pub trait IPrivateRoleAccount<T> {
     fn get_pool(self: @T) -> ContractAddress;
     fn get_owner(self: @T) -> EthAddress;
+    fn get_vault(self: @T) -> ContractAddress;
     fn get_agent_public_key(self: @T) -> felt252;
     fn get_policy_commitment(self: @T) -> felt252;
     fn set_policy_commitment(ref self: T, policy_commitment: felt252);
@@ -68,10 +72,7 @@ pub trait ISRC5<T> {
 
 /// Message the agent signs for a private pool transaction.
 pub fn agent_message_hash(
-    chain_id: felt252,
-    account: ContractAddress,
-    calls: Span<Call>,
-    additional_data: Span<felt252>,
+    chain_id: felt252, account: ContractAddress, calls: Span<Call>, additional_data: Span<felt252>,
 ) -> felt252 {
     let mut calls_data = array![];
     calls.serialize(ref calls_data);
@@ -99,9 +100,10 @@ pub mod PrivateRoleAccount {
     };
     use crate::policy::{PrivateRolePolicy, check_pool_actions, policy_commitment};
     use crate::pool_types::PoolClientAction;
+    use crate::vault::{IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait};
     use super::{
         ICUSTOM_SIGNATURE_VALIDATION_ID, ISRC5_ID, ISRC6_ID, SIG_KIND_AGENT, SIG_KIND_OWNER,
-        agent_message_hash, errors,
+        SIG_KIND_VAULT, agent_message_hash, errors,
     };
 
     const TX_V3: felt252 = 3;
@@ -111,6 +113,7 @@ pub mod PrivateRoleAccount {
     struct Storage {
         pool: ContractAddress,
         owner: EthAddress,
+        vault: ContractAddress,
         agent_public_key: felt252,
         policy_commitment: felt252,
     }
@@ -139,9 +142,11 @@ pub mod PrivateRoleAccount {
         owner: EthAddress,
         agent_public_key: felt252,
         policy_commitment: felt252,
+        vault: ContractAddress,
     ) {
         self.pool.write(pool);
         self.owner.write(owner);
+        self.vault.write(vault);
         self.agent_public_key.write(agent_public_key);
         self.policy_commitment.write(policy_commitment);
     }
@@ -154,6 +159,10 @@ pub mod PrivateRoleAccount {
 
         fn get_owner(self: @ContractState) -> EthAddress {
             self.owner.read()
+        }
+
+        fn get_vault(self: @ContractState) -> ContractAddress {
+            self.vault.read()
         }
 
         fn get_agent_public_key(self: @ContractState) -> felt252 {
@@ -232,9 +241,9 @@ pub mod PrivateRoleAccount {
             let tx_info = get_tx_info().unbox();
             let mut signature = tx_info.signature;
             let kind = *signature.pop_front().expect(errors::INVALID_SIGNATURE);
-            if kind == SIG_KIND_OWNER {
+            if kind == SIG_KIND_OWNER || kind == SIG_KIND_VAULT {
                 assert(
-                    self.is_owner_signature(tx_info.transaction_hash, signature),
+                    self.is_owner_signature(tx_info.transaction_hash, kind, signature),
                     errors::INVALID_SIGNATURE,
                 );
                 return VALIDATED;
@@ -280,8 +289,7 @@ pub mod PrivateRoleAccount {
         ) -> felt252 {
             let mut signature = signature.span();
             match signature.pop_front() {
-                Some(kind) => if *kind == SIG_KIND_OWNER
-                    && self.is_owner_signature(hash, signature) {
+                Some(kind) => if self.is_owner_signature(hash, *kind, signature) {
                     VALIDATED
                 } else {
                     0
@@ -308,8 +316,18 @@ pub mod PrivateRoleAccount {
 
         /// `signature = [r_low, r_high, s_low, s_high, y_parity]`, secp256k1 over `hash` (as u256,
         /// big-endian 32 bytes), from the owner's Ethereum address.
-        fn is_owner_signature(self: @ContractState, hash: felt252, signature: Span<felt252>) -> bool {
-            if signature.len() != 5 {
+        /// Vault: `signature = []`, the vault multisig approved `hash` for this account.
+        fn is_owner_signature(
+            self: @ContractState, hash: felt252, kind: felt252, signature: Span<felt252>,
+        ) -> bool {
+            if kind == SIG_KIND_VAULT {
+                let vault = self.vault.read();
+                return signature.is_empty()
+                    && vault.is_non_zero()
+                    && IEuthynaVaultDispatcher { contract_address: vault }
+                        .is_hash_approved(get_contract_address(), hash);
+            }
+            if kind != SIG_KIND_OWNER || signature.len() != 5 {
                 return false;
             }
             let (Some(r_low), Some(r_high), Some(s_low), Some(s_high)) = (
@@ -333,7 +351,9 @@ pub mod PrivateRoleAccount {
         }
     }
 
-    fn is_eth_signature_valid(msg_hash: u256, signature: Signature, eth_address: EthAddress) -> bool {
+    fn is_eth_signature_valid(
+        msg_hash: u256, signature: Signature, eth_address: EthAddress,
+    ) -> bool {
         starknet::eth_signature::is_eth_signature_valid(msg_hash, signature, eth_address).is_ok()
     }
 }

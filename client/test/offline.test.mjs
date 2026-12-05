@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { hash, shortString } from "starknet";
 import * as g from "../gate.mjs";
 import { splitAmount } from "../route.mjs";
-import { gatePath } from "../identities.mjs";
+import * as v from "../vault.mjs";
+import { privateKeyToAccount } from "viem/accounts";
+import { hashMessage, recoverAddress } from "viem";
 import { policy, tx } from "../scripts/vectors.mjs";
 
 const s = (x) => BigInt(shortString.encodeShortString(x));
@@ -64,6 +66,37 @@ test("split amounts are uneven and sum up", () => {
   assert.equal(random.reduce((a, b) => a + b, 0n), 1_000_000n);
 });
 
-test("relay derivation path matches the NEAR contract format", () => {
-  assert.equal(gatePath(0x6167656e74n, 0x70617468n), `euthyna-sn-gate/${"0".repeat(54)}6167656e74/${"0".repeat(56)}70617468`);
+test("vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
+  const evm = { SignForeign: { pathId: s("evm/treasury"), domain: 0n, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
+  const solMessage = Buffer.from("a Solana message longer than thirty-one bytes!");
+  const expected = [
+    [evm, 0x1b689e6b72f0bb6123d49d7052ef3a4fcdb20106c786c30df231e088d925een],
+    [{ SignForeign: { pathId: s("sol/ops"), domain: 1n, payload: solMessage } }, 0x7f7446fa7dfb9eab4ffdc5101900151b367c3f3a4ef195203ba6974ba97a5b3n],
+    [{ Call: [{ to: 0x1234n, selector: 0x99n, calldata: [1n, 2n] }] }, 0x5461e1c4435b7bc620c847bf1ecd762d5ca3f4c176580aa8b4e86568a3abdcdn],
+    [{ AddOwner: v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An) }, 0x29e6615894e73e47f3e71bcceae931ab3712c745d9593f7e33819359613a3d7n],
+    [{ SetThreshold: 2 }, 0x5f4f7d2cce4ac473d815ab03b707b1bb79cb4fdf0ef1b10eb30cb9fc05ab361n],
+    [{ ApproveHash: { account: 0x55n, hash: 0x66n } }, 0x2ae3764bcb0cf655ae81d088584dc7a9fb30b7115c9c1e4508f14be32692f75n],
+  ];
+  for (const [action, h] of expected) assert.equal(v.actionHash(action), h);
+  const digest = v.approvalDigest({ chainId: s("SN_SEPOLIA"), vault: 0x1234n, id: 1n, actionHash: v.actionHash(evm) });
+  assert.equal(digest, 0x47177980c2f2251c0524efb6939dd7ccba1726e9a115399a5d36ae71ab9aab0n);
+  assert.equal(BigInt(hashMessage({ raw: v.hex32(digest) })), 0x04cee836370de62eeadd81747459df3ac0f6535f0b619aa5a53b4c1cadaac191n);
+  assert.equal(v.requestPayloadHash(1, solMessage), 0xeb855726c082a4171abb22be50405b4e7b0efe3c6e1be081ee3b4c208c2eb138n);
+  assert.throws(() => v.requestPayloadHash(0, "1234"), /32 bytes/);
+});
+
+test("Ethereum owner approval recovers to the owner (personal_sign)", async () => {
+  const owner = privateKeyToAccount(`0x${"11".repeat(32)}`);
+  const digest = 0x47177980c2f2251c0524efb6939dd7ccba1726e9a115399a5d36ae71ab9aab0n;
+  const { r, s: sig, yParity } = await v.ethApproval({ account: owner, digest });
+  const recovered = await recoverAddress({ hash: hashMessage({ raw: v.hex32(digest) }), signature: { r: v.hex32(r), s: v.hex32(sig), yParity: yParity ? 1 : 0 } });
+  assert.equal(recovered, owner.address);
+  const calldata = v.approveWithSignatureCalldata({ id: 1n, ethOwner: BigInt(owner.address), r, s: sig, yParity });
+  assert.equal(calldata.length, 7);
+  assert.equal((calldata[3] << 128n) | calldata[2], r);
+});
+
+test("vault wallet path matches the NEAR signer arm format", () => {
+  assert.equal(v.walletPath(0x5661756c74n, 0x70617468n), `euthyna/${"0".repeat(54)}5661756c74/${"0".repeat(56)}70617468`);
+  assert.equal(v.base58Encode(Buffer.from([0, 0, 1])), "112");
 });

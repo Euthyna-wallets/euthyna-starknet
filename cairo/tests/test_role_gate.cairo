@@ -1,6 +1,8 @@
 use core::num::traits::Zero;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
-use euthyna_starknet::fact_registry::{IMockEvmFactRegistryDispatcher, IMockEvmFactRegistryDispatcherTrait};
+use euthyna_starknet::fact_registry::{
+    IMockEvmFactRegistryDispatcher, IMockEvmFactRegistryDispatcherTrait,
+};
 use euthyna_starknet::gate_policy::{
     BudgetRule, Erc20Limit, EthStateCondition, GatePolicy, gate_policy_commitment,
 };
@@ -96,7 +98,9 @@ fn policy() -> GatePolicy {
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
         erc20_limits: array![
-            Erc20Limit { token: usdc(), max_amount: 10 * USDC, counts_in_budget: true, decimals: 6 },
+            Erc20Limit {
+                token: usdc(), max_amount: 10 * USDC, counts_in_budget: true, decimals: 6
+            },
         ]
             .span(),
         erc20_recipients: array![supplier()].span(),
@@ -153,7 +157,7 @@ fn setup_with(policy: GatePolicy) -> Setup {
         .unwrap();
     let class = declare("RoleGate").unwrap().contract_class();
     let (gate, _) = class
-        .deploy(@array![ADMIN, PROOF_VALIDITY_BLOCKS.into(), registry.into()])
+        .deploy(@array![ADMIN, PROOF_VALIDITY_BLOCKS.into(), registry.into(), 0])
         .unwrap();
     let key: StarkCurveKeyPair = KeyPairTrait::from_secret_key('AGENT_SECRET');
     cheat_caller_address(gate, ADMIN.try_into().unwrap(), CheatSpan::TargetCalls(1));
@@ -199,7 +203,9 @@ fn request_calls_full(
     array![Call { to: s.gate, selector: selector!("authorize"), calldata: calldata.span() }]
 }
 
-fn request_calls(s: Setup, key: StarkCurveKeyPair, tx: @Eip1559Tx, policy: @GatePolicy) -> Array<Call> {
+fn request_calls(
+    s: Setup, key: StarkCurveKeyPair, tx: @Eip1559Tx, policy: @GatePolicy,
+) -> Array<Call> {
     request_calls_full(s, key, tx, policy, witness(initial_note(), 'unused'), array![].span())
 }
 
@@ -296,7 +302,9 @@ fn test_authorized_flow_publishes_only_the_hash() {
 fn test_recipient_not_in_hidden_policy_is_refused() {
     let s = setup();
     let tx = usdc_transfer(addr(0x6666666666666666666666666666666666666666), 5 * USDC);
-    assert_eq!(virtual_error(s.gate, request_calls(s, s.key, @tx, @policy())), 'RECIPIENT_NOT_ALLOWED');
+    assert_eq!(
+        virtual_error(s.gate, request_calls(s, s.key, @tx, @policy())), 'RECIPIENT_NOT_ALLOWED'
+    );
 }
 
 #[test]
@@ -318,7 +326,9 @@ fn test_unknown_target_is_refused() {
     let s = setup();
     let mut tx = usdc_transfer(supplier(), 1);
     tx.to = addr(0x7777777777777777777777777777777777777777);
-    assert_eq!(virtual_error(s.gate, request_calls(s, s.key, @tx, @policy())), 'TARGET_NOT_ALLOWED');
+    assert_eq!(
+        virtual_error(s.gate, request_calls(s, s.key, @tx, @policy())), 'TARGET_NOT_ALLOWED'
+    );
 }
 
 #[test]
@@ -329,7 +339,10 @@ fn test_forged_policy_is_refused() {
         .erc20_limits =
             array![
                 Erc20Limit {
-                    token: usdc(), max_amount: 1_000_000 * USDC, counts_in_budget: true, decimals: 6,
+                    token: usdc(),
+                    max_amount: 1_000_000 * USDC,
+                    counts_in_budget: true,
+                    decimals: 6,
                 },
             ]
         .span();
@@ -381,7 +394,8 @@ fn test_virtual_entry_refuses_fee_paying_transaction() {
 #[feature("safe_dispatcher")]
 fn test_publish_without_proof_is_refused() {
     let s = setup();
-    let result = IRoleGateSafeDispatcher { contract_address: s.gate }.publish(AGENT_ID, 0x1234, 0, 0);
+    let result = IRoleGateSafeDispatcher { contract_address: s.gate }
+        .publish(AGENT_ID, 0x1234, 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'EMPTY_PROOF_FACTS');
 }
 
@@ -475,7 +489,9 @@ fn test_budget_is_shared_across_chains_and_rolls() {
 
     // Day 1, Sepolia: 6 USDC.
     let tx1 = usdc_transfer_on(11155111, 1, supplier(), 6 * USDC);
-    let calls = request_calls_full(s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span());
+    let calls = request_calls_full(
+        s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span(),
+    );
     let note1 = prove_and_publish(s, calls, @tx1);
     let after1 = BudgetNote { window_start: NOW, spent: 6 * USDC, salt: 's1' };
     assert_eq!(note1, budget_note_commitment(s.gate, AGENT_ID, 0, @after1));
@@ -507,7 +523,9 @@ fn test_budget_lie_about_spent_amount_is_refused() {
     let s = setup_with(budget_policy());
     let p = budget_policy();
     let tx1 = usdc_transfer_on(11155111, 1, supplier(), 9 * USDC);
-    let calls = request_calls_full(s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span());
+    let calls = request_calls_full(
+        s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span(),
+    );
     prove_and_publish(s, calls, @tx1);
     // The agent pretends it spent nothing today: no such note exists.
     let lie = BudgetNote { window_start: NOW, spent: 0, salt: 's1' };
@@ -521,11 +539,15 @@ fn test_budget_note_cannot_be_reused() {
     let s = setup_with(budget_policy());
     let p = budget_policy();
     let tx1 = usdc_transfer_on(11155111, 1, supplier(), 9 * USDC);
-    let calls = request_calls_full(s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span());
+    let calls = request_calls_full(
+        s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span(),
+    );
     prove_and_publish(s, calls, @tx1);
     // Spending the initial note again (as if nothing happened) is refused.
     let tx2 = usdc_transfer_on(11155111, 2, supplier(), 9 * USDC);
-    let calls = request_calls_full(s, s.key, @tx2, @p, witness(initial_note(), 'x'), array![].span());
+    let calls = request_calls_full(
+        s, s.key, @tx2, @p, witness(initial_note(), 'x'), array![].span(),
+    );
     assert_eq!(virtual_error(s.gate, calls), 'BUDGET_NOTE_SPENT');
 }
 
@@ -538,10 +560,12 @@ fn test_parallel_requests_cannot_double_spend_the_budget() {
     let tx1 = usdc_transfer_on(11155111, 1, supplier(), 9 * USDC);
     let tx2 = usdc_transfer_on(84532, 1, supplier(), 9 * USDC);
     let (msg1, nf1, n1) = run_virtual(
-        s.gate, request_calls_full(s, s.key, @tx1, @p, witness(initial_note(), 'a'), array![].span()),
+        s.gate,
+        request_calls_full(s, s.key, @tx1, @p, witness(initial_note(), 'a'), array![].span()),
     );
     let (msg2, nf2, n2) = run_virtual(
-        s.gate, request_calls_full(s, s.key, @tx2, @p, witness(initial_note(), 'b'), array![].span()),
+        s.gate,
+        request_calls_full(s, s.key, @tx2, @p, witness(initial_note(), 'b'), array![].span()),
     );
     let gate = IRoleGateSafeDispatcher { contract_address: s.gate };
     cheat_proof_facts(s.gate, proof_facts_for(msg1, BLOCK - 5), CheatSpan::TargetCalls(1));
@@ -561,7 +585,9 @@ fn test_reset_budget_invalidates_old_notes() {
         .reset_budget(AGENT_ID, budget_note_commitment(s.gate, AGENT_ID, 1, @fresh));
     let tx = usdc_transfer_on(11155111, 1, supplier(), 1 * USDC);
     // The epoch-0 note no longer opens.
-    let calls = request_calls_full(s, s.key, @tx, @p, witness(initial_note(), 'x'), array![].span());
+    let calls = request_calls_full(
+        s, s.key, @tx, @p, witness(initial_note(), 'x'), array![].span(),
+    );
     assert_eq!(virtual_error(s.gate, calls), 'UNKNOWN_BUDGET_NOTE');
     // The new one does.
     let calls = request_calls_full(s, s.key, @tx, @p, witness(fresh, 'y'), array![].span());
@@ -570,7 +596,9 @@ fn test_reset_budget_invalidates_old_notes() {
 
 #[test]
 fn test_budget_rounds_up_tokens_with_more_decimals() {
-    assert_eq!(euthyna_starknet::gate_policy::to_budget_units(1_000_000_000_000_000_001, 18), 1_000_001);
+    assert_eq!(
+        euthyna_starknet::gate_policy::to_budget_units(1_000_000_000_000_000_001, 18), 1_000_001
+    );
     assert_eq!(euthyna_starknet::gate_policy::to_budget_units(5, 2), 50_000);
 }
 

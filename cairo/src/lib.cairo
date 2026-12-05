@@ -8,6 +8,9 @@
 //! - `role_gate`: co-processor that checks a hidden policy against an Ethereum transaction in a
 //!   virtual execution and publishes only "authorized: hash H" on Starknet, for the NEAR MPC relay;
 //!   with a private rolling budget across chains and conditions on proven Ethereum state.
+//! - `vault`: the Euthyna vault (owners, threshold, admin delay); approves signatures of its
+//!   wallets on other chains, Starknet calls and owner approvals of private accounts.
+//! - `vault_hub`: vault factory, gate registry, single source of NEAR signature requests.
 //! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
 pub mod eth_tx;
 pub mod fact_registry;
@@ -17,4 +20,6 @@ pub mod pool_types;
 pub mod private_role_account;
 pub mod role_gate;
 pub mod testing;
+pub mod vault;
+pub mod vault_hub;
 pub mod virtual_os;

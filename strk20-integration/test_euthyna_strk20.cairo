@@ -7,7 +7,13 @@
 //! - cross-chain exit: funds arrive from another chain, leave to bridge addresses, no public link;
 //! - read-only disclosure: an accountant with the viewing key reads, cannot spend.
 use euthyna_starknet::policy::{PrivateRolePolicy, TokenLimit, policy_commitment};
-use euthyna_starknet::private_role_account::{SIG_KIND_AGENT, SIG_KIND_OWNER, agent_message_hash};
+use euthyna_starknet::private_role_account::{
+    SIG_KIND_AGENT, SIG_KIND_OWNER, SIG_KIND_VAULT, agent_message_hash,
+};
+use euthyna_starknet::vault::{
+    Action, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait, OWNER_STARKNET, Owner,
+    action_hash,
+};
 use privacy::actions::{
     ClientAction, CreateEncNoteInput, DepositInput, OpenChannelInput, OpenSubchannelInput,
     ServerAction, SetViewingKeyInput, UseNoteInput, WithdrawInput,
@@ -25,8 +31,8 @@ use snforge_std::signature::{KeyPairTrait, SignerTrait};
 use snforge_std::{
     ContractClassTrait, DeclareResultTrait, MessageToL1SpyTrait, TokenTrait, declare,
     spy_messages_to_l1, start_cheat_block_timestamp_global, start_cheat_chain_id_global,
-    start_cheat_signature, start_cheat_transaction_hash, stop_cheat_signature,
-    stop_cheat_transaction_hash,
+    start_cheat_caller_address, start_cheat_signature, start_cheat_transaction_hash,
+    stop_cheat_caller_address, stop_cheat_signature, stop_cheat_transaction_hash,
 };
 use starknet::ContractAddress;
 use starknet::account::Call;
@@ -43,6 +49,8 @@ const OWNER_R: u256 = 0xeba812471ed1ddaa54e5ce9a73156f3faed41a4cfbbbc026ab043bde
 const OWNER_S: u256 = 0x3653effd7e441e95e8c3e6067f25ee608e8cc6636ee420509e295f3ffebc717d;
 // Bridge deposit addresses (NEAR Intents 1Click) used as cross-chain exits.
 const EXIT_TO_BASE: felt252 = 'NEAR_INTENTS_DEPOSIT_BASE';
+// Starknet wallet owning the Euthyna vault in these scenes (threshold 1, no admin delay).
+const VAULT_OWNER: felt252 = 'VAULT_OWNER';
 const EXIT_TO_SOLANA: felt252 = 'NEAR_INTENTS_DEPOSIT_SOLANA';
 
 /// A pool user that is a `PrivateRoleAccount`.
@@ -63,6 +71,7 @@ struct Scene {
     treasury: RoleAccount,
     agent: RoleAccount,
     agent_b: RoleAccount,
+    vault: ContractAddress,
 }
 
 fn policy_for(
@@ -81,11 +90,20 @@ fn policy_for(
 fn deploy_role_account(
     ref test: Test, secret: felt252, policy: PrivateRolePolicy,
 ) -> RoleAccount {
+    deploy_role_account_for(ref test, secret, policy, 0.try_into().unwrap())
+}
+
+fn deploy_role_account_for(
+    ref test: Test, secret: felt252, policy: PrivateRolePolicy, vault: ContractAddress,
+) -> RoleAccount {
     let key: StarkCurveKeyPair = KeyPairTrait::from_secret_key(secret);
     let class = declare("PrivateRoleAccount").unwrap().contract_class();
     let (address, _) = class
         .deploy(
-            @array![test.privacy.address.into(), OWNER, key.public_key, policy_commitment(@policy)],
+            @array![
+                test.privacy.address.into(), OWNER, key.public_key, policy_commitment(@policy),
+                vault.into(),
+            ],
         )
         .unwrap();
     let mut user = test.new_user();
@@ -155,8 +173,12 @@ fn scene() -> Scene {
     let supplier = test.new_user();
     let stranger = test.new_user();
 
-    let agent = deploy_role_account(
-        ref test, 'AGENT_A', policy_for(token_addr, array![supplier.address].span(), LIMIT, 'a'),
+    let vault = deploy_vault();
+    let agent = deploy_role_account_for(
+        ref test,
+        'AGENT_A',
+        policy_for(token_addr, array![supplier.address].span(), LIMIT, 'a'),
+        vault,
     );
     let agent_b = deploy_role_account(
         ref test, 'AGENT_B', policy_for(token_addr, array![supplier.address].span(), LIMIT, 'b'),
@@ -176,7 +198,36 @@ fn scene() -> Scene {
             .expect('registration failed');
     }
     fund_privately(ref test, token, funder, agent.user, 0);
-    Scene { test, token, funder, supplier, stranger, treasury, agent, agent_b }
+    Scene { test, token, funder, supplier, stranger, treasury, agent, agent_b, vault }
+}
+
+/// Euthyna vault on Starknet (hub address unused here: no foreign signature in these scenes).
+fn deploy_vault() -> ContractAddress {
+    let mut calldata = array!['HUB'];
+    (array![Owner { kind: OWNER_STARKNET, id: VAULT_OWNER }].span(), 1_u32, 0_u64)
+        .serialize(ref calldata);
+    let (vault, _) = declare("EuthynaVault").unwrap().contract_class().deploy(@calldata).unwrap();
+    vault
+}
+
+/// The vault's owners approve `hash` for `account` (propose + execute, threshold 1).
+fn vault_approves(vault: ContractAddress, account: ContractAddress, hash: felt252) {
+    let action = Action::ApproveHash((account, hash));
+    let dispatcher = IEuthynaVaultDispatcher { contract_address: vault };
+    start_cheat_caller_address(vault, VAULT_OWNER.try_into().unwrap());
+    let id = dispatcher.propose(action_hash(@action));
+    stop_cheat_caller_address(vault);
+    dispatcher.execute(id, action);
+}
+
+fn vault_tx(
+    test: Test, account: RoleAccount, client_actions: Span<ClientAction>, tx_hash: felt252,
+) -> Result<Span<ServerAction>, Array<felt252>> {
+    let calls = wrap(test, account.user, client_actions);
+    start_cheat_transaction_hash(test.privacy.address, tx_hash);
+    let result = run_with_signature(test, calls, array![SIG_KIND_VAULT].span());
+    stop_cheat_transaction_hash(test.privacy.address);
+    result
 }
 
 fn wrap(test: Test, user: User, client_actions: Span<ClientAction>) -> Array<Call> {
@@ -349,6 +400,29 @@ fn test_owner_can_override_the_policy() {
     let token = s.token.contract_address();
     let (note_id, expected) = s.agent.user.compute_enc_note(create_note_input: note(s.stranger, token, 80, 0));
     assert_eq!(s.test.privacy.get_note(:note_id), expected);
+}
+
+/// The Starknet vault (multisig of the company's wallets) overrides the policy by approving the
+/// exact private transaction hash. Only that hash is public on the vault; the payment stays private.
+#[test]
+fn test_vault_can_override_the_policy_by_approving_the_hash() {
+    let s = scene();
+    let unapproved = vault_tx(s.test, s.agent, agent_payment(s, s.stranger, 80), 0x5678);
+    assert_panic_with_felt_error(result: unapproved, expected_error: errors::INVALID_SIGNATURE);
+    vault_approves(s.vault, s.agent.user.address, 0x5678);
+    vault_tx(s.test, s.agent, agent_payment(s, s.stranger, 80), 0x5678).unwrap();
+    let token = s.token.contract_address();
+    let (note_id, expected) = s.agent.user.compute_enc_note(create_note_input: note(s.stranger, token, 80, 0));
+    assert_eq!(s.test.privacy.get_note(:note_id), expected);
+}
+
+/// A hash approved for one account does not authorize another account of the same vault.
+#[test]
+fn test_vault_approval_is_bound_to_the_account() {
+    let s = scene();
+    vault_approves(s.vault, s.agent_b.user.address, 0x5678);
+    let result = vault_tx(s.test, s.agent, agent_payment(s, s.stranger, 80), 0x5678);
+    assert_panic_with_felt_error(:result, expected_error: errors::INVALID_SIGNATURE);
 }
 
 // ======================================================================= unlinkable identities

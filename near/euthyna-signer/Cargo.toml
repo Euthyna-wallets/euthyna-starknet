@@ -1,8 +1,8 @@
 [package]
-name = "starknet-gate-relay"
+name = "euthyna-signer"
 version = "0.1.0"
 edition = "2021"
-description = "Euthyna: signs Ethereum transactions with the NEAR MPC once a Starknet role gate authorized them"
+description = "Euthyna: NEAR MPC signer arm of the Starknet vault (no admin, signs only what the vault hub requested)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

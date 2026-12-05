@@ -66,7 +66,9 @@ fn limit_of(limits: Span<TokenLimit>, token: ContractAddress) -> u128 {
 }
 
 fn assert_recipient(policy: @PrivateRolePolicy, self_addr: ContractAddress, to: ContractAddress) {
-    assert(to == self_addr || contains(*policy.allowed_recipients, to), errors::RECIPIENT_NOT_ALLOWED);
+    assert(
+        to == self_addr || contains(*policy.allowed_recipients, to), errors::RECIPIENT_NOT_ALLOWED,
+    );
 }
 
 /// Adds an outgoing `amount` of `token` to the per-transaction total and checks the limit.

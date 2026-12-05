@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { JsonRpcProvider } from "near-api-js";
 import { planRoute, quote } from "../route.mjs";
-import { agentEvmAddress } from "../identities.mjs";
+import { vaultWallets } from "../vault.mjs";
 import { SATELLITE, storageSlot, blockTimestamp } from "../satellite.mjs";
 import { buildSignPayload, starknetRpc } from "../payload.mjs";
 
@@ -27,16 +27,18 @@ test("1Click routes chain A -> Starknet -> chain B (dry quotes)", { skip: !live 
   assert.ok(Number(exitToArb.amountOut) > 0);
 });
 
-test("MPC derives one distinct EVM address per agent", { skip: !live }, async () => {
+test("MPC derives distinct EVM and Solana wallets per vault and path", { skip: !live }, async () => {
   const provider = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
-  const args = { provider, mpc: "v1.signer-prod.testnet", relay: "euthyna-sn-relay.testnet" };
-  const a = await agentEvmAddress({ ...args, agentId: 0xa11cen, pathId: 1n });
-  const b = await agentEvmAddress({ ...args, agentId: 0xb0bn, pathId: 1n });
-  const a2 = await agentEvmAddress({ ...args, agentId: 0xa11cen, pathId: 2n });
+  const args = { provider, mpc: "v1.signer-prod.testnet", signer: process.env.EUTHYNA_SIGNER ?? "euthyna-sn-relay-470256.testnet" };
+  const a = await vaultWallets({ ...args, vault: 0xa11cen, pathId: 1n });
+  const b = await vaultWallets({ ...args, vault: 0xb0bn, pathId: 1n });
+  const a2 = await vaultWallets({ ...args, vault: 0xa11cen, pathId: 2n });
   console.log({ a, b, a2 });
-  assert.match(a, /^0x[0-9a-f]{40}$/);
-  assert.equal(new Set([a, b, a2]).size, 3);
-  assert.equal(await agentEvmAddress({ ...args, agentId: 0xa11cen, pathId: 1n }), a);
+  assert.match(a.evm, /^0x[0-9a-f]{40}$/);
+  assert.match(a.solana, /^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
+  assert.equal(new Set([a.evm, b.evm, a2.evm]).size, 3);
+  assert.equal(new Set([a.solana, b.solana, a2.solana]).size, 3);
+  assert.deepEqual(await vaultWallets({ ...args, vault: 0xa11cen, pathId: 1n }), a);
 });
 
 test("Herodotus Satellite on Starknet Sepolia answers the gate's interface", { skip: !live }, async () => {

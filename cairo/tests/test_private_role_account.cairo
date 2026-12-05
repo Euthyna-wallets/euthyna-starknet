@@ -9,8 +9,8 @@ use euthyna_starknet::private_role_account::{
     ICustomSignatureValidationDispatcherTrait, ICustomSignatureValidationSafeDispatcher,
     ICustomSignatureValidationSafeDispatcherTrait, IPrivateRoleAccountDispatcher,
     IPrivateRoleAccountDispatcherTrait, IPrivateRoleAccountSafeDispatcher,
-    IPrivateRoleAccountSafeDispatcherTrait, ISRC5Dispatcher, ISRC5DispatcherTrait,
-    SIG_KIND_AGENT, SIG_KIND_OWNER, agent_message_hash,
+    IPrivateRoleAccountSafeDispatcherTrait, ISRC5Dispatcher, ISRC5DispatcherTrait, SIG_KIND_AGENT,
+    SIG_KIND_OWNER, agent_message_hash,
 };
 use snforge_std::signature::stark_curve::{
     StarkCurveKeyPair, StarkCurveKeyPairImpl, StarkCurveSignerImpl,
@@ -61,7 +61,7 @@ fn setup() -> Setup {
     let key: StarkCurveKeyPair = KeyPairTrait::from_secret_key('AGENT');
     let class = declare("PrivateRoleAccount").unwrap().contract_class();
     let (account, _) = class
-        .deploy(@array![POOL, OWNER, key.public_key, policy_commitment(@policy())])
+        .deploy(@array![POOL, OWNER, key.public_key, policy_commitment(@policy()), 0])
         .unwrap();
     Setup { account, key }
 }
@@ -78,7 +78,9 @@ fn pool_calls(account: ContractAddress, actions: Span<PoolClientAction>) -> Span
 fn agent_signature(
     account: ContractAddress, key: StarkCurveKeyPair, calls: Span<Call>, policy: @PrivateRolePolicy,
 ) -> Span<felt252> {
-    let hash = agent_message_hash(starknet::get_tx_info().chain_id, account, calls, array![].span());
+    let hash = agent_message_hash(
+        starknet::get_tx_info().chain_id, account, calls, array![].span(),
+    );
     let (r, s) = key.sign(hash).unwrap();
     let mut sig = array![r, s];
     policy.serialize(ref sig);
@@ -114,7 +116,9 @@ fn test_supports_pool_custom_validation() {
     let Setup { account, key: _ } = setup();
     let src5 = ISRC5Dispatcher { contract_address: account };
     assert!(src5.supports_interface(selector!("is_custom_signature_valid")));
-    assert!(src5.supports_interface(0x2ceccef7f994940b3962a6c67e0ba4fcd37df7d131417c604f91e03caecc1cd));
+    assert!(
+        src5.supports_interface(0x2ceccef7f994940b3962a6c67e0ba4fcd37df7d131417c604f91e03caecc1cd)
+    );
 }
 
 #[test]
@@ -293,14 +297,17 @@ fn test_agent_public_path_is_limited_to_pool_approve() {
     };
     cheat_transaction_hash(account, 0xabc, CheatSpan::TargetCalls(1));
     cheat_signature(account, array![SIG_KIND_AGENT, r, s].span(), CheatSpan::TargetCalls(1));
-    assert_eq!(IAccountDispatcher { contract_address: account }.__validate__(array![approve]), VALIDATED);
+    assert_eq!(
+        IAccountDispatcher { contract_address: account }.__validate__(array![approve]), VALIDATED
+    );
 
     let transfer = Call {
         to: a(TOKEN), selector: selector!("transfer"), calldata: array![STRANGER, 100, 0].span(),
     };
     cheat_transaction_hash(account, 0xabc, CheatSpan::TargetCalls(1));
     cheat_signature(account, array![SIG_KIND_AGENT, r, s].span(), CheatSpan::TargetCalls(1));
-    let result = IAccountSafeDispatcher { contract_address: account }.__validate__(array![transfer]);
+    let result = IAccountSafeDispatcher { contract_address: account }
+        .__validate__(array![transfer]);
     assert_eq!(*result.unwrap_err().at(0), 'AGENT_CALL_FORBIDDEN');
 
     let approve_stranger = Call {

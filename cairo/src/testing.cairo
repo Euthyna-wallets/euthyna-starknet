@@ -8,9 +8,8 @@ pub trait IAuthorizedEmitter<T> {
 
 #[starknet::contract]
 pub mod AuthorizedEmitter {
-    use starknet::ContractAddress;
-    use starknet::get_caller_address;
     use starknet::storage::{StoragePointerReadAccess, StoragePointerWriteAccess};
+    use starknet::{ContractAddress, get_caller_address};
 
     #[storage]
     struct Storage {

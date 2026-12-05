@@ -9,7 +9,11 @@ use euthyna_starknet::gate_policy::{
 use euthyna_starknet::role_gate::{
     BudgetNote, agent_request_hash, budget_note_commitment, budget_nullifier,
 };
+use euthyna_starknet::vault::{
+    APPROVAL_TAG, Action, OWNER_ETHEREUM, Owner, action_hash, eth_personal_sign_hash,
+};
 use starknet::EthAddress;
+
 
 const USDC: u256 = 1_000_000;
 
@@ -100,5 +104,58 @@ fn test_js_encoders_match_cairo() {
     assert_eq!(
         budget_nullifier(gate, 'agent-treasury-1', 's1'),
         0x37474a84960648adb6d0ab95aac1f00f900ebd514bce968bf362c3e8281aef1,
+    );
+}
+
+/// Values from `node client/scripts/vault_vectors.mjs` (client/vault.mjs).
+#[test]
+fn test_js_vault_encoders_match_cairo() {
+    let mut payload: ByteArray = Default::default();
+    payload.append_word(0x7e621e2084d8ba6d19adda0aefc5c135, 16);
+    payload.append_word(0xbf7e5e69d386dd2d24dc2de9322588b7, 16);
+    let evm = Action::SignForeign(('evm/treasury', 0, payload));
+    let sol_message: ByteArray = "a Solana message longer than thirty-one bytes!";
+    let sol = Action::SignForeign(('sol/ops', 1, sol_message.clone()));
+    let call = Action::Call(
+        array![
+            starknet::account::Call {
+                to: 0x1234.try_into().unwrap(), selector: 0x99, calldata: array![1, 2].span()
+            }
+        ]
+            .span(),
+    );
+    let add = Action::AddOwner(
+        Owner { kind: OWNER_ETHEREUM, id: 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A },
+    );
+    assert_eq!(action_hash(@evm), 0x1b689e6b72f0bb6123d49d7052ef3a4fcdb20106c786c30df231e088d925ee);
+    assert_eq!(
+        action_hash(@sol), 0x7f7446fa7dfb9eab4ffdc5101900151b367c3f3a4ef195203ba6974ba97a5b3
+    );
+    assert_eq!(
+        action_hash(@call), 0x5461e1c4435b7bc620c847bf1ecd762d5ca3f4c176580aa8b4e86568a3abdcd
+    );
+    assert_eq!(
+        action_hash(@add), 0x29e6615894e73e47f3e71bcceae931ab3712c745d9593f7e33819359613a3d7
+    );
+    assert_eq!(
+        action_hash(@Action::SetThreshold(2)),
+        0x5f4f7d2cce4ac473d815ab03b707b1bb79cb4fdf0ef1b10eb30cb9fc05ab361,
+    );
+    assert_eq!(
+        action_hash(@Action::ApproveHash((0x55.try_into().unwrap(), 0x66))),
+        0x2ae3764bcb0cf655ae81d088584dc7a9fb30b7115c9c1e4508f14be32692f75,
+    );
+    let digest = poseidon_hash_span(
+        array![APPROVAL_TAG, 'SN_SEPOLIA', 0x1234, 1, action_hash(@evm)].span(),
+    );
+    assert_eq!(digest, 0x47177980c2f2251c0524efb6939dd7ccba1726e9a115399a5d36ae71ab9aab0);
+    // viem hashMessage({ raw: digest })
+    assert_eq!(
+        eth_personal_sign_hash(digest.into()),
+        0x04cee836370de62eeadd81747459df3ac0f6535f0b619aa5a53b4c1cadaac191,
+    );
+    assert_eq!(
+        euthyna_starknet::vault_hub::payload_hash(1, @sol_message),
+        0xeb855726c082a4171abb22be50405b4e7b0efe3c6e1be081ee3b4c208c2eb138,
     );
 }

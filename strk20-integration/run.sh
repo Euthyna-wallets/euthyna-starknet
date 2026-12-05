@@ -32,7 +32,7 @@ path, euthyna = sys.argv[1], sys.argv[2]
 s = open(path).read()
 s = s.replace('[dev-dependencies]\n', f'[dev-dependencies]\neuthyna_starknet = {{ path = "{euthyna}" }}\n', 1)
 s = s.replace('build-external-contracts = [\n',
-              'build-external-contracts = [\n    "euthyna_starknet::private_role_account::PrivateRoleAccount",\n', 1)
+              'build-external-contracts = [\n    "euthyna_starknet::private_role_account::PrivateRoleAccount",\n    "euthyna_starknet::vault::EuthynaVault",\n', 1)
 open(path, 'w').write(s)
 PY
 

@@ -1,42 +1,85 @@
 # Architecture
 
-Euthyna keeps the **vault on NEAR** (owners, roles, recovery, MPC keys for every chain) and uses
-**Starknet as a private execution layer**: rules that nobody can read, budgets nobody can see, money
-that moves between chains without a public link.
+The **Euthyna vault lives on Starknet**: owners, threshold, admin delay, roles, hidden policies,
+private treasury. **NEAR keeps only a signer arm**: a contract with no owner and no key that asks the
+NEAR MPC network to sign, on the vault's wallets on other chains, exactly what the vault requested.
 
 ```mermaid
 flowchart LR
   subgraph Org["Organisation"]
-    O[Owners<br/>passkey / wallets]
+    O[Owners<br/>Starknet wallets, MetaMask / Ledger]
     A[AI agents]
   end
-  subgraph NEAR["NEAR"]
-    V[Euthyna vault<br/>owners, roles, recovery]
-    R[starknet-gate-relay]
-    M[MPC network<br/>Chain Signatures]
-  end
-  subgraph SN["Starknet"]
+  subgraph SN["Starknet: the vault"]
+    V[EuthynaVault<br/>owners, threshold, admin delay]
+    HB[VaultHub<br/>factory, gate registry,<br/>SignRequested]
     G[RoleGate<br/>hidden EVM rules + budget notes]
-    P[PrivateRoleAccount x N<br/>treasury, agents, exits]
+    P[PrivateRoleAccount x N<br/>owner = vault]
     S[STRK20 privacy pool<br/>StarkWare]
     H[Herodotus Satellite<br/>proven Ethereum state]
+  end
+  subgraph NEAR["NEAR: signer arm"]
+    R[euthyna-signer<br/>no owner, no key]
+    M[MPC network<br/>Chain Signatures]
   end
   X[Ethereum, Base, Arbitrum,<br/>Solana, Bitcoin...]
   I[NEAR Intents 1Click]
 
-  O --> V
-  V -- admin: policy hashes, agents --> G
-  V -- owner key secp256k1 via MPC --> P
+  O -- propose / approve --> V
+  V -- SignForeign --> HB
+  V -- Call: admin of gate --> G
+  V -- ApproveHash --> P
   A -- private request + proof --> G
   A -- private pool tx --> P
   P <--> S
   G -. reads .-> H
-  G -- "Authorized(H)" event --> R
+  G -- publish: request_gate_signature --> HB
+  HB -- "SignRequested(vault, path, curve, H)" --> R
   R -- verify_foreign_transaction --> M
-  M -- reads Starknet --> G
-  R -- sign(H, agent path) --> M
+  M -- reads Starknet --> HB
+  R -- "sign(H, euthyna/vault/path)" --> M
   M -- signed tx --> X
   X <--> I <--> P
+```
+
+## 0. The vault (`EuthynaVault`, `VaultHub`, `euthyna-signer`)
+
+- Owners: Starknet accounts (approve by calling `approve`) and Ethereum keys (approve with
+  `personal_sign` over `approval_digest = H(tag, chain, vault, id, action_hash)`, relayed by anyone).
+- A proposal stores only `action_hash`: the action stays private until execution. Execution checks
+  the threshold on the current owner set (a removed owner's approval no longer counts).
+- Actions: `SignForeign(path, curve, payload)` (wallet on another chain), `Call` (Starknet calls:
+  tokens, gate administration), `ApproveHash(account, hash)` (owner override of a private account),
+  `AddOwner`, `RemoveOwner`, `SetThreshold`, `SetAdminDelay` (the last four wait `admin_delay`).
+- `VaultHub` emits `SignRequested { vault, path_id, curve, payload_hash }` only for a vault it
+  created or a gate that vault registered (`register_gate` checks the gate's admin and hub).
+  One request per (vault, path, curve, hash).
+- Wallets: NEAR MPC keys derived from (`euthyna-signer`, `euthyna/<vault>/<path_id>`): secp256k1 for
+  EVM / Bitcoin (hash signed as is), ed25519 for Solana (message checked against its keccak256).
+- `euthyna-signer` has no admin method and no access key (deleted after deployment): nobody, Euthyna
+  included, can make it sign anything the hub did not request. Changing the hub = a new signer arm
+  (new addresses).
+
+```mermaid
+sequenceDiagram
+  participant O1 as Owner 1 (Starknet wallet)
+  participant O2 as Owner 2 (MetaMask)
+  participant V as EuthynaVault
+  participant HB as VaultHub
+  participant R as euthyna-signer (NEAR)
+  participant M as NEAR MPC
+  participant E as Ethereum / Solana / ...
+  O1->>V: propose(action_hash)
+  O2-->>O1: personal_sign(approval_digest)
+  O1->>V: approve_with_signature(id, owner2, sig)
+  O1->>V: execute(id, SignForeign(path, curve, payload))
+  V->>HB: request_signature
+  HB-->>R: event SignRequested(vault, path, curve, H)
+  O1->>R: sign(payload, message?)
+  R->>M: verify_foreign_transaction (nodes read Starknet)
+  R->>M: sign(H or message, euthyna/vault/path)
+  M-->>O1: signature
+  O1->>E: broadcast
 ```
 
 ## 1. Hidden rules for EVM actions (`RoleGate`)
@@ -46,7 +89,7 @@ sequenceDiagram
   participant A as Agent
   participant PV as Prover (virtual block)
   participant G as RoleGate (Starknet)
-  participant R as NEAR relay
+  participant R as euthyna-signer (NEAR)
   participant M as NEAR MPC
   participant E as Ethereum / Base / ...
   A->>PV: authorize(tx, hidden policy, budget note, state blocks, sig)
@@ -55,15 +98,17 @@ sequenceDiagram
   PV-->>A: proof + proof facts
   A->>G: publish(agent, H, nullifier, new note) + proof
   G->>G: proof facts contain the message, consume budget note
-  G-->>R: event Authorized(agent, path, H)
-  A->>R: relay(payload)
+  G->>G: event Authorized(agent, path, H)
+  G-->>R: hub event SignRequested(vault, path, secp256k1, H)
+  A->>R: sign(payload)
   R->>M: verify_foreign_transaction (nodes read Starknet)
   M-->>R: attested
-  R->>M: sign(H, euthyna-sn-gate/agent/path)
+  R->>M: sign(H, euthyna/vault/path)
   M-->>A: secp256k1 signature
   A->>E: broadcast signed EIP-1559 tx
 ```
 
+The agent's `path_id` is a vault wallet: the vault decides which wallet each agent may use.
 On chain (public): agent id, path id, the hash `H`, a random nullifier, a random note commitment.
 Never on chain: the policy, the transaction fields before broadcast, the budget state.
 
@@ -73,7 +118,7 @@ The budget state `(window_start, spent)` is a private note: `commitment = H(gate
 window_start, spent, salt)`, `nullifier = H(gate, agent, salt)`. Each request opens the current note
 (must exist, must not be spent), adds the amount, rolls the window after `period`, and creates the
 next note. One note can be spent once: two requests proven in parallel cannot both be published.
-The admin can `reset_budget` (new epoch: old notes no longer open).
+The admin (the vault, through `Call`) can `reset_budget` (new epoch: old notes no longer open).
 
 ### Conditions on Ethereum state
 
@@ -97,8 +142,9 @@ flowchart LR
 - Each account checks its hidden policy in `is_custom_signature_valid`, called by the pool inside the
   proven virtual execution: recipients, per-token cap per transaction, withdrawals, external
   contracts, expiry.
-- `is_valid_signature` accepts only the owner (NEAR MPC key): the pool falls back to it when custom
-  validation fails, so accepting the agent there would bypass the policy.
+- `is_valid_signature` accepts only the owner: the vault (signature `[2]`, hash approved by the
+  multisig with `ApproveHash`) or an optional Ethereum owner key. The pool falls back to it when
+  custom validation fails, so accepting the agent there would bypass the policy.
 - Public leaks of STRK20: deposits and withdrawals (address, token, amount); a new channel publishes
   the recipient once; the withdrawer is encrypted for the auditor only.
 
@@ -121,9 +167,11 @@ from public storage, but cannot spend (spending needs the account signature).
 | Prover operator | the request, the hidden policy, the budget state |
 | STRK20 auditor | viewing keys (encrypted to it), hence balances |
 | NEAR MPC nodes | the Starknet event and the hash they sign |
+| Vault owners | everything the vault decides; proposals are hashes until executed |
 
 - Rules inside the STRK20 account are stateless (view): caps are per transaction there; the
   rolling budget lives in `RoleGate`.
 - A self-hosted prover is the only way to keep requests from the prover operator.
-- `PrivateRoleAccount` owner path signs the raw Starknet tx hash: the NEAR vault cannot check what it
-  signs (an EIP-712 path, like StarkWare's `Eth712Account`, is the fix).
+- `ApproveHash` approves a raw Starknet transaction hash: owners must recompute it from the
+  transaction they review (client) before approving.
+- Next: passkey owners (secp256r1 / WebAuthn), Bitcoin message owners, recovery.

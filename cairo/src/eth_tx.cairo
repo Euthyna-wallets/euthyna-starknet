@@ -113,8 +113,8 @@ pub fn signing_hash(tx: @Eip1559Tx) -> u256 {
     keccak_be(@encode_unsigned(tx))
 }
 
-/// ERC-20 `transfer(address,uint256)` decoding: returns (recipient, amount) when `data` is exactly a
-/// transfer call.
+/// ERC-20 `transfer(address,uint256)` decoding: returns (recipient, amount) when `data` is exactly
+/// a transfer call.
 pub fn decode_erc20_transfer(data: @ByteArray) -> Option<(EthAddress, u256)> {
     if data.len() != 68 {
         return None;

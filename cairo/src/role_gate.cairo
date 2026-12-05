@@ -69,6 +69,8 @@ pub struct BudgetWitness {
 pub trait IRoleGate<T> {
     fn get_admin(self: @T) -> starknet::ContractAddress;
     fn get_fact_registry(self: @T) -> starknet::ContractAddress;
+    /// Vault hub that turns published authorizations into NEAR signature requests (zero: none).
+    fn get_hub(self: @T) -> starknet::ContractAddress;
     fn get_agent(self: @T, agent_id: felt252) -> AgentRecord;
     fn is_published(self: @T, payload_hash: u256) -> bool;
     fn is_budget_note(self: @T, commitment: felt252) -> bool;
@@ -161,6 +163,7 @@ pub fn auth_message_body(
 #[starknet::contract(account)]
 pub mod RoleGate {
     use core::ecdsa::check_ecdsa_signature;
+    use core::num::traits::Zero;
     use starknet::account::Call;
     use starknet::storage::{
         Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
@@ -176,6 +179,7 @@ pub mod RoleGate {
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
     use crate::gate_policy::{EthStateCondition, GatePolicy, check_eth_tx, gate_policy_commitment};
+    use crate::vault_hub::{IVaultHubDispatcher, IVaultHubDispatcherTrait};
     use crate::virtual_os::{
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
     };
@@ -188,6 +192,7 @@ pub mod RoleGate {
     struct Storage {
         admin: ContractAddress,
         fact_registry: ContractAddress,
+        hub: ContractAddress,
         proof_validity_blocks: u64,
         agents: Map<felt252, AgentRecord>,
         published: Map<u256, bool>,
@@ -245,7 +250,9 @@ pub mod RoleGate {
         admin: ContractAddress,
         proof_validity_blocks: u64,
         fact_registry: ContractAddress,
+        hub: ContractAddress,
     ) {
+        self.hub.write(hub);
         self.admin.write(admin);
         self.proof_validity_blocks.write(proof_validity_blocks);
         self.fact_registry.write(fact_registry);
@@ -259,6 +266,10 @@ pub mod RoleGate {
 
         fn get_fact_registry(self: @ContractState) -> ContractAddress {
             self.fact_registry.read()
+        }
+
+        fn get_hub(self: @ContractState) -> ContractAddress {
+            self.hub.read()
         }
 
         fn get_agent(self: @ContractState, agent_id: felt252) -> AgentRecord {
@@ -299,7 +310,9 @@ pub mod RoleGate {
             self.emit(AgentRegistered { agent_id, path_id });
         }
 
-        fn set_agent_policy(ref self: ContractState, agent_id: felt252, policy_commitment: felt252) {
+        fn set_agent_policy(
+            ref self: ContractState, agent_id: felt252, policy_commitment: felt252,
+        ) {
             self.assert_admin();
             let mut record = self.agents.read(agent_id);
             assert(record.public_key != 0, errors::UNKNOWN_AGENT);
@@ -349,7 +362,9 @@ pub mod RoleGate {
                 new_budget_note,
             );
             let payload = message_payload(this, body.span());
-            assert_proven_message(message_hash(this, payload.span()), self.proof_validity_blocks.read());
+            assert_proven_message(
+                message_hash(this, payload.span()), self.proof_validity_blocks.read(),
+            );
             if budget_nullifier != 0 {
                 assert(!self.budget_nullifiers.read(budget_nullifier), errors::BUDGET_NOTE_SPENT);
                 self.budget_nullifiers.write(budget_nullifier, true);
@@ -357,6 +372,11 @@ pub mod RoleGate {
             }
             self.published.write(payload_hash, true);
             self.emit(Authorized { agent_id, path_id: record.path_id, payload_hash });
+            let hub = self.hub.read();
+            if hub.is_non_zero() {
+                IVaultHubDispatcher { contract_address: hub }
+                    .request_gate_signature(record.path_id, payload_hash);
+            }
         }
     }
 
@@ -389,8 +409,13 @@ pub mod RoleGate {
             let record = self.agents.read(agent_id);
             assert(record.active, errors::UNKNOWN_AGENT);
             let payload_hash = signing_hash(@tx);
-            let request_hash = agent_request_hash(get_tx_info().chain_id, this, agent_id, payload_hash);
-            assert(check_ecdsa_signature(request_hash, record.public_key, r, s), errors::INVALID_SIGNATURE);
+            let request_hash = agent_request_hash(
+                get_tx_info().chain_id, this, agent_id, payload_hash,
+            );
+            assert(
+                check_ecdsa_signature(request_hash, record.public_key, r, s),
+                errors::INVALID_SIGNATURE,
+            );
             assert(
                 gate_policy_commitment(@policy) == record.policy_commitment,
                 errors::COMMITMENT_MISMATCH,
@@ -407,19 +432,30 @@ pub mod RoleGate {
             let (nullifier, new_note) = if policy.budget.period == 0 {
                 (0, 0)
             } else {
-                let current = budget_note_commitment(this, agent_id, record.budget_epoch, @witness.note);
+                let current = budget_note_commitment(
+                    this, agent_id, record.budget_epoch, @witness.note,
+                );
                 assert(self.budget_notes.read(current), errors::UNKNOWN_BUDGET_NOTE);
                 let nullifier = budget_nullifier(this, agent_id, witness.note.salt);
                 assert(!self.budget_nullifiers.read(nullifier), errors::BUDGET_NOTE_SPENT);
                 let next = next_budget_note(
-                    @witness.note, policy.budget.period, policy.budget.limit, amount, now,
+                    @witness.note,
+                    policy.budget.period,
+                    policy.budget.limit,
+                    amount,
+                    now,
                     witness.new_salt,
                 );
                 (nullifier, budget_note_commitment(this, agent_id, record.budget_epoch, @next))
             };
 
             let body = auth_message_body(
-                agent_id, record.path_id, record.policy_commitment, payload_hash, nullifier, new_note,
+                agent_id,
+                record.path_id,
+                record.policy_commitment,
+                payload_hash,
+                nullifier,
+                new_note,
             );
             let payload = message_payload(this, body.span());
             send_message_to_l1_syscall(to_address: 0, payload: payload.span()).unwrap_syscall();
@@ -439,7 +475,9 @@ pub mod RoleGate {
             if conditions.is_empty() {
                 return;
             }
-            let registry = IEvmFactRegistryDispatcher { contract_address: self.fact_registry.read() };
+            let registry = IEvmFactRegistryDispatcher {
+                contract_address: self.fact_registry.read(),
+            };
             let mut i = 0;
             while i != conditions.len() {
                 let condition = *conditions[i];
@@ -454,7 +492,9 @@ pub mod RoleGate {
                 let timestamp = registry
                     .headerFieldSafe(condition.chain_id, block, BlockHeaderField::TIMESTAMP)
                     .expect(errors::ETH_STATE_NOT_PROVEN);
-                assert(now.into() <= timestamp + condition.max_age.into(), errors::ETH_STATE_TOO_OLD);
+                assert(
+                    now.into() <= timestamp + condition.max_age.into(), errors::ETH_STATE_TOO_OLD,
+                );
                 i += 1;
             }
         }

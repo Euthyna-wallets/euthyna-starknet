@@ -38,7 +38,11 @@ pub trait IEvmFactRegistry<T> {
 #[starknet::interface]
 pub trait IMockEvmFactRegistry<T> {
     fn set_slot(
-        ref self: T, chain_id: u256, block_number: u256, account: EthAddress, slot_index: u256,
+        ref self: T,
+        chain_id: u256,
+        block_number: u256,
+        account: EthAddress,
+        slot_index: u256,
         value: u256,
     );
     fn set_timestamp(ref self: T, chain_id: u256, block_number: u256, timestamp: u256);
@@ -102,7 +106,9 @@ pub mod MockEvmFactRegistry {
             self.slot_value.write(key, value);
         }
 
-        fn set_timestamp(ref self: ContractState, chain_id: u256, block_number: u256, timestamp: u256) {
+        fn set_timestamp(
+            ref self: ContractState, chain_id: u256, block_number: u256, timestamp: u256,
+        ) {
             self.timestamp_set.write((chain_id, block_number), true);
             self.timestamp_value.write((chain_id, block_number), timestamp);
         }

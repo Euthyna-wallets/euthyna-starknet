@@ -1,0 +1,131 @@
+// Euthyna vault client: action encoding (same Serde as `cairo/src/vault.cairo`), proposal hashes,
+// Ethereum owner approvals (`personal_sign`), and the vault's wallet addresses on other chains.
+import { hash, shortString } from "starknet";
+import { keccak256, toHex } from "viem";
+import { base58Decode } from "./mpc.mjs";
+
+export const OWNER_STARKNET = 0n;
+export const OWNER_ETHEREUM = 1n;
+export const DOMAIN_SECP256K1 = 0n;
+export const DOMAIN_ED25519 = 1n;
+const ACTION_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_ACTION_V1"));
+const APPROVAL_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_APPROVAL_V1"));
+const ACTION_INDEX = { SignForeign: 0n, Call: 1n, ApproveHash: 2n, AddOwner: 3n, RemoveOwner: 4n, SetThreshold: 5n, SetAdminDelay: 6n };
+
+const poseidon = (felts) => BigInt(hash.computePoseidonHashOnElements(felts.map((x) => BigInt(x))));
+const bytesOf = (value) => (typeof value === "string" ? Buffer.from(value.replace(/^0x/, ""), "hex") : Buffer.from(value));
+
+/** Cairo `ByteArray` Serde: [full words (31 bytes)..., pending word, pending length]. */
+export function encodeByteArray(bytes) {
+  const buf = bytesOf(bytes);
+  const full = Math.floor(buf.length / 31);
+  const out = [BigInt(full)];
+  for (let i = 0; i < full; i++) out.push(BigInt(`0x${buf.subarray(i * 31, i * 31 + 31).toString("hex")}`));
+  const rest = buf.subarray(full * 31);
+  out.push(rest.length ? BigInt(`0x${rest.toString("hex")}`) : 0n, BigInt(rest.length));
+  return out;
+}
+
+export const owner = (kind, id) => ({ kind: BigInt(kind), id: BigInt(id) });
+const encodeOwner = (o) => [o.kind, o.id];
+
+/** `calls: [{ to, selector, calldata }]` (selector as felt). */
+const encodeCalls = (calls) => [
+  BigInt(calls.length),
+  ...calls.flatMap((c) => [BigInt(c.to), BigInt(c.selector), BigInt(c.calldata.length), ...c.calldata.map(BigInt)]),
+];
+
+/** `action`: `{ SignForeign: { pathId, domain, payload } }`, `{ Call: calls }`,
+ *  `{ ApproveHash: { account, hash } }`, `{ AddOwner: owner }`, `{ RemoveOwner: owner }`,
+ *  `{ SetThreshold: n }`, `{ SetAdminDelay: seconds }`. */
+export function encodeAction(action) {
+  const [[name, value]] = Object.entries(action);
+  const index = ACTION_INDEX[name];
+  if (index === undefined) throw new Error(`unknown action ${name}`);
+  switch (name) {
+    case "SignForeign":
+      return [index, BigInt(value.pathId), BigInt(value.domain), ...encodeByteArray(value.payload)];
+    case "Call":
+      return [index, ...encodeCalls(value)];
+    case "ApproveHash":
+      return [index, BigInt(value.account), BigInt(value.hash)];
+    case "AddOwner":
+    case "RemoveOwner":
+      return [index, ...encodeOwner(value)];
+    default:
+      return [index, BigInt(value)];
+  }
+}
+
+export const actionHash = (action) => poseidon([ACTION_TAG, ...encodeAction(action)]);
+
+export const approvalDigest = ({ chainId, vault, id, actionHash: h }) =>
+  poseidon([APPROVAL_TAG, chainId, vault, id, h]);
+
+export const hex32 = (value) => `0x${BigInt(value).toString(16).padStart(64, "0")}`;
+
+/** Ethereum owner approval: `personal_sign` of the 32-byte digest (MetaMask, Rabby, Ledger...).
+ *  `account`: a viem account (or wallet client with `signMessage`). Returns the vault call args. */
+export async function ethApproval({ account, digest }) {
+  const signature = await account.signMessage({ message: { raw: hex32(digest) } });
+  const r = BigInt(signature.slice(0, 66));
+  const s = BigInt(`0x${signature.slice(66, 130)}`);
+  const v = parseInt(signature.slice(130, 132), 16);
+  return { r, s, yParity: v === 28 || v === 1 };
+}
+
+/** Calldata of `approve_with_signature(id, eth_owner, r: u256, s: u256, y_parity)`. */
+export const approveWithSignatureCalldata = ({ id, ethOwner, r, s, yParity }) => {
+  const mask = (1n << 128n) - 1n;
+  return [id, ethOwner, r & mask, r >> 128n, s & mask, s >> 128n, yParity ? 1n : 0n].map((x) => BigInt(x));
+};
+
+/** Calldata of `execute(id, action)`. */
+export const executeCalldata = (id, action) => [BigInt(id), ...encodeAction(action)];
+
+/** Hash bound in `SignRequested`: the hash itself (secp256k1) or keccak256 of the message. */
+export function requestPayloadHash(domain, payload) {
+  const bytes = bytesOf(payload);
+  if (BigInt(domain) === DOMAIN_SECP256K1) {
+    if (bytes.length !== 32) throw new Error("secp256k1 payload must be 32 bytes");
+    return BigInt(`0x${bytes.toString("hex")}`);
+  }
+  return BigInt(keccak256(toHex(bytes)));
+}
+
+/** Wallet derivation path, as `near/euthyna-signer` builds it. */
+export const walletPath = (vault, pathId) =>
+  `euthyna/${BigInt(vault).toString(16).padStart(64, "0")}/${BigInt(pathId).toString(16).padStart(64, "0")}`;
+
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+export function base58Encode(bytes) {
+  let value = BigInt(`0x${Buffer.from(bytes).toString("hex") || "0"}`);
+  let out = "";
+  while (value > 0n) {
+    out = B58[Number(value % 58n)] + out;
+    value /= 58n;
+  }
+  for (const b of bytes) {
+    if (b !== 0) break;
+    out = `1${out}`;
+  }
+  return out;
+}
+
+/** Vault wallets: EVM address (domain 0) and Solana address (domain 1, ed25519 key = address). */
+export async function vaultWallets({ provider, mpc, signer, vault, pathId, secp256k1Domain = 0, ed25519Domain = 1 }) {
+  const path = walletPath(vault, pathId);
+  const key = (domain_id) =>
+    provider.callFunction({ contractId: mpc, method: "derived_public_key", args: { path, predecessor: signer, domain_id } });
+  const [secp, ed] = await Promise.all([key(secp256k1Domain), key(ed25519Domain)]);
+  const raw = base58Decode(secp.replace("secp256k1:", ""));
+  return {
+    path,
+    evm: `0x${keccak256(`0x${raw.toString("hex")}`).slice(-40)}`,
+    solana: ed.replace("ed25519:", ""),
+  };
+}
+
+export const isSignRequestedFrom = (hub) => (event) =>
+  BigInt(event.from_address) === BigInt(hub) &&
+  BigInt(event.keys[0]) === BigInt(hash.getSelectorFromName("SignRequested"));

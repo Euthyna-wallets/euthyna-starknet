@@ -1,0 +1,12 @@
+import * as v from "../vault.mjs";
+import { shortString } from "starknet";
+import { hashMessage } from "viem";
+const s = (x) => BigInt(shortString.encodeShortString(x));
+const evm = { SignForeign: { pathId: s("evm/treasury"), domain: 0n, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
+const sol = { SignForeign: { pathId: s("sol/ops"), domain: 1n, payload: Buffer.from("a Solana message longer than thirty-one bytes!") } };
+const call = { Call: [{ to: 0x1234n, selector: 0x99n, calldata: [1n, 2n] }] };
+const add = { AddOwner: v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An) };
+for (const a of [evm, sol, call, add, { SetThreshold: 2 }, { ApproveHash: { account: 0x55n, hash: 0x66n } }]) console.log("0x"+v.actionHash(a).toString(16));
+const d = v.approvalDigest({ chainId: s("SN_SEPOLIA"), vault: 0x1234n, id: 1n, actionHash: v.actionHash(evm) });
+console.log("digest 0x"+d.toString(16), "personal", hashMessage({ raw: v.hex32(d) }));
+console.log("solhash 0x"+v.requestPayloadHash(1, Buffer.from("a Solana message longer than thirty-one bytes!")).toString(16));
