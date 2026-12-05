@@ -34,6 +34,10 @@ Live runs on public test networks (2026-12-05):
 - Starknet Sepolia: `VaultHub` `0x02bf8d6daa543841ff147bec7aefc23877673be056d88f63bae7e464f7192848`
   (address predicted from code before deployment), `EuthynaVault`
   `0x05e9d0752f30a6f280fe40d031018d58a7fdc633b5f2111ed73bf319a5a8de5c`.
+- `RoleGate` `0x05c4aa2a0bca9d94eb9ac9335fc383fb393becc85c76f4d8f6a93346b6feef77`, administered by
+  the vault and registered in the hub by a vault action. An AI agent registered by the vault
+  (`0x16a851d0…ea58`): on chain only its key, the commitment of its hidden policy, its vault
+  wallet and its budget note; `publish` without a proof is refused (`EMPTY_PROOF_FACTS`).
 - Signer arm `signer-v2.euthyna-sn-relay-470256.testnet` for that hub, then locked (no access key).
   It refuses events not emitted by the hub. (`signer.euthyna-sn-relay-470256.testnet` is a locked
   arm of an older hub address, unused.)
@@ -48,9 +52,9 @@ Live runs on public test networks (2026-12-05):
 - Herodotus Satellite on Starknet Sepolia answers the gate's interface.
 - NEAR Intents 1Click quotes Base USDC → Starknet STRK → Solana USDC.
 
-Not yet run live: `RoleGate` / `PrivateRoleAccount` on Sepolia (`DEPLOY_GATE=1`; declaring each
-large class costs ~40 STRK) and a real STARK proof of the gate / accounts (StarkWare's transaction
-prover, Docker: `client/prove_and_publish.mjs`).
+Not yet run live: `PrivateRoleAccount` on Sepolia (declaring it costs ~16 STRK; declares cost
+~135k L2 gas per Sierra felt) and a real STARK proof of the gate / accounts (StarkWare's
+transaction prover, Docker: `client/prove_and_publish.mjs`).
 
 Sepolia notes (2026-12-05): declares only accept Sierra 1.10.0 (Cairo 2.22), with a Blake compiled
 class hash; some public RPC nodes cannot compile it yet (estimation fails, or the gateway error is

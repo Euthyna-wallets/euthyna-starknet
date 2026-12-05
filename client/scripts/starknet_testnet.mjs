@@ -23,16 +23,26 @@ import { tx as sampleTx } from "./vectors.mjs";
 // compile it yet (fee estimation fails), so fees are bounded explicitly and ZAN's node is used.
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia";
 // The account must hold max_amount x max_price for each resource: keep caps close to need.
+// L2 gas price cap: current price + 5%.
+const latest = await fetch(RPC, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_getBlockWithTxHashes", params: ["latest"] }),
+}).then((res) => res.json());
+const L2_PRICE = (BigInt(latest.result.l2_gas_price.price_in_fri) * 105n) / 100n;
 const bounds = (l2) => ({
   resourceBounds: {
     l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n },
-    l2_gas: { max_amount: l2, max_price_per_unit: 25_000_000_000n },
+    l2_gas: { max_amount: l2, max_price_per_unit: L2_PRICE },
     l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 400_000_000n },
   },
 });
-const BOUNDS = bounds(150_000_000n);
-// Declare gas grows with class size (EuthynaVault ~1.9e9 L2 gas on Sepolia, 2026-12-05).
-const declareBounds = (contract) => bounds(BigInt(contract.sierra_program.length) * 160_000n);
+const BOUNDS = bounds(BigInt(process.env.INVOKE_GAS ?? 80_000_000));
+// Declare gas grows with class size: EuthynaVault (14 088 Sierra felts) used 1.905e9 L2 gas on
+// Sepolia (2026-12-05), i.e. ~135k per felt. A cap that is too low is refused before inclusion
+// (nothing is charged), with the gas actually needed in the error.
+const declareBounds = (contract) =>
+  bounds(BigInt(contract.sierra_program.length) * BigInt(process.env.GAS_PER_FELT ?? 137_000));
 const STRK = "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d";
 const HUB_SALT = shortString.encodeShortString("euthyna-hub-v1");
 const HOME = os.homedir();
@@ -194,4 +204,36 @@ if (cmd === "loop-sol") {
   const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), base58Decode(wallets.solana)]), format: "der", type: "spki" });
   const ok = crypto.verify(null, message, pub, Buffer.from(sig.signature));
   console.log("Solana wallet", wallets.solana, "ed25519 signature", ok ? "VALID" : "INVALID");
+}
+
+// The vault registers an AI agent on its gate (hidden policy: only its commitment goes on chain),
+// bound to the vault's EVM wallet "evm/testnet". Then checks on chain what is public.
+if (cmd === "agent") {
+  const g = await import("../gate.mjs");
+  const { policy } = await import("./vectors.mjs");
+  const { ec } = await import("starknet");
+  const agentKey = `0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`;
+  const agentId = g.randomSalt();
+  const pathId = BigInt(shortString.encodeShortString("evm/testnet"));
+  const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
+  const commitment = g.policyCommitment(policy);
+  const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), commitment, pathId, g.budgetNoteCommitment({ gate: BigInt(state.gate), agentId, note })];
+  const action = { Call: [{ to: BigInt(state.gate), selector: BigInt(hash.getSelectorFromName("register_agent")), calldata }] };
+  const { transaction_hash } = await vaultDo(action);
+  console.log("vault execute(register_agent)", transaction_hash);
+  const record = await provider.callContract({ contractAddress: state.gate, entrypoint: "get_agent", calldata: [num.toHex(agentId)] });
+  console.log("on chain agent record [public key, policy commitment, path, epoch, active]:", record.join(" "));
+  console.log("policy commitment matches the hidden policy:", BigInt(record[1]) === commitment);
+  const [admin] = await provider.callContract({ contractAddress: state.gate, entrypoint: "get_admin", calldata: [] });
+  const [gateVault] = await provider.callContract({ contractAddress: state.hub, entrypoint: "gate_vault", calldata: [state.gate] });
+  console.log("gate admin = vault:", BigInt(admin) === BigInt(state.vault), "| hub knows the gate for this vault:", BigInt(gateVault) === BigInt(state.vault));
+  // Publishing without a proof must fail (simulated call, no fee).
+  try {
+    await provider.callContract({ contractAddress: state.gate, entrypoint: "publish", calldata: [num.toHex(agentId), "0x1", "0x0", "0x0", "0x0"] });
+    console.log("publish without proof: ACCEPTED (unexpected)");
+  } catch (e) {
+    console.log("publish without proof refused:", (String(e.message).match(/0x[0-9a-f]+ \('[^']+'\)/) ?? [String(e.message).slice(0, 120)])[0]);
+  }
+  state.agent = { agentId: num.toHex(agentId), agentKey, note: { windowStart: "0", spent: "0", salt: num.toHex(note.salt) } };
+  save();
 }
