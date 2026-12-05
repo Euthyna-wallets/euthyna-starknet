@@ -57,8 +57,15 @@ Live runs on public test networks (2026-12-05):
   Base Sepolia transaction from the vault wallet `evm/ops` (`0xa0323e152e9203b836b7b1b9925743412bfc4529`,
   31 s); broadcast reached Base Sepolia and was refused only for funds (`have 0`). Re-sending the
   same transaction is refused by the hub (`ALREADY_REQUESTED`).
-- The Sepolia vault predates `propose_with_signature` (gasless proposals by Ethereum / passkey
-  owners): redeclaring the vault class costs ~44 STRK.
+- Gasless vault v2 (`client/scripts/gasless_live.mjs`), all addresses predicted before deployment:
+  hub v2 `0x02ee4284fa7b4cc77d4fa64154797c2d26c831dbcdd50b5f46f8fc4f1ae01f3f`, vault
+  `0x0203e47b8591f1c5202f0f6b6a4a187aef4aa4976fdad8959081f5aefb5d269f` (owners: an Ethereum key and
+  a passkey, threshold 2; guardian: a Starknet account), locked signer arm
+  `signer-v3.euthyna-sn-relay-470256.testnet`. The Ethereum owner proposed by `personal_sign`, the
+  passkey owner approved by a WebAuthn assertion, the relayer paid every fee: Base Sepolia
+  transaction `0xf16e1c87582be3c610cbe1c09d071fe4a419b9b49f8d42cc83d5d8bdd02925b2` from the vault
+  wallet `0x591a962a8d2711ac6712a83f9fade690f7713752`, mined in block 67793760 (31.7 s from the
+  Starknet execution).
 
 Not yet run live: `PrivateRoleAccount` on Sepolia (declaring it costs ~16 STRK; declares cost
 ~135k L2 gas per Sierra felt) and a real STARK proof of the gate / accounts (StarkWare's
