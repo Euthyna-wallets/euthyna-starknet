@@ -9,7 +9,7 @@
 //! - V itself (an `Action::SignForeign` executed by its owners);
 //! - a role gate registered by V (an agent authorization proven under V's hidden policy).
 use starknet::{ClassHash, ContractAddress};
-use crate::vault::Owner;
+use crate::vault::VaultConfig;
 
 pub mod errors {
     pub const NOT_A_VAULT: felt252 = 'NOT_A_VAULT';
@@ -33,9 +33,7 @@ pub trait IVaultHub<T> {
     fn is_requested(
         self: @T, vault: ContractAddress, path_id: felt252, domain: u64, payload_hash: u256,
     ) -> bool;
-    fn create_vault(
-        ref self: T, owners: Span<Owner>, threshold: u32, admin_delay: u64, salt: felt252,
-    ) -> ContractAddress;
+    fn create_vault(ref self: T, config: VaultConfig, salt: felt252) -> ContractAddress;
     /// Called by a vault (through an approved `Action::Call`): attach a role gate it administers.
     fn register_gate(ref self: T, gate: ContractAddress);
     /// Called by a vault: sign `payload` with its wallet `path_id`.
@@ -75,7 +73,7 @@ pub mod VaultHub {
         ClassHash, ContractAddress, SyscallResultTrait, get_caller_address, get_contract_address,
     };
     use crate::role_gate::{IRoleGateDispatcher, IRoleGateDispatcherTrait};
-    use crate::vault::{DOMAIN_SECP256K1, Owner};
+    use crate::vault::{DOMAIN_SECP256K1, VaultConfig};
     use super::{errors, payload_hash};
 
     #[storage]
@@ -148,17 +146,11 @@ pub mod VaultHub {
         }
 
         fn create_vault(
-            ref self: ContractState,
-            owners: Span<Owner>,
-            threshold: u32,
-            admin_delay: u64,
-            salt: felt252,
+            ref self: ContractState, config: VaultConfig, salt: felt252,
         ) -> ContractAddress {
             let mut calldata = array![];
             get_contract_address().serialize(ref calldata);
-            owners.serialize(ref calldata);
-            threshold.serialize(ref calldata);
-            admin_delay.serialize(ref calldata);
+            config.serialize(ref calldata);
             // Caller in the salt: nobody can front-run a vault address someone else announced.
             let salt = core::poseidon::poseidon_hash_span(
                 array![get_caller_address().into(), salt].span(),

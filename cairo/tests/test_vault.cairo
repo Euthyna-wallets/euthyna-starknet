@@ -12,15 +12,22 @@ use euthyna_starknet::role_gate::{
 use euthyna_starknet::vault::{
     Action, DOMAIN_ED25519, DOMAIN_SECP256K1, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait,
     IEuthynaVaultSafeDispatcher, IEuthynaVaultSafeDispatcherTrait, OWNER_ETHEREUM, OWNER_STARKNET,
-    Owner, action_hash, eth_personal_sign_hash,
+    Owner, SIGNER_ETHEREUM, SIGNER_PASSKEY, SIGNER_STARKNET, VaultConfig, action_hash,
+    eth_personal_sign_hash, owners_hash,
 };
 use euthyna_starknet::vault_hub::{
     IVaultHubDispatcher, IVaultHubDispatcherTrait, IVaultHubSafeDispatcher,
     IVaultHubSafeDispatcherTrait, VaultHub,
 };
 use euthyna_starknet::virtual_os::{ProofFacts, VIRTUAL_SNOS, VIRTUAL_SNOS0, message_hash};
+use euthyna_starknet::webauthn::{
+    WebauthnSignature, base64url, challenge_bytes, passkey_id, signed_hash,
+};
 use snforge_std::signature::secp256k1_curve::{
     Secp256k1CurveKeyPair, Secp256k1CurveKeyPairImpl, Secp256k1CurveSignerImpl,
+};
+use snforge_std::signature::secp256r1_curve::{
+    Secp256r1CurveKeyPair, Secp256r1CurveKeyPairImpl, Secp256r1CurveSignerImpl,
 };
 use snforge_std::signature::stark_curve::{
     StarkCurveKeyPair, StarkCurveKeyPairImpl, StarkCurveSignerImpl,
@@ -34,7 +41,7 @@ use snforge_std::{
 };
 use starknet::account::Call;
 use starknet::eth_signature::public_key_point_to_eth_address;
-use starknet::secp256_trait::signature_from_vrs;
+use starknet::secp256_trait::{Secp256PointTrait, signature_from_vrs};
 use starknet::{ContractAddress, EthAddress, ResourcesBounds};
 
 const ALICE: felt252 = 'ALICE'; // Starknet wallet owner
@@ -44,6 +51,9 @@ const BLOCK: u64 = 1000;
 const DAY: u64 = 86400;
 const ADMIN_DELAY: u64 = 2 * DAY;
 const EVM_WALLET: felt252 = 'evm/treasury';
+const RECOVERY_DELAY: u64 = 7 * DAY;
+const GUARDIAN_SN: felt252 = 'GUARDIAN_FRIEND';
+const CAROL: felt252 = 'CAROL';
 
 #[derive(Drop, Copy)]
 struct Setup {
@@ -94,21 +104,88 @@ fn setup() -> Setup {
     ];
     cheat_caller_address(hub, alice(), CheatSpan::TargetCalls(1));
     let vault = IVaultHubDispatcher { contract_address: hub }
-        .create_vault(owners.span(), 2, ADMIN_DELAY, 'acme');
+        .create_vault(config(owners.span(), 2, guardians().span(), 2), 'acme');
     Setup { hub, vault, bob, bob_address }
+}
+
+fn config(
+    owners: Span<Owner>, threshold: u32, guardians: Span<Owner>, guardian_threshold: u32,
+) -> VaultConfig {
+    VaultConfig {
+        owners,
+        threshold,
+        admin_delay: ADMIN_DELAY,
+        guardians,
+        guardian_threshold,
+        recovery_delay: RECOVERY_DELAY,
+    }
+}
+
+/// Guardians: a Starknet wallet (friend), an Ethereum key (accountant), a passkey (CEO's phone).
+fn guardians() -> Array<Owner> {
+    array![
+        Owner { kind: SIGNER_STARKNET, id: GUARDIAN_SN },
+        Owner {
+            kind: SIGNER_ETHEREUM,
+            id: public_key_point_to_eth_address(guardian_eth().public_key).into()
+        },
+        Owner { kind: SIGNER_PASSKEY, id: passkey_owner_id(passkey()) },
+    ]
+}
+
+fn guardian_eth() -> Secp256k1CurveKeyPair {
+    KeyPairTrait::from_secret_key(0x6a4d_u256)
+}
+
+fn passkey() -> Secp256r1CurveKeyPair {
+    KeyPairTrait::from_secret_key(0x9a55_u256)
+}
+
+fn passkey_owner_id(key: Secp256r1CurveKeyPair) -> felt252 {
+    let (x, y) = key.public_key.get_coordinates().unwrap();
+    passkey_id(x, y)
+}
+
+/// `personal_sign` of `digest`, as `[r_low, r_high, s_low, s_high, y_parity]`.
+fn eth_signature(key: Secp256k1CurveKeyPair, digest: felt252) -> Span<felt252> {
+    let hash = eth_personal_sign_hash(digest.into());
+    let (r, sig_s) = key.sign(hash).unwrap();
+    let address = public_key_point_to_eth_address(key.public_key);
+    let y_parity: felt252 = if starknet::eth_signature::is_eth_signature_valid(
+        hash, signature_from_vrs(27, r, sig_s), address,
+    )
+        .is_ok() {
+        0
+    } else {
+        1
+    };
+    array![r.low.into(), r.high.into(), sig_s.low.into(), sig_s.high.into(), y_parity].span()
+}
+
+/// WebAuthn assertion over `digest`, laid out as a browser does.
+fn passkey_signature(key: Secp256r1CurveKeyPair, digest: felt252) -> Span<felt252> {
+    let mut client_data_json: ByteArray = "{\"type\":\"webauthn.get\",\"challenge\":\"";
+    client_data_json.append(@base64url(@challenge_bytes(digest)));
+    client_data_json.append(@"\",\"origin\":\"https://euthyna.app\"}");
+    let mut authenticator_data: ByteArray = Default::default();
+    authenticator_data
+        .append_word(0x11111111111111111111111111111111111111111111111111111111111111, 31);
+    authenticator_data.append_byte(0x11);
+    authenticator_data.append_byte(0x05);
+    authenticator_data.append_word(0, 4);
+    let (r, sig_s) = key.sign(signed_hash(@authenticator_data, @client_data_json)).unwrap();
+    let (x, y) = key.public_key.get_coordinates().unwrap();
+    let mut out = array![];
+    WebauthnSignature { x, y, r, s: sig_s, authenticator_data, client_data_json }
+        .serialize(ref out);
+    out.span()
 }
 
 /// Bob signs the approval digest in his Ethereum wallet (`personal_sign`), anyone relays it.
 fn bob_approves(s: Setup, id: u64) {
-    let digest: u256 = vault_d(s).approval_digest(id).into();
-    let hash = eth_personal_sign_hash(digest);
-    let (r, sig_s) = s.bob.sign(hash).unwrap();
-    let y_parity = !starknet::eth_signature::is_eth_signature_valid(
-        hash, signature_from_vrs(27, r, sig_s), s.bob_address,
-    )
-        .is_ok();
+    let signature = eth_signature(s.bob, vault_d(s).approval_digest(id));
     cheat_caller_address(s.vault, STRANGER.try_into().unwrap(), CheatSpan::TargetCalls(1));
-    vault_d(s).approve_with_signature(id, s.bob_address.into(), r, sig_s, y_parity);
+    vault_d(s).approve_with_signature(id, owner_bob(s), signature);
 }
 
 fn alice_proposes(s: Setup, action: @Action) -> u64 {
@@ -142,7 +219,8 @@ fn test_hub_creates_vault_with_starknet_and_ethereum_owners() {
 #[test]
 fn test_threshold_above_owner_count_is_refused() {
     let mut calldata = array![];
-    ('HUB', array![owner_alice()].span(), 2_u32, 0_u64).serialize(ref calldata);
+    'HUB'.serialize(ref calldata);
+    config(array![owner_alice()].span(), 2, array![].span(), 0).serialize(ref calldata);
     let err = declare("EuthynaVault").unwrap().contract_class().deploy(@calldata).unwrap_err();
     assert_eq!(*err.at(0), 'BAD_THRESHOLD');
 }
@@ -300,16 +378,12 @@ fn test_ethereum_signature_of_another_key_is_refused() {
     let id = alice_proposes(s, @sign_action(1));
     let digest: u256 = vault_d(s).approval_digest(id).into();
     let mallory: Secp256k1CurveKeyPair = KeyPairTrait::from_secret_key(0xbad_u256);
-    let (r, sig_s) = mallory.sign(eth_personal_sign_hash(digest)).unwrap();
-    let mut refused = 0;
-    for parity in array![false, true] {
-        let res = vault_safe(s).approve_with_signature(id, s.bob_address.into(), r, sig_s, parity);
-        if res.is_err() {
-            assert_eq!(*res.unwrap_err().at(0), 'INVALID_SIGNATURE');
-            refused += 1;
-        }
-    }
-    assert_eq!(refused, 2);
+    let err = vault_safe(s)
+        .approve_with_signature(
+            id, owner_bob(s), eth_signature(mallory, digest.try_into().unwrap()),
+        )
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_SIGNATURE');
 }
 
 #[test]
@@ -356,7 +430,7 @@ fn test_removed_owner_approval_no_longer_counts() {
     assert_eq!(vault_d(s).get_owners(), array![owner_alice()]);
     assert_eq!(vault_d(s).approvals(pending_id), 1);
     let err = vault_safe(s)
-        .approve_with_signature(pending_id, s.bob_address.into(), 1, 1, false)
+        .approve_with_signature(pending_id, owner_bob(s), array![1, 0, 1, 0, 0].span())
         .unwrap_err();
     assert_eq!(*err.at(0), 'NOT_OWNER');
 }
@@ -569,4 +643,184 @@ fn test_vault_cannot_register_a_gate_it_does_not_administer() {
     let err = IVaultHubSafeDispatcher { contract_address: s.hub }.register_gate(gate).unwrap_err();
     stop_cheat_caller_address(s.hub);
     assert_eq!(*err.at(0), 'GATE_ADMIN_MISMATCH');
+}
+
+// ---------------------------------------------------------------- passkeys
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_passkey_owner_approves_with_face_id() {
+    let s = setup();
+    let phone: Secp256r1CurveKeyPair = KeyPairTrait::from_secret_key(0xface_u256);
+    let owner_phone = Owner { kind: SIGNER_PASSKEY, id: passkey_owner_id(phone) };
+    cheat_caller_address(s.hub, alice(), CheatSpan::TargetCalls(1));
+    let vault = hub_d(s)
+        .create_vault(
+            config(array![owner_alice(), owner_phone].span(), 2, array![].span(), 0), 'pk',
+        );
+    let s2 = Setup { hub: s.hub, vault, bob: s.bob, bob_address: s.bob_address };
+    let action = sign_action(0x77);
+    let id = alice_proposes(s2, @action);
+    // Another passkey cannot approve for this one.
+    let other: Secp256r1CurveKeyPair = KeyPairTrait::from_secret_key(0xbeef_u256);
+    let err = vault_safe(s2)
+        .approve_with_signature(
+            id, owner_phone, passkey_signature(other, vault_d(s2).approval_digest(id)),
+        )
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_SIGNATURE');
+    // A signature over another proposal does not count either.
+    let id2 = alice_proposes(s2, @sign_action(0x78));
+    let err = vault_safe(s2)
+        .approve_with_signature(
+            id, owner_phone, passkey_signature(phone, vault_d(s2).approval_digest(id2)),
+        )
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_SIGNATURE');
+    vault_d(s2)
+        .approve_with_signature(
+            id, owner_phone, passkey_signature(phone, vault_d(s2).approval_digest(id)),
+        );
+    vault_d(s2).execute(id, action);
+    assert!(hub_d(s).is_requested(vault, EVM_WALLET, DOMAIN_SECP256K1, 0x77));
+}
+
+// ---------------------------------------------------------------- recovery
+
+fn carol() -> Owner {
+    Owner { kind: SIGNER_STARKNET, id: CAROL }
+}
+
+/// Guardians want to hand the vault to Carol alone (owners lost their keys).
+fn start_recovery(s: Setup) -> u64 {
+    vault_d(s).propose_recovery(owners_hash(array![carol()].span(), 1))
+}
+
+fn friend_approves_recovery(s: Setup, id: u64) {
+    cheat_caller_address(s.vault, GUARDIAN_SN.try_into().unwrap(), CheatSpan::TargetCalls(1));
+    vault_d(s).approve_recovery(id);
+}
+
+fn accountant_approves_recovery(s: Setup, id: u64) {
+    let guardian = *guardians()[1];
+    vault_d(s)
+        .approve_recovery_with_signature(
+            id, guardian, eth_signature(guardian_eth(), vault_d(s).recovery_digest(id)),
+        );
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_guardians_recover_the_vault_after_the_delay() {
+    let s = setup();
+    assert_eq!(vault_d(s).get_guardians(), guardians());
+    let id = start_recovery(s);
+    friend_approves_recovery(s, id);
+    let err = vault_safe(s).execute_recovery(id, array![carol()].span(), 1).unwrap_err();
+    assert_eq!(*err.at(0), 'THRESHOLD_NOT_MET');
+    accountant_approves_recovery(s, id);
+    let err = vault_safe(s).execute_recovery(id, array![carol()].span(), 1).unwrap_err();
+    assert_eq!(*err.at(0), 'DELAY_NOT_ELAPSED');
+    start_cheat_block_timestamp_global(NOW + RECOVERY_DELAY);
+    // Exactly the owner set the guardians approved.
+    let err = vault_safe(s)
+        .execute_recovery(id, array![carol(), owner_alice()].span(), 1)
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'OWNERS_MISMATCH');
+    vault_d(s).execute_recovery(id, array![carol()].span(), 1);
+    assert_eq!(vault_d(s).get_owners(), array![carol()]);
+    assert_eq!(vault_d(s).get_threshold(), 1);
+    // Same vault, so same wallets on every chain: Carol signs with them right away.
+    cheat_caller_address(s.vault, CAROL.try_into().unwrap(), CheatSpan::TargetCalls(1));
+    let action = sign_action(0x99);
+    let pid = vault_d(s).propose(action_hash(@action));
+    vault_d(s).execute(pid, action);
+    assert!(hub_d(s).is_requested(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 0x99));
+    // Former owners lost their rights.
+    cheat_caller_address(s.vault, alice(), CheatSpan::TargetCalls(1));
+    assert_eq!(*vault_safe(s).propose(1).unwrap_err().at(0), 'NOT_OWNER');
+    // A recovery runs once.
+    let err = vault_safe(s).execute_recovery(id, array![carol()].span(), 1).unwrap_err();
+    assert_eq!(*err.at(0), 'ALREADY_EXECUTED');
+}
+
+#[test]
+fn test_passkey_guardian_approves_recovery() {
+    let s = setup();
+    let id = start_recovery(s);
+    let guardian = *guardians()[2];
+    vault_d(s)
+        .approve_recovery_with_signature(
+            id, guardian, passkey_signature(passkey(), vault_d(s).recovery_digest(id)),
+        );
+    friend_approves_recovery(s, id);
+    assert_eq!(vault_d(s).recovery_approvals(id), 2);
+    start_cheat_block_timestamp_global(NOW + RECOVERY_DELAY);
+    vault_d(s).execute_recovery(id, array![carol()].span(), 1);
+    assert_eq!(vault_d(s).get_owners(), array![carol()]);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_owners_cancel_a_hostile_recovery() {
+    let s = setup();
+    let id = start_recovery(s);
+    friend_approves_recovery(s, id);
+    accountant_approves_recovery(s, id);
+    // The owners still have their keys: they cancel during the delay (no admin delay for this).
+    let cancel = Action::CancelRecovery(id);
+    let cid = alice_proposes(s, @cancel);
+    bob_approves(s, cid);
+    vault_d(s).execute(cid, cancel);
+    start_cheat_block_timestamp_global(NOW + RECOVERY_DELAY);
+    let err = vault_safe(s).execute_recovery(id, array![carol()].span(), 1).unwrap_err();
+    assert_eq!(*err.at(0), 'RECOVERY_CANCELLED');
+    assert_eq!(vault_d(s).get_owners(), array![owner_alice(), owner_bob(s)]);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_strangers_cannot_approve_a_recovery() {
+    let s = setup();
+    let id = start_recovery(s);
+    cheat_caller_address(s.vault, STRANGER.try_into().unwrap(), CheatSpan::TargetCalls(1));
+    assert_eq!(*vault_safe(s).approve_recovery(id).unwrap_err().at(0), 'NOT_GUARDIAN');
+    // An owner is not a guardian.
+    cheat_caller_address(s.vault, alice(), CheatSpan::TargetCalls(1));
+    assert_eq!(*vault_safe(s).approve_recovery(id).unwrap_err().at(0), 'NOT_GUARDIAN');
+    // A guardian's signature over another recovery does not count.
+    let id2 = start_recovery(s);
+    let guardian = *guardians()[1];
+    let err = vault_safe(s)
+        .approve_recovery_with_signature(
+            id, guardian, eth_signature(guardian_eth(), vault_d(s).recovery_digest(id2)),
+        )
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_SIGNATURE');
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_recovery_disabled_without_guardians() {
+    let s = setup();
+    cheat_caller_address(s.hub, alice(), CheatSpan::TargetCalls(1));
+    let vault = hub_d(s)
+        .create_vault(config(array![owner_alice()].span(), 1, array![].span(), 0), 'solo');
+    let err = IEuthynaVaultSafeDispatcher { contract_address: vault }
+        .propose_recovery(1)
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'RECOVERY_DISABLED');
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_guardian_changes_wait_for_the_admin_delay() {
+    let s = setup();
+    let action = Action::RemoveGuardian(*guardians()[0]);
+    let id = alice_proposes(s, @action);
+    bob_approves(s, id);
+    assert_eq!(*vault_safe(s).execute(id, action.clone()).unwrap_err().at(0), 'DELAY_NOT_ELAPSED');
+    start_cheat_block_timestamp_global(NOW + ADMIN_DELAY);
+    vault_d(s).execute(id, action);
+    assert_eq!(vault_d(s).get_guardians().len(), 2);
 }

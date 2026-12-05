@@ -109,8 +109,10 @@ if (cmd === "deploy") {
     console.log("VaultHub", state.hub);
   }
   if (!state.vault) {
-    const owners = [[v.OWNER_STARKNET, BigInt(key.address)]];
-    const calldata = [1n, ...owners.flat(), 1n, 0n, BigInt(shortString.encodeShortString("testnet-vault"))];
+    const calldata = [
+      ...v.encodeConfig({ owners: [v.owner(v.OWNER_STARKNET, key.address)], threshold: 1 }),
+      BigInt(shortString.encodeShortString("testnet-vault")),
+    ];
     const { receipt } = await invoke([{ contractAddress: state.hub, entrypoint: "create_vault", calldata: calldata.map((x) => num.toHex(x)) }]);
     const created = receipt.events.find((e) => BigInt(e.from_address) === BigInt(state.hub));
     state.vault = num.toHex64(created.keys[1]);

@@ -10,6 +10,7 @@
 //!   with a private rolling budget across chains and conditions on proven Ethereum state.
 //! - `vault`: the Euthyna vault (owners, threshold, admin delay); approves signatures of its
 //!   wallets on other chains, Starknet calls and owner approvals of private accounts.
+//! - `webauthn`: passkey (secp256r1) signatures over a challenge, for owners and guardians.
 //! - `vault_hub`: vault factory, gate registry, single source of NEAR signature requests.
 //! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
 pub mod eth_tx;
@@ -23,3 +24,4 @@ pub mod testing;
 pub mod vault;
 pub mod vault_hub;
 pub mod virtual_os;
+pub mod webauthn;

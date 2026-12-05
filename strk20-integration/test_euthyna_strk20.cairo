@@ -12,7 +12,7 @@ use euthyna_starknet::private_role_account::{
 };
 use euthyna_starknet::vault::{
     Action, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait, OWNER_STARKNET, Owner,
-    action_hash,
+    VaultConfig, action_hash,
 };
 use privacy::actions::{
     ClientAction, CreateEncNoteInput, DepositInput, OpenChannelInput, OpenSubchannelInput,
@@ -204,7 +204,14 @@ fn scene() -> Scene {
 /// Euthyna vault on Starknet (hub address unused here: no foreign signature in these scenes).
 fn deploy_vault() -> ContractAddress {
     let mut calldata = array!['HUB'];
-    (array![Owner { kind: OWNER_STARKNET, id: VAULT_OWNER }].span(), 1_u32, 0_u64)
+    VaultConfig {
+        owners: array![Owner { kind: OWNER_STARKNET, id: VAULT_OWNER }].span(),
+        threshold: 1,
+        admin_delay: 0,
+        guardians: array![].span(),
+        guardian_threshold: 0,
+        recovery_delay: 0,
+    }
         .serialize(ref calldata);
     let (vault, _) = declare("EuthynaVault").unwrap().contract_class().deploy(@calldata).unwrap();
     vault

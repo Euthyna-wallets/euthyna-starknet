@@ -6,11 +6,17 @@ import { base58Decode } from "./mpc.mjs";
 
 export const OWNER_STARKNET = 0n;
 export const OWNER_ETHEREUM = 1n;
+export const OWNER_PASSKEY = 2n;
 export const DOMAIN_SECP256K1 = 0n;
 export const DOMAIN_ED25519 = 1n;
 const ACTION_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_ACTION_V1"));
 const APPROVAL_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_APPROVAL_V1"));
-const ACTION_INDEX = { SignForeign: 0n, Call: 1n, ApproveHash: 2n, AddOwner: 3n, RemoveOwner: 4n, SetThreshold: 5n, SetAdminDelay: 6n };
+const RECOVERY_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_RECOVERY_V1"));
+const OWNERS_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_OWNERS_V1"));
+const ACTION_INDEX = {
+  SignForeign: 0n, Call: 1n, ApproveHash: 2n, AddOwner: 3n, RemoveOwner: 4n, SetThreshold: 5n, SetAdminDelay: 6n,
+  AddGuardian: 7n, RemoveGuardian: 8n, SetGuardianThreshold: 9n, SetRecoveryDelay: 10n, CancelRecovery: 11n,
+};
 
 const poseidon = (felts) => BigInt(hash.computePoseidonHashOnElements(felts.map((x) => BigInt(x))));
 const bytesOf = (value) => (typeof value === "string" ? Buffer.from(value.replace(/^0x/, ""), "hex") : Buffer.from(value));
@@ -51,6 +57,8 @@ export function encodeAction(action) {
       return [index, BigInt(value.account), BigInt(value.hash)];
     case "AddOwner":
     case "RemoveOwner":
+    case "AddGuardian":
+    case "RemoveGuardian":
       return [index, ...encodeOwner(value)];
     default:
       return [index, BigInt(value)];
@@ -61,6 +69,19 @@ export const actionHash = (action) => poseidon([ACTION_TAG, ...encodeAction(acti
 
 export const approvalDigest = ({ chainId, vault, id, actionHash: h }) =>
   poseidon([APPROVAL_TAG, chainId, vault, id, h]);
+
+/** Owner set a recovery installs: `owners_hash(owners, threshold)`. */
+export const ownersHash = (owners, threshold) =>
+  poseidon([OWNERS_TAG, BigInt(owners.length), ...owners.flatMap(encodeOwner), BigInt(threshold)]);
+
+export const recoveryDigest = ({ chainId, vault, id, ownersHash: h }) =>
+  poseidon([RECOVERY_TAG, chainId, vault, id, h]);
+
+/** Calldata of `VaultConfig` (constructor / `create_vault`). */
+export const encodeConfig = ({ owners, threshold, adminDelay = 0n, guardians = [], guardianThreshold = 0n, recoveryDelay = 0n }) => [
+  BigInt(owners.length), ...owners.flatMap(encodeOwner), BigInt(threshold), BigInt(adminDelay),
+  BigInt(guardians.length), ...guardians.flatMap(encodeOwner), BigInt(guardianThreshold), BigInt(recoveryDelay),
+];
 
 export const hex32 = (value) => `0x${BigInt(value).toString(16).padStart(64, "0")}`;
 
@@ -74,11 +95,16 @@ export async function ethApproval({ account, digest }) {
   return { r, s, yParity: v === 28 || v === 1 };
 }
 
-/** Calldata of `approve_with_signature(id, eth_owner, r: u256, s: u256, y_parity)`. */
-export const approveWithSignatureCalldata = ({ id, ethOwner, r, s, yParity }) => {
+/** Ethereum signer signature felts: `[r_low, r_high, s_low, s_high, y_parity]`. */
+export const ethSignatureFelts = ({ r, s, yParity }) => {
   const mask = (1n << 128n) - 1n;
-  return [id, ethOwner, r & mask, r >> 128n, s & mask, s >> 128n, yParity ? 1n : 0n].map((x) => BigInt(x));
+  return [r & mask, r >> 128n, s & mask, s >> 128n, yParity ? 1n : 0n];
 };
+
+/** Calldata of `approve_with_signature(id, signer, signature)` (also
+ *  `approve_recovery_with_signature(id, guardian, signature)`). */
+export const approveWithSignatureCalldata = ({ id, signer, signature }) =>
+  [BigInt(id), ...encodeOwner(signer), BigInt(signature.length), ...signature.map(BigInt)];
 
 /** Calldata of `execute(id, action)`. */
 export const executeCalldata = (id, action) => [BigInt(id), ...encodeAction(action)];

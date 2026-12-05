@@ -6,12 +6,15 @@ import { hash, shortString } from "starknet";
 import * as g from "../gate.mjs";
 import { splitAmount } from "../route.mjs";
 import * as v from "../vault.mjs";
+import * as pk from "../passkey.mjs";
+import crypto from "node:crypto";
 import { privateKeyToAccount } from "viem/accounts";
 import { hashMessage, recoverAddress } from "viem";
 import { policy, tx } from "../scripts/vectors.mjs";
 
 const s = (x) => BigInt(shortString.encodeShortString(x));
 const USDC = 1_000_000n;
+const OWNERS_HASH = 0xe39169f0e46e8b0661213cb4d8e437e7d15d0f64b2cfb193901868ca3e4d7en; // = Cairo owners_hash([CAROL], 1)
 
 test("policy, tx, request and budget hashes match Cairo", () => {
   assert.equal(g.policyCommitment(policy), 0x33bad2b3b92eb68b627ab20366b44e75fdd69fd1cbf84d8af7f336fdb92084bn);
@@ -91,12 +94,35 @@ test("Ethereum owner approval recovers to the owner (personal_sign)", async () =
   const { r, s: sig, yParity } = await v.ethApproval({ account: owner, digest });
   const recovered = await recoverAddress({ hash: hashMessage({ raw: v.hex32(digest) }), signature: { r: v.hex32(r), s: v.hex32(sig), yParity: yParity ? 1 : 0 } });
   assert.equal(recovered, owner.address);
-  const calldata = v.approveWithSignatureCalldata({ id: 1n, ethOwner: BigInt(owner.address), r, s: sig, yParity });
-  assert.equal(calldata.length, 7);
-  assert.equal((calldata[3] << 128n) | calldata[2], r);
+  const calldata = v.approveWithSignatureCalldata({ id: 1n, signer: v.owner(v.OWNER_ETHEREUM, owner.address), signature: v.ethSignatureFelts({ r, s: sig, yParity }) });
+  assert.equal(calldata.length, 9);
+  assert.equal((calldata[5] << 128n) | calldata[4], r);
 });
 
 test("vault wallet path matches the NEAR signer arm format", () => {
   assert.equal(v.walletPath(0x5661756c74n, 0x70617468n), `euthyna/${"0".repeat(54)}5661756c74/${"0".repeat(56)}70617468`);
   assert.equal(v.base58Encode(Buffer.from([0, 0, 1])), "112");
+});
+
+test("recovery hashes match Cairo", () => {
+  const carol = v.owner(v.OWNER_STARKNET, s("CAROL"));
+  const h = v.ownersHash([carol], 1);
+  assert.equal(h, OWNERS_HASH);
+  assert.equal(v.encodeConfig({ owners: [carol], threshold: 1 }).length, 8);
+});
+
+test("passkey assertion: id, layout and P-256 signature (Cairo checks the same vector)", () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = publicKey.export({ format: "jwk" });
+  const x = BigInt(`0x${Buffer.from(jwk.x, "base64url").toString("hex")}`);
+  const y = BigInt(`0x${Buffer.from(jwk.y, "base64url").toString("hex")}`);
+  const digest = 0x47177980c2f2251c0524efb6939dd7ccba1726e9a115399a5d36ae71ab9aab0n;
+  const a = pk.webauthnAssertion({ challenge: digest, rpId: "euthyna.app", origin: "https://euthyna.app", x, y, sign: (d) => crypto.sign("sha256", d, { key: privateKey, dsaEncoding: "ieee-p1363" }) });
+  assert.match(a.clientDataJSON.toString(), /"challenge":"BHF3mAwvIlHAUk77aTndfMuhcm6aEVOZpdNq5xq5qrA"/);
+  const signed = Buffer.concat([a.authenticatorData, crypto.createHash("sha256").update(a.clientDataJSON).digest()]);
+  const sig = Buffer.from(a.r.toString(16).padStart(64, "0") + a.s.toString(16).padStart(64, "0"), "hex");
+  assert.ok(crypto.verify("sha256", signed, { key: publicKey, dsaEncoding: "ieee-p1363" }, sig));
+  const felts = pk.encodeWebauthnSignature(a);
+  assert.equal(felts.length, 8 + v.encodeByteArray(a.authenticatorData).length + v.encodeByteArray(a.clientDataJSON).length);
+  assert.notEqual(pk.passkeyId(x, y), 0n);
 });

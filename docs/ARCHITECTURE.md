@@ -44,8 +44,9 @@ flowchart LR
 
 ## 0. The vault (`EuthynaVault`, `VaultHub`, `euthyna-signer`)
 
-- Owners: Starknet accounts (approve by calling `approve`) and Ethereum keys (approve with
-  `personal_sign` over `approval_digest = H(tag, chain, vault, id, action_hash)`, relayed by anyone).
+- Owners and guardians, any mix: Starknet accounts (call `approve`, or SNIP-6 signature relayed),
+  Ethereum keys (`personal_sign`), passkeys (WebAuthn, secp256r1: Face ID, Touch ID, Android,
+  YubiKey). They sign `approval_digest = H(tag, chain, vault, id, action_hash)`; anyone relays.
 - A proposal stores only `action_hash`: the action stays private until execution. Execution checks
   the threshold on the current owner set (a removed owner's approval no longer counts).
 - Actions: `SignForeign(path, curve, payload)` (wallet on another chain), `Call` (Starknet calls:
@@ -56,6 +57,10 @@ flowchart LR
   One request per (vault, path, curve, hash).
 - Wallets: NEAR MPC keys derived from (`euthyna-signer`, `euthyna/<vault>/<path_id>`): secp256k1 for
   EVM / Bitcoin (hash signed as is), ed25519 for Solana (message checked against its keccak256).
+- Recovery: guardians open `propose_recovery(owners_hash(new owners, threshold))` and approve it
+  (guardian threshold). It executes only `recovery_delay` after that threshold (e.g. 7 days); during
+  the delay the owners can cancel it (`CancelRecovery`, immediate). Recovery replaces the owner
+  set, never the vault address: every wallet on every chain stays the same.
 - `euthyna-signer` has no admin method and no access key (deleted after deployment): nobody, Euthyna
   included, can make it sign anything the hub did not request. Changing the hub = a new signer arm
   (new addresses).
@@ -174,4 +179,6 @@ from public storage, but cannot spend (spending needs the account signature).
 - A self-hosted prover is the only way to keep requests from the prover operator.
 - `ApproveHash` approves a raw Starknet transaction hash: owners must recompute it from the
   transaction they review (client) before approving.
-- Next: passkey owners (secp256r1 / WebAuthn), Bitcoin message owners, recovery.
+- Passkeys: the vault checks the challenge, the "user present" flag and the P-256 signature, not
+  the origin / RP id (the passkey itself is bound to the Euthyna domain by the browser).
+- Next: Bitcoin message owners, email recovery (ZK Email).
