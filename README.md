@@ -67,6 +67,18 @@ Live runs on public test networks (2026-12-05):
   wallet `0x591a962a8d2711ac6712a83f9fade690f7713752`, mined in block 67793760 (31.7 s from the
   Starknet execution).
 
+- AI agent payment with a real STARK proof (`client/scripts/agent_live.mjs`): the vault registered
+  an agent on its gate (only the policy commitment on chain); the agent proved `authorize` off chain
+  with StarkWare's transaction prover (221 s on 2 vCPU, 305 KB proof), the gate accepted the proof
+  (`publish` `0x22bb65cd…7de`, 78.7 M L2 gas), the relayer had the NEAR arm sign (21.9 s) and the
+  Base Sepolia transaction `0x7b09a3d3827ccd524d967aa2f4b69a601ab1cf6bbf27d29785eca1bf7bfc33b6`
+  from the vault wallet was mined (block 67829749). The policy never left the agent and the prover.
+- Prover notes: the published images are built for AMD (`-C target-cpu=znver5`, SSE4a `extrq`) and
+  crash on Intel; build `starknet_transaction_prover` from starkware-libs/sequencer at the image's
+  commit with `-C target-cpu=native` (`--features stwo_proving`, cairo-lang 0.14.3a3 in a venv).
+  Sepolia 0.14.4 only accepts proofs of its virtual OS program: use the PRIVACY-0.14.4-RC.3 commit
+  (`91dd392c`, Cairo 2.22 classes). It needs an RPC v0.10 endpoint and more than 8 GB of memory.
+
 Not yet run live: `PrivateRoleAccount` on Sepolia (declaring it costs ~16 STRK; declares cost
 ~135k L2 gas per Sierra felt) and a real STARK proof of the gate / accounts (StarkWare's
 transaction prover, Docker: `client/prove_and_publish.mjs`).
