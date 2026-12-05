@@ -26,7 +26,7 @@ if (cmd === "create") {
   const [sub] = rest;
   const id = `${sub}.${accountId}`;
   const key = KeyPair.fromRandom("ed25519");
-  const out = await load(accountId).createAccount({ newAccountId: id, publicKey: key.getPublicKey().toString(), nearToTransfer: 3n * 10n ** 24n });
+  const out = await load(accountId).createAccount({ newAccountId: id, publicKey: key.getPublicKey().toString(), nearToTransfer: 35n * 10n ** 23n });
   fs.writeFileSync(path.join(DIR, `${id}.json`), JSON.stringify({ account_id: id, public_key: key.getPublicKey().toString(), private_key: key.toString() }), { mode: 0o600 });
   console.log("created", id, status(out));
 }

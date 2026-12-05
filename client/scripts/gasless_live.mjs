@@ -65,7 +65,8 @@ function predict() {
 const near = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
 const base = createPublicClient({ transport: http(BASE_RPC) });
 const [cmd, arg] = process.argv.slice(2);
-const p = predict();
+// Once deployed, the recorded addresses win (later code changes move the predicted ones).
+const p = cmd === "predict" || !state.v2?.vault ? predict() : { ...predict(), hub: state.v2.hub, vault: state.v2.vault };
 
 if (cmd === "predict") {
   const wallets = await v.vaultWallets({ provider: near, mpc: "v1.signer-prod.testnet", signer: SIGNER, vault: p.vault, pathId: WALLET });
@@ -132,7 +133,8 @@ if (cmd === "run") {
   const { relayer, adapters } = await relayerFor(p.hub, SIGNER);
   const vault = BigInt(p.vault);
   const wallet = state.v2.wallet;
-  const tx = await baseTx(wallet, wallet, 1_000n); // self-transfer: keeps the test funds
+  // Self-transfer by default (keeps the test funds); TO / VALUE to pay someone else.
+  const tx = await baseTx(wallet, process.env.TO ?? wallet, BigInt(process.env.VALUE ?? 1000));
   const action = { SignForeign: { pathId: WALLET, domain: 0n, payload: v.hex32(evmTxHash(tx)).slice(2) } };
   // 1. Ethereum owner signs the proposal digest (personal_sign), the relayer submits it.
   const proposeDigest = BigInt(await adapters.starknet.call(p.vault, "propose_digest", [v.actionHash(action)]));

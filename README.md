@@ -92,8 +92,15 @@ Live runs on public test networks (2026-12-05):
 
   About 76.2 M fixed per publication + 2.0 M per payment. A batch of 5 proved in 649 s on 2 vCPU
   with swap; larger batches need a machine with more memory, and must be proved within the gate's
-  proof validity (450 blocks, ~13 min on Sepolia today). The NEAR arm for hub v3 is not deployed yet
-  (3.5 NEAR of storage).
+  proof validity (450 blocks, ~13 min on Sepolia today). Full loop with the locked arm
+  `signer-v5.euthyna-sn-relay-470256.testnet` (hub v3): 3 role payments in one proof (384 s) and
+  one `publish_batch` (`0x52e2d82d…440`, 82.2 M L2 gas), 3 NEAR signatures (74 s), 3 Base Sepolia
+  transactions from the vault wallet `0x91eb245e8e92d401a2362e68a8feb545c0cac342` mined (blocks
+  67896015, 67896130, 67896256).
+- Wallet addresses depend on the signer arm account as well as on the vault: a new arm means new
+  addresses. `signer-v4` was locked without its contract (3 NEAR and 0.0004 Sepolia ETH sent to its
+  wallet are unrecoverable); `signer_live.mjs lock` now refuses an account that does not run the
+  arm for the expected hub.
 
 Not yet run live: `PrivateRoleAccount` on Sepolia (declaring it costs ~16 STRK; declares cost
 ~135k L2 gas per Sierra felt) and a real STARK proof of the gate / accounts (StarkWare's

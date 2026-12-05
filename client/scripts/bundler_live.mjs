@@ -12,6 +12,9 @@ import * as g from "../gate.mjs";
 import * as v from "../vault.mjs";
 import { Bundler } from "../relayer/bundler.mjs";
 import { SATELLITE } from "../satellite.mjs";
+import { createPublicClient, http as viemHttp } from "viem";
+import { Relayer } from "../relayer/core.mjs";
+import { makeAdapters } from "../relayer/adapters.mjs";
 
 const DIR = path.join(os.homedir(), ".starknet-credentials");
 const stateFile = path.join(DIR, "sepolia-euthyna.json");
@@ -137,8 +140,26 @@ if (cmd === "run") {
     },
   };
   const bundler = new Bundler({ prover, starknet, gate: b3.gate, maxBatch: size, windowMs: 60_000, log: (m) => console.log("  bundler:", m) });
+  // SIGN=1: real Base Sepolia transactions from the vault wallet, signed by the NEAR arm and broadcast.
+  const sign = process.env.SIGN === "1";
+  const SIGNER = process.env.NEAR_SIGNER ?? "signer-v5.euthyna-sn-relay-470256.testnet";
+  let adapters;
+  let base;
+  let walletNonce = 0;
+  let fees = { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000n };
+  if (sign) {
+    adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: SIGNER, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
+    base = createPublicClient({ transport: viemHttp("https://sepolia.base.org") });
+    const wallet = (await adapters.near.wallets(BigInt(b3.vault), WALLET)).evm;
+    const [nonce, block, tip] = await Promise.all([base.getTransactionCount({ address: wallet }), base.getBlock(), base.request({ method: "eth_maxPriorityFeePerGas" }).then(BigInt)]);
+    walletNonce = nonce;
+    fees = { maxFeePerGas: block.baseFeePerGas * 2n + tip, maxPriorityFeePerGas: tip };
+    console.log("vault wallet", wallet, "nonce", nonce);
+  }
+  const txs = [];
   const requests = roles.map((role, k) => {
-    const tx = { chainId: 84532, nonce: 1000 + k + Number(Date.now() % 100000) * 100, to: role.target, value: 1000n, data: "0x", gas: 21000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000n };
+    const tx = { chainId: 84532, nonce: sign ? walletNonce + k : 1000 + k + Number(Date.now() % 100000) * 100, to: role.target, value: 1000n, data: "0x", gas: 21000n, ...fees };
+    txs.push(tx);
     const newSalt = g.randomSalt();
     role.newSalt = newSalt;
     return g.roleRequest({ chainId, gate: b3.gate, roleId: role.roleId, tx, policy: role.policy, note: role.note, newSalt, roleKey: role.roleKey });
@@ -157,6 +178,23 @@ if (cmd === "run") {
   console.log(`batch ${size}: proof ${(stat.provingMs / 1000).toFixed(0)} s, publish ${stat.transactionHash}, L2 gas ${r.execution_resources.l2_gas}, data gas ${r.execution_resources.l1_data_gas}, fee ${fee.toFixed(3)} STRK (${(fee / size).toFixed(3)} per payment), total ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   const requested = r.events.filter((e) => BigInt(e.from_address) === BigInt(b3.hub)).length;
   console.log(`hub SignRequested events: ${requested}; first hash ${num.toHex(entries[0].payloadHash)}`);
+  if (sign) {
+    const relayer = new Relayer({ ...adapters, hub: b3.hub, log: (m) => console.log("  relayer:", m) });
+    txs.forEach((tx) => relayer.expect({ vault: BigInt(b3.vault), pathId: WALLET, foreign: { evmTx: tx } }));
+    relayer.cursor = r.block_number;
+    const t1 = Date.now();
+    for (let i = 0; i < 40 && relayer.pending.size; i++) {
+      await relayer.poll();
+      if (relayer.pending.size) await new Promise((res) => setTimeout(res, 3000));
+    }
+    console.log(`signed ${relayer.done.size}/${txs.length} through the NEAR arm in ${((Date.now() - t1) / 1000).toFixed(0)} s`);
+    for (const out of relayer.done.values()) {
+      if (typeof out.broadcast === "string") {
+        const rc = await base.waitForTransactionReceipt({ hash: out.broadcast });
+        console.log(`  Base tx ${out.broadcast} mined in block ${rc.blockNumber} (${rc.status})`);
+      } else console.log("  broadcast:", JSON.stringify(out.broadcast));
+    }
+  }
   // Each role rebuilds its new budget note at the proved block time and checks it is the published one.
   roles.forEach((role, k) => {
     const next = g.nextBudgetNote({ note: role.note, period: role.policy.budget.period, limit: role.policy.budget.limit, amount: 0n, now: entries[k].provedAt, newSalt: role.newSalt });
