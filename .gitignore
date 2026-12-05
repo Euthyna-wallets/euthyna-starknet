@@ -1,0 +1,6 @@
+target/
+.snfoundry_cache/
+node_modules/
+strk20-integration/.work/
+signed_tx.hex
+*.log

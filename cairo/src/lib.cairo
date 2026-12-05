@@ -1,0 +1,20 @@
+//! Euthyna private roles on Starknet.
+//!
+//! - `pool_types`: Serde mirror of the STRK20 privacy pool client actions (decode only).
+//! - `policy`: hidden role policy for agent accounts using the privacy pool.
+//! - `private_role_account`: agent account whose private-pool spending is bound to a hidden policy,
+//!   checked inside the pool's virtual execution (proof), never published.
+//! - `eth_tx`: EIP-1559 encoding and hashing (RLP + keccak) for the cross-chain gate.
+//! - `role_gate`: co-processor that checks a hidden policy against an Ethereum transaction in a
+//!   virtual execution and publishes only "authorized: hash H" on Starknet, for the NEAR MPC relay;
+//!   with a private rolling budget across chains and conditions on proven Ethereum state.
+//! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
+pub mod eth_tx;
+pub mod fact_registry;
+pub mod gate_policy;
+pub mod policy;
+pub mod pool_types;
+pub mod private_role_account;
+pub mod role_gate;
+pub mod testing;
+pub mod virtual_os;

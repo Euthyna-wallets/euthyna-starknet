@@ -1,0 +1,29 @@
+[package]
+name = "euthyna_starknet"
+version = "0.1.0"
+edition = "2024_07"
+license = "Apache-2.0"
+
+[dependencies]
+starknet = "2.17.0"
+
+[dev-dependencies]
+assert_macros = "2.17.0"
+snforge_std = "0.65.0"
+
+[lib]
+
+[[target.starknet-contract]]
+sierra = true
+casm = true
+
+[tool.fmt]
+sort-module-level-items = true
+
+[tool.scarb]
+allow-prebuilt-plugins = ["snforge_std"]
+
+[scripts]
+test = "snforge test"
+
+[workspace]

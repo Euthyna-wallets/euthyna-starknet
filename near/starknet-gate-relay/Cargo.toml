@@ -1,0 +1,28 @@
+[package]
+name = "starknet-gate-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Euthyna: signs Ethereum transactions with the NEAR MPC once a Starknet role gate authorized them"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+near-sdk = "5.31.0"
+near-mpc-sdk = { git = "https://github.com/near/mpc", rev = "154e90f820bd157c9ce9e6c7979781dcf4c7851a" }
+hex = "0.4"
+
+[dev-dependencies]
+near-mpc-contract-interface = { git = "https://github.com/near/mpc", rev = "154e90f820bd157c9ce9e6c7979781dcf4c7851a" }
+near-sdk = { version = "5.31.0", features = ["unit-testing"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+opt-level = "z"
+lto = true
+debug = false
+panic = "abort"
+overflow-checks = true
+
+[workspace]
