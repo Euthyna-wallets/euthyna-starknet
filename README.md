@@ -11,7 +11,7 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Path | What |
 |---|---|
-| `cairo/` | Scarb package `euthyna_starknet`: `EuthynaVault`, `VaultHub`, `RoleGate`, `PrivateRoleAccount`, EIP-1559 encoding, Herodotus Satellite interface, test-network `AuthorizedEmitter` |
+| `cairo/` | Scarb package (Cairo 2.22) `euthyna_starknet`: `EuthynaVault`, `VaultHub`, `RoleGate`, `PrivateRoleAccount`, EIP-1559 encoding, Herodotus Satellite interface, test-network `AuthorizedEmitter` |
 | `strk20-integration/` | Tests of `PrivateRoleAccount` inside StarkWare's privacy pool test crate (`run.sh` fetches `starkware-libs/starknet-privacy` at a pinned commit) |
 | `near/euthyna-signer/` | NEAR signer arm: MPC-verified `SignRequested` event of the hub → MPC signature on the vault wallet (secp256k1 / ed25519) |
 | `client/` | JS: vault actions and approvals (`vault.mjs`), gate encoders, budget notes, MPC payloads, vault wallets, `sign.mjs`, 1Click routes, Satellite reads, live scripts |
@@ -31,22 +31,31 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Live runs on public test networks (2026-12-05):
 
 - NEAR testnet MPC attested a Starknet Sepolia event (`verify_foreign_transaction`, 12.9 s).
-- Signer arm deployed on `signer.euthyna-sn-relay-470256.testnet` for the hub
-  `0x0476fdad…7607` (address predicted from code, deployed without the deployer in the address),
-  code hash `A7yXrpRN…ihZ6` = `euthyna_signer.wasm`, then locked: no access key left. It refuses
-  events not emitted by the hub. The hub code changed since (recovery, passkeys): a new signer arm
-  is deployed and locked for the new hub address at the Starknet deployment.
+- Starknet Sepolia: `VaultHub` `0x02bf8d6daa543841ff147bec7aefc23877673be056d88f63bae7e464f7192848`
+  (address predicted from code before deployment), `EuthynaVault`
+  `0x05e9d0752f30a6f280fe40d031018d58a7fdc633b5f2111ed73bf319a5a8de5c`.
+- Signer arm `signer-v2.euthyna-sn-relay-470256.testnet` for that hub, then locked (no access key).
+  It refuses events not emitted by the hub. (`signer.euthyna-sn-relay-470256.testnet` is a locked
+  arm of an older hub address, unused.)
+- Full loop, EVM: vault `execute(SignForeign)` on Starknet
+  (`0x2160e667…6d75`) → `sign` on the locked arm (`7Uff1RGE…D96`, 18.7 s) → the signature recovers
+  to the vault wallet `0x1A91f210AFF572E6D38A2ccc13E3b96BE818C505`.
+- Full loop, Solana: same with a message (`0x61a751cb…bf7` → `DDJ2zWvp…tEDi`, 20.9 s), valid ed25519
+  signature of the vault wallet `K52a1g14kuHwJCdYT4c5iipHDWH4kEXsbk86xwgAjQD`.
 - The MPC derives each vault wallet (EVM and Solana) from that signer arm.
 - NEAR testnet MPC signed an EIP-1559 hash on a derived path; the recovered signer equals the
   MPC-derived address (11.7 s).
 - Herodotus Satellite on Starknet Sepolia answers the gate's interface.
 - NEAR Intents 1Click quotes Base USDC → Starknet STRK → Solana USDC.
 
-Not yet run live: deployments on Starknet Sepolia and the full loop vault → signer arm → signed
-transaction (needs STRK on the deployer account `0x364ab9f7…57e3`; then
-`node client/scripts/starknet_testnet.mjs deploy` and `loop signer.euthyna-sn-relay-470256.testnet
-euthyna-sn-relay-470256.testnet`), and a real STARK proof of the gate / accounts (StarkWare's
-transaction prover, Docker: `client/prove_and_publish.mjs`).
+Not yet run live: `RoleGate` / `PrivateRoleAccount` on Sepolia (`DEPLOY_GATE=1`; declaring each
+large class costs ~40 STRK) and a real STARK proof of the gate / accounts (StarkWare's transaction
+prover, Docker: `client/prove_and_publish.mjs`).
+
+Sepolia notes (2026-12-05): declares only accept Sierra 1.10.0 (Cairo 2.22), with a Blake compiled
+class hash; some public RPC nodes cannot compile it yet (estimation fails, or the gateway error is
+reduced to "Invalid contract class"), so `starknet_testnet.mjs` uses ZAN's node and explicit fee
+bounds.
 
 ## Toolchain
 
