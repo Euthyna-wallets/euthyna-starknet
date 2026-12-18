@@ -198,7 +198,7 @@ Done when every role the v23 console can write has a hidden equivalent.
       the shared gate, for an auditor who knows the vault and the role's key
       (`prove_role_properties` / `attest_role_properties`).
 - [x] Mainnet: L1 finality above an amount (`final_above`, `SignRequestedFinal`, NEAR arm at
-      `AcceptedOnL1`, relayer waits).
+      `AcceptedOnL1`, relayer waits); live on Sepolia: signed 33 min after publication.
 - [ ] Mainnet: an escape path if Starknet halts, the signer arm's migration, NEAR vault users
       migrated, external audit: designs and scope in `docs/MAINNET.md`.
 

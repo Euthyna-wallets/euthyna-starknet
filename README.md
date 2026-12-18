@@ -74,6 +74,10 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   proved "threshold >= 2, at most 2 owners, admin delay >= 1 h, nothing pending" for an auditor's
   challenge (proof 22 s) and attested it (`0x75637741…4396`); the auditor, given the vault id,
   found the statement with `attested_at`.
+- L1 finality for a large payment, live (`client/scripts/final_live.mjs`): a role whose policy sets
+  `final_above` = 1 USD transferred 1 test USDC; the entry was published with `final_l1`, the hub
+  emitted `SignRequestedFinal` (`0x6af8dd58…2be6`), the relayer waited for L1 acceptance and the
+  locked NEAR arm signed at `AcceptedOnL1`, 33 minutes after publication.
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 
