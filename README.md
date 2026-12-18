@@ -65,6 +65,11 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   transaction assembled. Not broadcast: the Solana devnet faucet is closed to RPC requests (and the
   blockhash expires in the ~60 s the loop takes: a durable nonce is needed), the Bitcoin inputs are
   not real UTXOs (no testnet coins).
+- Email guardian recovery, live (`client/scripts/email_recovery_live.mjs`): a shielded vault with one
+  Ethereum owner and one email guardian; the guardian's DKIM-signed email (test key of the repository,
+  subject holding the approval digest) approved `ProposeRecovery` inside the proof (22 s, RSA-2048
+  checked in Cairo), then `ApplyPending` installed the new owner. The publication (27 felts) holds
+  neither the address nor the DKIM key.
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 

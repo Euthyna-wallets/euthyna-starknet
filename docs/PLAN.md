@@ -185,7 +185,7 @@ Done when every role the v23 console can write has a hidden equivalent.
 
 ### 7. Recovery, disclosure, mainnet (L)
 
-- [x] ZK Email guardians inside the proof (`email.cairo`: DKIM RSA-2048 / SHA-256 over the signed
+- [x] ZK Email guardians inside the proof (proved live on Sepolia: `email_recovery_live.mjs`) (`email.cairo`: DKIM RSA-2048 / SHA-256 over the signed
       header block, `from:` must be the guardian's address, subject must hold the approval digest;
       the guardian's id hides address, provider key and salt). `client/email_guardian.mjs` builds
       the witness from a raw email (relaxed canonicalization, checked against mailauth) and fetches
