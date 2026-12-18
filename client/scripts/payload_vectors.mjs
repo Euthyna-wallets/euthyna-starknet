@@ -1,6 +1,7 @@
 // Vectors for cairo/tests/test_payloads.cairo (client/role_payloads.mjs).
 import { encodeAbiParameters, encodeFunctionData, hashDomain, hashMessage, hashTypedData, keccak256, parseAbi, toHex } from "viem";
 import * as rp from "../role_payloads.mjs";
+import { hashTypedData as _htd } from "viem";
 
 const out = (k, v) => console.log(k, typeof v === "bigint" ? `0x${v.toString(16)}` : v);
 // BIP143 (P2WPKH example of the BIP)
@@ -58,3 +59,14 @@ out("dyn_bad_bytes", encodeFunctionData({ abi, functionName: "swap", args: ["0xd
 out("dyn_long_path", encodeFunctionData({ abi, functionName: "swap", args: ["0xdeadbeef", [A, B, A, B], 0x1201n] }));
 out("dyn_bad_flags", encodeFunctionData({ abi, functionName: "swap", args: ["0xdeadbeef", [A], 0x1202n] }));
 out("deadbeef_keccak", BigInt(keccak256("0xdeadbeef")));
+
+// EIP-7702 and Hyperliquid
+const auth = rp.payloadTargets({ delegation: { chainId: 8453, address: "0x63c0c19a282a1b52b07dd5a65b58948a07dae32b", nonce: 3 } });
+out("auth_digest", auth.digest);
+const hl = rp.hyperliquidApproveAgent({ agentAddress: "0x1111111111111111111111111111111111111111", agentName: "session-1", nonce: 1766000000000n, testnet: true });
+out("hl_ds", hl.payload.typed.domainSeparator);
+out("hl_type", hl.permission.typeHash);
+out("hl_encoded", hl.payload.typed.encoded);
+out("hl_digest_ours", rp.payloadTargets(hl.payload).digest);
+out("hl_digest_viem", BigInt(_htd({ domain: { name: "HyperliquidSignTransaction", version: "1", chainId: 421614, verifyingContract: "0x0000000000000000000000000000000000000000" }, types: { "HyperliquidTransaction:ApproveAgent": [{ name: "hyperliquidChain", type: "string" }, { name: "agentAddress", type: "address" }, { name: "agentName", type: "string" }, { name: "nonce", type: "uint64" }] }, primaryType: "HyperliquidTransaction:ApproveAgent", message: { hyperliquidChain: "Testnet", agentAddress: "0x1111111111111111111111111111111111111111", agentName: "session-1", nonce: 1766000000000n } })));
+out("hl_testnet_keccak", BigInt(keccak256(toHex("Testnet"))));

@@ -67,6 +67,15 @@ pub struct BitcoinPayload {
     pub locktime: u32,
 }
 
+/// An EIP-7702 authorization of the role's wallet (a trading session: delegate to a session-key
+/// account whose own limits bound the session).
+#[derive(Serde, Copy, Drop, Debug)]
+pub struct DelegationPayload {
+    pub chain_id: u64,
+    pub address: starknet::EthAddress,
+    pub nonce: u64,
+}
+
 #[derive(Serde, Drop, Debug)]
 pub enum RolePayload {
     Evm: Eip1559Tx,
@@ -74,6 +83,20 @@ pub enum RolePayload {
     Personal: PersonalPayload,
     Solana: SolanaPayload,
     Bitcoin: BitcoinPayload,
+    Delegation: DelegationPayload,
+}
+
+/// keccak256(0x05 || rlp([chain_id, address, nonce])) (EIP-7702).
+pub fn authorization_digest(d: @DelegationPayload) -> u256 {
+    let mut list: ByteArray = Default::default();
+    crate::eth_tx::rlp_uint(ref list, (*d.chain_id).into());
+    crate::eth_tx::rlp_bytes(ref list, @crate::eth_tx::eth_address_bytes(*d.address));
+    crate::eth_tx::rlp_uint(ref list, (*d.nonce).into());
+    let mut out: ByteArray = Default::default();
+    out.append_byte(0x05);
+    crate::eth_tx::encode_length(ref out, list.len(), 0xc0);
+    out.append(@list);
+    keccak_be(@out)
 }
 
 /// One signature the payload needs, from the role's wallet on (curve, chain).
@@ -485,6 +508,25 @@ pub fn check_payload(
                     .append(SignTarget { domain: DOMAIN_SECP256K1, chain: *b.network, hash: *h });
             }
             (targets, digest_of(hashes.span()), charged)
+        },
+        RolePayload::Delegation(d) => {
+            assert(now <= *policy.expires_at, perrors::ROLE_EXPIRED);
+            assert(permissions.len() == 1, errors::PERMISSION_COUNT);
+            let opened = open_permission(
+                permissions[0], *policy.permissions_root, *policy.permissions_depth,
+            );
+            let p = match opened {
+                AnyPermission::Delegation(p) => p,
+                _ => core::panic_with_felt252(cerrors::WRONG_PERMISSION_KIND),
+            };
+            assert(*d.chain_id != 0 && *p.chain_id == *d.chain_id, cerrors::FUNCTION_NOT_ALLOWED);
+            assert(*p.address == *d.address, cerrors::PARAMETER_NOT_ALLOWED);
+            let hash = authorization_digest(d);
+            (
+                array![SignTarget { domain: DOMAIN_SECP256K1, chain: (*d.chain_id).into(), hash },],
+                hash,
+                0,
+            )
         },
     }
 }

@@ -1,16 +1,16 @@
 // Payloads beyond EVM transactions (cairo/src/payloads.cairo), with vectors from
 // client/scripts/payload_vectors.mjs (viem for EIP-712 and personal_sign, the BIP143 example).
 use euthyna_starknet::conditions::{
-    AnyPermission, BitcoinPermission, Condition, OP_ALLOWANCE, OP_ALLOWANCE_PRICED, OP_AND,
-    OP_ARRAY_EVERY, OP_BITMASK, OP_EQ, OP_EQ_BYTES, OP_EQ_SELF, OP_LEN_LTE, OP_LT, OP_OR,
-    Permission, PermissionWitness, PersonalPermission, SOLANA_ACCOUNT, SolanaPermission,
-    TypedPermission, permission_leaf,
+    AnyPermission, BitcoinPermission, Condition, DelegationPermission, OP_ALLOWANCE,
+    OP_ALLOWANCE_PRICED, OP_AND, OP_ARRAY_EVERY, OP_BITMASK, OP_EQ, OP_EQ_BYTES, OP_EQ_SELF,
+    OP_LEN_LTE, OP_LT, OP_OR, Permission, PermissionWitness, PersonalPermission, SOLANA_ACCOUNT,
+    SolanaPermission, TypedPermission, permission_leaf,
 };
 use euthyna_starknet::eth_tx::Eip1559Tx;
 use euthyna_starknet::gate_policy::{BudgetRule, GatePolicy};
 use euthyna_starknet::payloads::{
-    BitcoinPayload, BtcInput, BtcOutput, PersonalPayload, RolePayload, SignTarget, SolanaPayload,
-    TypedPayload, check_payload, p2wpkh_script,
+    BitcoinPayload, BtcInput, BtcOutput, DelegationPayload, PersonalPayload, RolePayload,
+    SignTarget, SolanaPayload, TypedPayload, check_payload, p2wpkh_script,
 };
 use euthyna_starknet::role_tree::hash_pair;
 
@@ -603,4 +603,96 @@ fn test_array_length_bound() {
 #[should_panic(expected: 'PARAMETER_NOT_ALLOWED')]
 fn test_bitmask() {
     run_swap(dyn_bad_flags());
+}
+
+// ---------------------------------------------------------------- trading sessions
+
+fn delegation(chain_id: u64, address: felt252) -> AnyPermission {
+    AnyPermission::Delegation(
+        DelegationPermission { chain_id, address: address.try_into().unwrap() },
+    )
+}
+
+fn session(chain_id: u64) -> RolePayload {
+    RolePayload::Delegation(
+        DelegationPayload {
+            chain_id,
+            address: 0x63c0c19a282a1b52b07dd5a65b58948a07dae32b_felt252.try_into().unwrap(),
+            nonce: 3,
+        },
+    )
+}
+
+#[test]
+fn test_eip7702_session_matches_viem() {
+    let (targets, digest, _) = run(
+        array![delegation(8453, 0x63c0c19a282a1b52b07dd5a65b58948a07dae32b)], session(8453),
+    );
+    assert_eq!(digest, 0x2a4c91582b3b464d7916371a7106b5cb8c25741c21a38698564567f92eede524);
+    assert_eq!(*targets[0].chain, 8453);
+}
+
+#[test]
+#[should_panic(expected: 'PARAMETER_NOT_ALLOWED')]
+fn test_eip7702_to_another_account() {
+    run(array![delegation(8453, 0x1234)], session(8453));
+}
+
+#[test]
+#[should_panic(expected: 'FUNCTION_NOT_ALLOWED')]
+fn test_eip7702_on_every_chain_is_refused() {
+    run(array![delegation(0, 0x63c0c19a282a1b52b07dd5a65b58948a07dae32b)], session(0));
+}
+
+fn hl_encoded() -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    b.append_word(0x4464abf6148f115d79362d98320081aa2ae8a5c840083cb65820bffc213943, 31);
+    b.append_word(0x788afeb2efbce9049d0c9bb8cb99898193148e2effc2394786b9a6521ed70d, 31);
+    b.append_word(0x8b830000000000000000000000001111111111111111111111111111111111, 31);
+    b.append_word(0x111111052d512126fae2f4410912aa194f97435d54663c2411876d7b56c5ff, 31);
+    b.append_word(0x785d9b8b000000000000000000000000000000000000000000000000000001, 31);
+    b.append_word(0x9b2dcd7c00, 5);
+    b
+}
+
+fn hl_permission(agent: u256) -> AnyPermission {
+    AnyPermission::Typed(
+        TypedPermission {
+            chain_id: 421614,
+            domain_separator: 0xfeb1393ca4412a4ca577bd51d04f0a77033514c602f4d0a11490fb95f7428df6,
+            type_hash: 0x4464abf6148f115d79362d98320081aa2ae8a5c840083cb65820bffc21394378,
+            conditions: array![
+                cond(0, OP_AND, 0, 0),
+                cond(
+                    0, OP_EQ, 0, 0x8afeb2efbce9049d0c9bb8cb99898193148e2effc2394786b9a6521ed70d8b83
+                ),
+                cond(0, OP_EQ, 1, agent),
+            ]
+                .span(),
+        },
+    )
+}
+
+fn hl_payload() -> RolePayload {
+    RolePayload::Typed(
+        TypedPayload {
+            chain_id: 421614,
+            domain_separator: 0xfeb1393ca4412a4ca577bd51d04f0a77033514c602f4d0a11490fb95f7428df6,
+            encoded: hl_encoded(),
+        },
+    )
+}
+
+#[test]
+fn test_hyperliquid_approve_agent_matches_viem() {
+    let (_, digest, _) = run(
+        array![hl_permission(0x1111111111111111111111111111111111111111)], hl_payload(),
+    );
+    assert_eq!(digest, 0x76aec92029b2c2d17f25faf255f5bfd0c137224fd00bfbf1422bb73eb2a11986);
+}
+
+#[test]
+#[should_panic(expected: 'PARAMETER_NOT_ALLOWED')]
+fn test_hyperliquid_another_agent_is_refused() {
+    run(array![hl_permission(0x2222)], hl_payload());
 }

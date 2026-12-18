@@ -6,12 +6,14 @@
 //   { typed: { chainId, domainSeparator, encoded (hex encodeData) } }
 //   { personal: { chainId, message (hex) } }
 //   { solana: { cluster, message (hex serialized message) } }
+//   { delegation: { chainId, address, nonce } }   (EIP-7702 authorization: a trading session)
 //   { bitcoin: { network, version, inputs: [{ txid (hex, serialized order), vout, amount, sequence }],
 //                outputs: [{ amount, script (hex) }], locktime, pubkeyHash (hex, 20 bytes) } }
 import { createHash } from "node:crypto";
 import { bech32 } from "@scure/base";
 import { shortString } from "starknet";
-import { concat, hashMessage, keccak256 } from "viem";
+import { concat, encodeAbiParameters, hashDomain, hashMessage, keccak256, toHex } from "viem";
+import { hashAuthorization } from "viem/utils";
 import { byteArray, encodeTx, ethSigningHash, u256 } from "./gate.mjs";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
@@ -25,6 +27,7 @@ export function encodePayload(p) {
   if (p.typed) return [1n, BigInt(p.typed.chainId), ...u256(p.typed.domainSeparator), ...byteArray(p.typed.encoded)];
   if (p.personal) return [2n, BigInt(p.personal.chainId), ...byteArray(p.personal.message)];
   if (p.solana) return [3n, chainFelt(p.solana.cluster), ...byteArray(p.solana.message)];
+  if (p.delegation) return [5n, BigInt(p.delegation.chainId), BigInt(p.delegation.address), BigInt(p.delegation.nonce)];
   if (p.bitcoin) {
     const b = p.bitcoin;
     return [
@@ -84,6 +87,11 @@ export function payloadTargets(p) {
   if (p.solana) {
     const hash = BigInt(keccak256(hex(p.solana.message)));
     return { targets: [{ domain: 1n, chain: chainFelt(p.solana.cluster), hash }], digest: hash };
+  }
+  if (p.delegation) {
+    const { chainId, address, nonce } = p.delegation;
+    const hash = BigInt(hashAuthorization({ chainId: Number(chainId), contractAddress: address, nonce: Number(nonce) }));
+    return { targets: [{ domain: 0n, chain: BigInt(chainId), hash }], digest: hash };
   }
   if (p.bitcoin) {
     const hashes = bip143Sighashes(p.bitcoin, p.bitcoin.pubkeyHash);
@@ -183,4 +191,36 @@ export function bitcoinTxid({ version = 2, inputs, outputs, locktime = 0 }) {
   for (const o of outputs) parts.push(le(o.amount, 8), varint(bytes(o.script).length), bytes(o.script));
   parts.push(le(locktime, 4));
   return Buffer.from(sha256d(Buffer.concat(parts))).reverse().toString("hex");
+}
+
+// ------------------------------------------------------------------ Hyperliquid (trading sessions)
+
+const HL_APPROVE_AGENT = "HyperliquidTransaction:ApproveAgent(string hyperliquidChain,address agentAddress,string agentName,uint64 nonce)";
+
+/** Hyperliquid `approveAgent` as a typed payload (the role's wallet lets a session key trade, never
+ *  withdraw) and the typed permission that allows exactly that agent. `signatureChainId`: 42161
+ *  (mainnet) or 421614 (testnet). */
+export function hyperliquidApproveAgent({ agentAddress, agentName = "", nonce, testnet = false, signatureChainId = testnet ? 421614 : 42161 }) {
+  const hyperliquidChain = testnet ? "Testnet" : "Mainnet";
+  const domainSeparator = BigInt(hashDomain({
+    domain: { name: "HyperliquidSignTransaction", version: "1", chainId: signatureChainId, verifyingContract: "0x0000000000000000000000000000000000000000" },
+    types: { EIP712Domain: [{ name: "name", type: "string" }, { name: "version", type: "string" }, { name: "chainId", type: "uint256" }, { name: "verifyingContract", type: "address" }] },
+  }));
+  const typeHash = BigInt(keccak256(toHex(HL_APPROVE_AGENT)));
+  const encoded = encodeAbiParameters(
+    [{ type: "bytes32" }, { type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "uint64" }],
+    [toHex(typeHash, { size: 32 }), keccak256(toHex(hyperliquidChain)), agentAddress, keccak256(toHex(agentName)), BigInt(nonce)],
+  );
+  return {
+    payload: { typed: { chainId: signatureChainId, domainSeparator, encoded } },
+    permission: {
+      kind: "typed", chainId: signatureChainId, domainSeparator, typeHash,
+      // AND(chain is the expected one, agent is this session key)
+      conditions: [
+        { parent: 0, op: 1 },
+        { parent: 0, op: 10, param: 0, value: BigInt(keccak256(toHex(hyperliquidChain))) },
+        { parent: 0, op: 10, param: 1, value: BigInt(agentAddress) },
+      ],
+    },
+  };
 }

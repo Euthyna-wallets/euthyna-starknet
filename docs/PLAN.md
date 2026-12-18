@@ -155,11 +155,12 @@ public `EuthynaVault` stay public; organisations that want privacy use a shielde
       assembles and broadcasts the signed transaction (`role_payloads.mjs`).
 - [ ] `WithinRatio` (needs prices proven on Starknet), nested dynamic types (arrays of tuples,
       `Matches` on dynamic tuples), BIP-322, Taproot (needs Schnorr signatures from NEAR MPC).
-- [ ] Parity with v23: Hyperliquid (orders are EIP-712: covered by typed permissions; a helper
-      and a live run remain), NEAR calls and tokens, the euro IBAN (`bank-signer` answers
-      Starknet-attested orders), sponsored gas, agent quotas.
-- [ ] Trading sessions: one proof opens a bounded session (Hyperliquid agent key: an
-      `ApproveAgent` typed permission; EIP-7702 session key: a new payload kind).
+- [ ] Parity with v23: NEAR calls and tokens, the euro IBAN (`bank-signer` answers
+      Starknet-attested orders), sponsored gas, agent quotas; a live Hyperliquid run.
+- [x] Trading sessions: one proof opens a bounded session: Hyperliquid `approveAgent` for one
+      session key (`hyperliquidApproveAgent`: typed payload + permission, digest = viem's), or an
+      EIP-7702 authorization of the role's wallet to one session-key account on one chain
+      (`Delegation` payload and permission; chain 0 refused).
 
 Done when every role the v23 console can write has a hidden equivalent.
 

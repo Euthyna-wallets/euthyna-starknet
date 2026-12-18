@@ -85,3 +85,14 @@ test("gate: role requests carry the payload's targets and encode their permissio
   const calldata = g.authorizeBatchExecuteCalldata(0x6a7en, [q]);
   assert.ok(calldata.length > 40);
 });
+
+test("trading sessions: EIP-7702 authorization and Hyperliquid approveAgent (as in test_payloads.cairo)", async () => {
+  const { hashTypedData } = await import("viem");
+  const auth = rp.payloadTargets({ delegation: { chainId: 8453, address: "0x63c0c19a282a1b52b07dd5a65b58948a07dae32b", nonce: 3 } });
+  assert.equal(auth.digest, 0x2a4c91582b3b464d7916371a7106b5cb8c25741c21a38698564567f92eede524n);
+  const hl = rp.hyperliquidApproveAgent({ agentAddress: "0x1111111111111111111111111111111111111111", agentName: "session-1", nonce: 1766000000000n, testnet: true });
+  const viem = BigInt(hashTypedData({ domain: { name: "HyperliquidSignTransaction", version: "1", chainId: 421614, verifyingContract: "0x0000000000000000000000000000000000000000" }, types: { "HyperliquidTransaction:ApproveAgent": [{ name: "hyperliquidChain", type: "string" }, { name: "agentAddress", type: "address" }, { name: "agentName", type: "string" }, { name: "nonce", type: "uint64" }] }, primaryType: "HyperliquidTransaction:ApproveAgent", message: { hyperliquidChain: "Testnet", agentAddress: "0x1111111111111111111111111111111111111111", agentName: "session-1", nonce: 1766000000000n } }));
+  assert.equal(rp.payloadTargets(hl.payload).digest, viem);
+  const tree = g.permissionTree([hl.permission, { kind: "delegation", chainId: 8453, address: "0x63c0c19a282a1b52b07dd5a65b58948a07dae32b" }]);
+  assert.equal(tree.depth, 1);
+});

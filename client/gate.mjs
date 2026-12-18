@@ -88,7 +88,7 @@ export const priced = ({ priceMicroUsd, decimals }) => (BigInt(priceMicroUsd) <<
 
 const encodeConditions = (cs) => span(cs ?? [], (c) => [BigInt(c.parent ?? 0), BigInt(c.op), BigInt(c.param ?? 0), ...u256(c.value ?? 0)]);
 const chainFelt = (c) => (typeof c === "string" && !/^(0x[0-9a-f]+|[0-9]+)$/i.test(c) ? tag(c) : BigInt(c));
-export const PERMISSION_KINDS = ["evm", "typed", "personal", "solana", "bitcoin"];
+export const PERMISSION_KINDS = ["evm", "typed", "personal", "solana", "bitcoin", "delegation"];
 
 export function encodePermission(p) {
   const kind = p.kind ?? "evm";
@@ -102,6 +102,8 @@ export function encodePermission(p) {
       return [k, BigInt(p.chainId), ...u256(p.messageHash ?? 0)];
     case "solana":
       return [k, chainFelt(p.cluster), ...u256(p.program), ...byteArray(p.dataPrefix ?? "0x"), ...u256(p.selfKey ?? 0), ...encodeConditions(p.conditions)];
+    case "delegation":
+      return [k, BigInt(p.chainId), BigInt(p.address)];
     case "bitcoin":
       return [k, chainFelt(p.network), ...u256(p.selfPubkeyHash), ...span(p.recipients ?? [], (r) => u256(r)), BigInt(p.maxAmount), BigInt(p.maxFee), BigInt(p.price ?? 0)];
     default:

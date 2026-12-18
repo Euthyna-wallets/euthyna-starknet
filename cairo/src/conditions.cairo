@@ -129,6 +129,14 @@ pub struct BitcoinPermission {
     pub price: u64,
 }
 
+/// EIP-7702: the role's wallet delegates its code to `address` (a session-key account) on one
+/// chain (never chain 0, which would be every chain).
+#[derive(Serde, Copy, Drop, PartialEq, Debug)]
+pub struct DelegationPermission {
+    pub chain_id: u64,
+    pub address: EthAddress,
+}
+
 #[derive(Serde, Clone, Drop, PartialEq, Debug)]
 pub enum AnyPermission {
     Evm: Permission,
@@ -136,6 +144,7 @@ pub enum AnyPermission {
     Personal: PersonalPermission,
     Solana: SolanaPermission,
     Bitcoin: BitcoinPermission,
+    Delegation: DelegationPermission,
 }
 
 /// A permission and where it sits in the role's permission tree.

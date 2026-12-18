@@ -45,7 +45,7 @@ fn pow256(exp: u32) -> u256 {
     result
 }
 
-fn encode_length(ref out: ByteArray, len: u32, offset: u8) {
+pub fn encode_length(ref out: ByteArray, len: u32, offset: u8) {
     if len <= 55 {
         out.append_byte(offset + len.try_into().unwrap());
     } else {
