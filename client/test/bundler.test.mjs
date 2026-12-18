@@ -35,7 +35,7 @@ function mocks({ failNonce } = {}) {
       // nonce is the 3rd felt of each request (roleId, chainId, nonce, ...): find by scanning.
       for (let i = 5; i < felts.length - 1; i++) if (felts[i] === 8453n && felts[i + 5] === BigInt(USDC)) nonces.push(Number(felts[i + 1]));
       if (failNonce !== undefined && nonces.includes(failNonce)) throw new Error("prover: RECIPIENT_NOT_ALLOWED");
-      const payload = [0x1n, g.BATCH_TAG, BigInt(n), ...nonces.flatMap((nonce) => [ROOT, BigInt(nonce), 0n, 8453n, BigInt(nonce), 0n, 0n, 0n])];
+      const payload = [0x1n, g.BATCH_TAG, BigInt(n), ...nonces.flatMap((nonce) => [ROOT, BigInt(nonce), 0n, 8453n, BigInt(nonce), 0n, 0n, 0n, 0n])];
       return { proof: "p", proofFacts: [1n], messages: [{ payload }] };
     },
   };
@@ -105,9 +105,9 @@ test("batch calldata layout: one call to authorize_batch with every request", ()
   assert.equal(calldata[2], g.AUTHORIZE_BATCH_SELECTOR);
   assert.equal(calldata[3], BigInt(calldata.length - 4));
   assert.equal(calldata[4], 2n);
-  const entries = g.decodeBatchMessage([1n, g.BATCH_TAG, 1n, 9n, 7n, 0n, 8453n, 4n, 3n, 2n, 1n]);
-  assert.deepEqual(entries[0], { root: 9n, path: 7n, domain: 0n, chain: 8453n, chainId: 8453n, payloadHash: (3n << 128n) | 4n, budgetNullifier: 2n, newBudgetNote: 1n });
-  assert.deepEqual(g.publishBatchCalldata(entries), [1n, 9n, 7n, 0n, 8453n, 4n, 3n, 2n, 1n]);
+  const entries = g.decodeBatchMessage([1n, g.BATCH_TAG, 1n, 9n, 7n, 0n, 8453n, 4n, 3n, 2n, 1n, 1n]);
+  assert.deepEqual(entries[0], { root: 9n, path: 7n, domain: 0n, chain: 8453n, chainId: 8453n, payloadHash: (3n << 128n) | 4n, budgetNullifier: 2n, newBudgetNote: 1n, finalL1: true });
+  assert.deepEqual(g.publishBatchCalldata(entries), [1n, 9n, 7n, 0n, 8453n, 4n, 3n, 2n, 1n, 1n]);
   assert.throws(() => g.decodeBatchMessage([1n, g.BATCH_TAG, 2n, 9n, 8n, 7n]), /malformed/);
 });
 
@@ -161,10 +161,10 @@ function paddedMocks() {
     const entries = layout.map((isDummy) => {
       if (isDummy) {
         const e = g.dummyEntry(dummies[d++]);
-        return [e.root, e.path, e.domain, e.chain, ...g.u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote];
+        return [e.root, e.path, e.domain, e.chain, ...g.u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote, 0n];
       }
       const nonce = BigInt(nonces[r++]);
-      return [ROOT, nonce, 0n, 8453n, nonce, 0n, 1n, 1n];
+      return [ROOT, nonce, 0n, 8453n, nonce, 0n, 1n, 1n, 0n];
     });
     batches.push({ layout, nonces });
     return { proof: "p", proofFacts: [1n], messages: [{ payload: [0x1n, g.BATCH_TAG, BigInt(layout.length), ...entries.flat()] }] };

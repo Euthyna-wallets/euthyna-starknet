@@ -88,6 +88,7 @@ fn policy() -> GatePolicy {
         permissions_root: root,
         permissions_depth: 2,
         self_address: me(),
+        final_above: 0,
         salt: 'salt',
     }
 }

@@ -74,11 +74,12 @@ fn test_js_encoders_match_cairo() {
         permissions_root: 0,
         permissions_depth: 0,
         self_address: 0.try_into().unwrap(),
+        final_above: 0,
         salt: 'secret-salt-123',
     };
     assert_eq!(
         gate_policy_commitment(@policy),
-        0x78804097eda09fb49fe98499e047fbdf58f8c1e1cb65386fcdf3c784efbe3c9,
+        0x1edfc839cdeb1d3be037137b8775ae763c364b5977bc174ad67aa204abf50f6,
     );
 
     let tx = Eip1559Tx {
@@ -385,5 +386,20 @@ fn test_js_dummy_entry_matches_cairo() {
     );
     assert_eq!(
         e.new_budget_note, 0x42a2a5666f9070f5ea054cec36ffbdb795740069af45e33f5939be282319a59,
+    );
+}
+
+#[test]
+fn test_js_disclosure_matches_cairo() {
+    // client/disclosure.mjs propertyStatement(5, 1800000000, [[1, 2], [7, 9]]), disclosureTag(3, 4)
+    assert_eq!(
+        euthyna_starknet::shielded_vaults::property_statement(
+            5, 1800000000, array![(1, 2), (7, 9)].span(),
+        ),
+        0x3968ecc9f114e0764f0aa78dd32a1d7b49759535307e0a11b2a0f96ddb8208b,
+    );
+    assert_eq!(
+        euthyna_starknet::shielded_vaults::disclosure_tag(3, 4),
+        0x59912208dab10234e968767036f57a172e822e00095b320e554c8fba735b9c5
     );
 }

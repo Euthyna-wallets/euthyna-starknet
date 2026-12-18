@@ -94,6 +94,7 @@ fn policy(salt: felt252) -> GatePolicy {
         permissions_root: 0,
         permissions_depth: 0,
         self_address: 0.try_into().unwrap(),
+        final_above: 0,
         salt,
     }
 }
@@ -320,6 +321,7 @@ fn prove_calls(s: Setup, calls: Array<Call>) -> (felt252, Span<felt252>, Span<Ba
         let high: u128 = (*body.pop_front().unwrap()).try_into().unwrap();
         let budget_nullifier = *body.pop_front().unwrap();
         let new_budget_note = *body.pop_front().unwrap();
+        let final_l1 = *body.pop_front().unwrap() == 1;
         entries
             .append(
                 BatchEntry {
@@ -330,6 +332,7 @@ fn prove_calls(s: Setup, calls: Array<Call>) -> (felt252, Span<felt252>, Span<Ba
                     payload_hash: u256 { low, high },
                     budget_nullifier,
                     new_budget_note,
+                    final_l1,
                 },
             );
     }
@@ -674,7 +677,7 @@ fn test_only_the_role_vault_manages_its_leaf() {
     // Only the shared gate can ask the hub for shared signatures.
     cheat_caller_address(s.hub, 'STRANGER'.try_into().unwrap(), CheatSpan::TargetCalls(1));
     let err = IVaultHubSafeDispatcher { contract_address: s.hub }
-        .request_shared_signature(wallet_of(s.r1, BASE), 0, 8453, 1)
+        .request_shared_signature(wallet_of(s.r1, BASE), 0, 8453, 1, false)
         .unwrap_err();
     assert_eq!(*err.at(0), 'NOT_SHARED_GATE');
 }
@@ -1115,4 +1118,85 @@ fn test_one_role_signs_on_solana_and_bitcoin_in_one_batch() {
             )
     );
     assert!(hub.is_requested(btc_wallet, 0, *entries[2].payload_hash));
+}
+
+// ---------------------------------------------------------------- L1 finality (phase 7)
+
+fn custom_request(
+    s: Setup, role: Role, policy: GatePolicy, tx: Eip1559Tx, note: BudgetNote, new_salt: felt252,
+) -> RoleRequest {
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@policy),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let leaf = role_leaf(role.vault.into(), inner);
+    let (r, sig_s) = role
+        .key
+        .sign(role_request_hash(starknet::get_tx_info().chain_id, s.gate, leaf, signing_hash(@tx)))
+        .unwrap();
+    RoleRequest {
+        role: opening(s, role),
+        payload: RolePayload::Evm(tx),
+        policy,
+        permission: array![].span(),
+        witness: BudgetWitness { note, new_salt },
+        state_blocks: array![].span(),
+        r,
+        s: sig_s,
+    }
+}
+
+#[test]
+fn test_large_payments_wait_for_l1_finality() {
+    let s = setup();
+    let mut final_policy = policy('final-salt');
+    final_policy.final_above = 6 * USDC;
+    let role = new_role(s.gate, s.vault_a, 'ALICE', 'final', 3);
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@final_policy),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let mut calldata = array![];
+    inner.serialize(ref calldata);
+    role_note_commitment(s.gate, role.role_secret, 0, @first_note(role)).serialize(ref calldata);
+    gate_call(s, role, selector!("register_role"), calldata);
+    let small = transfer(1, supplier(), 5 * USDC);
+    let large = transfer(2, supplier(), 7 * USDC);
+    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'f1' };
+    let (msg, entries) = prove(
+        s,
+        array![
+            custom_request(s, role, final_policy, small, first_note(role), 'f1'),
+            custom_request(s, role, final_policy, large.clone(), after, 'f2'),
+        ],
+    );
+    assert!(!*entries[0].final_l1);
+    assert!(*entries[1].final_l1);
+    let mut spy = spy_events();
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let wallet = wallet_of(role, BASE);
+    spy
+        .assert_emitted(
+            @array![
+                (
+                    s.hub,
+                    VaultHub::Event::SignRequestedFinal(
+                        VaultHub::SignRequestedFinal {
+                            path_id: wallet, domain: 0, payload_hash: signing_hash(@large),
+                        },
+                    ),
+                ),
+            ],
+        );
+    assert!(
+        IVaultHubDispatcher { contract_address: s.hub }
+            .is_requested(wallet, 0, signing_hash(@large))
+    );
 }

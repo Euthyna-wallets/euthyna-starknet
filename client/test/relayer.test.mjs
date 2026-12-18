@@ -207,3 +207,22 @@ test("phase 5: typed signatures and Bitcoin transactions through the relayer", a
   assert.equal(broadcasts.length, 1);
   assert.equal(broadcasts[0].network, "bitcoin-testnet");
 });
+
+test("phase 7: a SignRequestedFinal waits for L1 acceptance, then is signed at L1 finality", async () => {
+  const m = mocks();
+  let status = "ACCEPTED_ON_L2";
+  const finalities = [];
+  m.starknet.finality = async () => status;
+  const relayer = new Relayer({ ...m, hub: HUB, buildPayload: async (args) => (finalities.push(args.finality), m.relayer.buildPayload(args)) });
+  relayer.expect({ path: PATH, foreign: { evmTx: tx } });
+  const event = m.emit({ path: PATH, domain: 0n, payloadHash: evmTxHash(tx) });
+  event.keys[0] = hash.getSelectorFromName("SignRequestedFinal");
+  await relayer.poll();
+  assert.equal(m.signRequests.length, 0);
+  assert.equal(relayer.awaitingL1.size, 1);
+  status = "ACCEPTED_ON_L1";
+  await relayer.poll();
+  assert.equal(m.signRequests.length, 1);
+  assert.deepEqual(finalities, ["AcceptedOnL1"]);
+  assert.equal(relayer.awaitingL1.size, 0);
+});

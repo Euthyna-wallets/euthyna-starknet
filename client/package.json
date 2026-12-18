@@ -3,16 +3,19 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@scure/base": "^2.0.0",
     "near-api-js": "^7.5.3",
     "starknet": "^10.8.0",
-    "viem": "^2.58.10",
-    "@noble/curves": "^2.4.0",
-    "@scure/base": "^2.0.0"
+    "viem": "^2.58.10"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:live": "LIVE=1 node --test test/*.test.mjs",
     "vectors": "node scripts/vectors.mjs",
     "relayer": "node relayer/server.mjs"
+  },
+  "devDependencies": {
+    "mailauth": "^8.2.1"
   }
 }

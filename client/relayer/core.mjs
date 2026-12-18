@@ -15,6 +15,7 @@ import { assembleBitcoinTx, bip143Sighashes, bitcoinTxid } from "../role_payload
 
 const PROPOSED = BigInt(hash.getSelectorFromName("Proposed"));
 const SIGN_REQUESTED = BigInt(hash.getSelectorFromName("SignRequested"));
+const SIGN_REQUESTED_FINAL = BigInt(hash.getSelectorFromName("SignRequestedFinal"));
 const hex = (x) => `0x${BigInt(x).toString(16)}`;
 
 /** JSON (strings) -> vault action with bigints. */
@@ -58,7 +59,7 @@ export const parseSignRequested = (event) => ({
 
 export class Relayer {
   /**
-   * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock } , rpcUrl }
+   * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock }, finality(txHash) -> "ACCEPTED_ON_L2" | "ACCEPTED_ON_L1", rpcUrl }
    * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallet(path, domain) -> { address } }
    * @param evm { broadcast(chainId, rawTx) -> txHash | null } (null: no RPC for that chain)
    */
@@ -69,6 +70,7 @@ export class Relayer {
     this.pending = new Map(); // requestKey -> { foreign, resolve }
     this.done = new Map(); // requestKey -> result
     this.cursor = null;
+    this.awaitingL1 = new Map(); // requestKey -> transaction hash of a `SignRequestedFinal`
   }
 
   /** Signed proposal (gasless owner) or, without signature, a proposal by the relayer account
@@ -168,29 +170,48 @@ export class Relayer {
 
   /** One polling round over `SignRequested` events of the hub. */
   async poll() {
-    const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED)]], fromBlock: this.cursor });
+    const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED), hex(SIGN_REQUESTED_FINAL)]], fromBlock: this.cursor });
     for (const event of events) {
       const key = requestKey(parseSignRequested(event));
       const pending = this.pending.get(key);
       if (!pending || this.done.has(key)) continue;
-      try {
-        await this.fulfill(pending, event.transaction_hash);
-      } catch (e) {
-        this.log(`request ${key} failed: ${e.message}`);
+      if (BigInt(event.keys[0]) === SIGN_REQUESTED_FINAL) {
+        // Large payment: the NEAR arm signs it only once its block is accepted on L1.
+        pending.final = true;
+        this.awaitingL1.set(key, event.transaction_hash);
+        continue;
       }
+      await this.tryFulfill(key, pending, event.transaction_hash);
+    }
+    for (const [key, txHash] of this.awaitingL1) {
+      const status = await this.starknet.finality?.(txHash);
+      if (status !== "ACCEPTED_ON_L1") continue;
+      this.awaitingL1.delete(key);
+      const pending = this.pending.get(key);
+      if (pending) await this.tryFulfill(key, pending, txHash);
     }
     if (lastBlock !== undefined) this.cursor = lastBlock + 1;
+  }
+
+  async tryFulfill(key, pending, txHash) {
+    try {
+      await this.fulfill(pending, txHash);
+    } catch (e) {
+      this.log(`request ${key} failed: ${e.message}`);
+    }
   }
 
   async fulfill(request, starknetTxHash) {
     const key = requestKey(request);
     if (this.done.has(key)) return this.done.get(key);
+    const selector = request.final ? SIGN_REQUESTED_FINAL : SIGN_REQUESTED;
     const { payload } = await this.buildPayload({
       rpcUrl: this.starknet.rpcUrl,
       txHash: starknetTxHash,
+      finality: request.final ? "AcceptedOnL1" : "AcceptedOnL2",
       match: (e) =>
         BigInt(e.from_address) === this.hub &&
-        BigInt(e.keys[0]) === SIGN_REQUESTED &&
+        BigInt(e.keys[0]) === selector &&
         requestKey(parseSignRequested(e)) === key,
     });
     const isEvm = BigInt(request.domain) === v.DOMAIN_SECP256K1;

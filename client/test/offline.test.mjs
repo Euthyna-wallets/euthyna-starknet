@@ -17,7 +17,7 @@ const USDC = 1_000_000n;
 const OWNERS_HASH = 0xe39169f0e46e8b0661213cb4d8e437e7d15d0f64b2cfb193901868ca3e4d7en; // = Cairo owners_hash([CAROL], 1)
 
 test("policy, tx, request and budget hashes match Cairo", () => {
-  assert.equal(g.policyCommitment(policy), 0x78804097eda09fb49fe98499e047fbdf58f8c1e1cb65386fcdf3c784efbe3c9n);
+  assert.equal(g.policyCommitment(policy), 0x1edfc839cdeb1d3be037137b8775ae763c364b5977bc174ad67aa204abf50f6n);
   assert.equal(BigInt(hash.computePoseidonHashOnElements(g.encodeTx(tx))), 0x20a81025e40f645e8a1a654396bc14d21f96dbe750336e19b0d49466a49ade6n);
   assert.equal(g.ethSigningHash(tx), 0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7n);
   const agentId = s("agent-treasury-1");

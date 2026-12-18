@@ -267,6 +267,20 @@ on Starknet, so the passage goes through STRK. Split and delay amounts against c
 An accountant or auditor gets an account's viewing key: they decrypt incoming channels and notes
 from public storage, but cannot spend (spending needs the account signature).
 
+## 5. Recovery by email, disclosure, L1 finality (phase 7)
+
+- **Email guardians**: `Owner { kind: 3, id }`, `id = H(address, provider DKIM key, salt)`. The
+  guardian approves by sending an email whose subject holds the approval digest; the proof checks
+  the DKIM signature (RSA-2048, `s^65537 mod n` verified step by step from a witness), that the
+  signed `from:` line is the address and the `subject:` line holds the digest. Inside a shielded
+  vault's proof nothing of it is published. The provider's key is pinned in the id: a key rotation
+  needs the guardian set again (owners' proposal).
+- **Property proofs**: `prove_properties(state, challenge, properties)` (virtual) and
+  `attest_properties` (real, with the proof) record `H(tag, time, properties)` where
+  `tag = H(vault id, challenge)`; an auditor who was given the vault id checks `attested_at`.
+- **Viewing keys and receipts**: `client/disclosure.mjs`.
+- **L1 finality**: roles' `final_above`; `SignRequestedFinal`; NEAR arm at `AcceptedOnL1`.
+
 ## Trust and limits
 
 | Who | Sees |

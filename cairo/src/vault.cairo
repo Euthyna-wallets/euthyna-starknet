@@ -23,6 +23,8 @@ use starknet::account::Call;
 pub const SIGNER_STARKNET: u8 = 0;
 pub const SIGNER_ETHEREUM: u8 = 1;
 pub const SIGNER_PASSKEY: u8 = 2;
+/// An email guardian (`email` module): DKIM-signed email whose subject holds the digest.
+pub const SIGNER_EMAIL: u8 = 3;
 pub const OWNER_STARKNET: u8 = SIGNER_STARKNET;
 pub const OWNER_ETHEREUM: u8 = SIGNER_ETHEREUM;
 pub const OWNER_PASSKEY: u8 = SIGNER_PASSKEY;
@@ -241,6 +243,14 @@ pub fn is_valid_signer_signature(signer: Owner, digest: felt252, signature: Span
         return match Serde::<crate::webauthn::WebauthnSignature>::deserialize(ref data) {
             Some(webauthn) => data.is_empty()
                 && crate::webauthn::verify(signer.id, digest, @webauthn),
+            None => false,
+        };
+    }
+    if signer.kind == SIGNER_EMAIL {
+        let mut data = signature;
+        return match Serde::<crate::email::EmailSignature>::deserialize(ref data) {
+            Some(email) => data.is_empty()
+                && crate::email::verify_email_approval(signer.id, digest, @email),
             None => false,
         };
     }

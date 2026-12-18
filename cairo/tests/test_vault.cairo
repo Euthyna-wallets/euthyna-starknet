@@ -569,6 +569,7 @@ fn gate_policy() -> GatePolicy {
         permissions_root: 0,
         permissions_depth: 0,
         self_address: 0.try_into().unwrap(),
+        final_above: 0,
         salt: 'hidden',
     }
 }

@@ -23,7 +23,7 @@ use starknet::account::Call;
 use crate::gate_policy::GatePolicy;
 use crate::role_gate::BudgetWitness;
 
-pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V4';
+pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V5';
 pub const ENTRY_LEN: usize = 7;
 pub const ROLE_SIG_TAG: felt252 = 'EUTHYNA_ROLE_SIG_V2';
 pub const ROLE_NOTE_TAG: felt252 = 'EUTHYNA_ROLE_NOTE_V1';
@@ -111,6 +111,7 @@ pub fn dummy_entry(dummy: @DummyRequest) -> BatchEntry {
         payload_hash: u256 { low: low.low, high: high.low },
         budget_nullifier: h(DUMMY_NF_TAG),
         new_budget_note: h(DUMMY_NOTE_TAG),
+        final_l1: false,
     }
 }
 
@@ -125,6 +126,8 @@ pub struct BatchEntry {
     pub payload_hash: u256,
     pub budget_nullifier: felt252,
     pub new_budget_note: felt252,
+    /// Signed only after L1 acceptance (the role's `final_above`).
+    pub final_l1: bool,
 }
 
 #[starknet::interface]
@@ -210,6 +213,11 @@ pub fn batch_message_body(entries: Span<BatchEntry>) -> Array<felt252> {
         body.append((*entry.payload_hash).high.into());
         body.append(*entry.budget_nullifier);
         body.append(*entry.new_budget_note);
+        body.append(if *entry.final_l1 {
+            1
+        } else {
+            0
+        });
     }
     body
 }
@@ -427,7 +435,11 @@ pub mod SharedGate {
                 // The hub refuses a hash already requested for that wallet (no replay).
                 hub
                     .request_shared_signature(
-                        *entry.path_id, *entry.domain, *entry.chain, *entry.payload_hash,
+                        *entry.path_id,
+                        *entry.domain,
+                        *entry.chain,
+                        *entry.payload_hash,
+                        *entry.final_l1,
                     );
             }
             self.emit(BatchPublished { size: entries.len() });
@@ -552,6 +564,8 @@ pub mod SharedGate {
                 };
                 // Where: the role's wallet on each target's curve and chain; the vault stays inside
                 // the hash. Extra targets (Bitcoin inputs) get their own nullifier and note.
+                let final_above = *request.policy.final_above;
+                let final_l1 = final_above != 0 && amount >= final_above;
                 let mut k: u32 = 0;
                 for target in targets.span() {
                     let (nf, note) = if k == 0 {
@@ -580,6 +594,7 @@ pub mod SharedGate {
                                 payload_hash: *target.hash,
                                 budget_nullifier: nf,
                                 new_budget_note: note,
+                                final_l1,
                             },
                         );
                     k += 1;

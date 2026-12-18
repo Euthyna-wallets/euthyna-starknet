@@ -43,6 +43,9 @@ export async function makeAdapters(env) {
       if (receipt.execution_status && receipt.execution_status !== "SUCCEEDED") throw new Error(`reverted: ${receipt.revert_reason ?? transaction_hash}`);
       return { transactionHash: transaction_hash, receipt };
     },
+    async finality(txHash) {
+      return (await provider.getTransactionStatus(txHash)).finality_status;
+    },
     async call(contractAddress, entrypoint, calldata) {
       return (await provider.callContract({ contractAddress, entrypoint, calldata: calldata.map((x) => num.toHex(x)) }))[0];
     },

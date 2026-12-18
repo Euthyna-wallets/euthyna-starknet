@@ -178,11 +178,20 @@ Done when every role the v23 console can write has a hidden equivalent.
 
 ### 7. Recovery, disclosure, mainnet (L)
 
-- ZK Email guardians inside the proof.
-- Viewing keys per scope (all, one wallet, one period); property proofs (threshold, delay, an agent's
-  cap); payment receipts.
-- Mainnet: L1 finality above an amount; an escape path if Starknet halts; a migration plan for the
-  signer arm; NEAR vault users migrated; external audit (Cairo, NEAR arm, client).
+- [x] ZK Email guardians inside the proof (`email.cairo`: DKIM RSA-2048 / SHA-256 over the signed
+      header block, `from:` must be the guardian's address, subject must hold the approval digest;
+      the guardian's id hides address, provider key and salt). `client/email_guardian.mjs` builds
+      the witness from a raw email (relaxed canonicalization, checked against mailauth) and fetches
+      a provider's key over DNS-over-HTTPS.
+- [x] Viewing keys per scope (all future states: a recipient of the sealed state; one period:
+      `discloseStates`; one wallet: `walletDisclosure`); property proofs attested on chain
+      (threshold, owners, delays, guardians, membership, nothing pending; `prove_properties` /
+      `attest_properties`); payment receipts (`paymentReceipt`).
+- [ ] Property proofs about a role (an agent's cap, expiry) in the shared gate.
+- [x] Mainnet: L1 finality above an amount (`final_above`, `SignRequestedFinal`, NEAR arm at
+      `AcceptedOnL1`, relayer waits).
+- [ ] Mainnet: an escape path if Starknet halts, the signer arm's migration, NEAR vault users
+      migrated, external audit: designs and scope in `docs/MAINNET.md`.
 
 ## Console track (alongside phases 2 to 5)
 

@@ -48,7 +48,85 @@ pub const EFFECT_SIGN: felt252 = 1;
 pub const EFFECT_INSERT_ROLE: felt252 = 2;
 pub const EFFECT_SET_ROLE: felt252 = 3;
 
+/// Property proofs (phase 7): "the vault behind disclosure tag T has threshold >= 2" and the like,
+/// attested on chain without revealing the vault, its owners or its other settings. The tag is
+/// `H(DISCLOSE_TAG, vault id, challenge)`: only who knows the vault id (shared privately with an
+/// auditor) and the auditor's challenge can link it to the vault.
+pub const DISCLOSE_TAG: felt252 = 'EUTHYNA_DISCLOSE_V1';
+pub const PROPERTY_TAG: felt252 = 'EUTHYNA_PROPERTIES_V1';
+pub const PROP_THRESHOLD_GTE: u8 = 1;
+pub const PROP_OWNERS_LTE: u8 = 2;
+pub const PROP_OWNERS_GTE: u8 = 3;
+pub const PROP_ADMIN_DELAY_GTE: u8 = 4;
+/// Recovery disabled, or its delay at least `bound`.
+pub const PROP_RECOVERY_DELAY_GTE: u8 = 5;
+pub const PROP_GUARDIANS_GTE: u8 = 6;
+/// `bound = H(kind, id)` of an owner (`owner_hash`).
+pub const PROP_IS_OWNER: u8 = 7;
+pub const PROP_NO_PENDING: u8 = 8;
+pub const PROP_IS_GUARDIAN: u8 = 9;
+
+pub fn disclosure_tag(vault_id: felt252, challenge: felt252) -> felt252 {
+    core::poseidon::poseidon_hash_span(array![DISCLOSE_TAG, vault_id, challenge].span())
+}
+
+pub fn owner_hash(owner: @Owner) -> felt252 {
+    core::poseidon::poseidon_hash_span(array![(*owner.kind).into(), *owner.id].span())
+}
+
+/// The message (and statement) of a property proof: `[PROPERTY_TAG, tag, at, n, (kind, bound)*]`.
+pub fn properties_body(tag: felt252, at: u64, properties: Span<(u8, felt252)>) -> Array<felt252> {
+    let mut body = array![PROPERTY_TAG, tag, at.into(), properties.len().into()];
+    for p in properties {
+        let (kind, bound) = *p;
+        body.append(kind.into());
+        body.append(bound);
+    }
+    body
+}
+
+pub fn property_statement(tag: felt252, at: u64, properties: Span<(u8, felt252)>) -> felt252 {
+    core::poseidon::poseidon_hash_span(properties_body(tag, at, properties).span())
+}
+
+fn owner_in(list: Span<Owner>, hash: felt252) -> bool {
+    for o in list {
+        if owner_hash(o) == hash {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `state` has property `(kind, bound)`.
+pub fn has_property(state: @VaultState, kind: u8, bound: felt252) -> bool {
+    let c = state.config;
+    let b: u256 = bound.into();
+    if kind == PROP_THRESHOLD_GTE {
+        (*c.threshold).into() >= b
+    } else if kind == PROP_OWNERS_LTE {
+        (*c.owners).len().into() <= b
+    } else if kind == PROP_OWNERS_GTE {
+        (*c.owners).len().into() >= b
+    } else if kind == PROP_ADMIN_DELAY_GTE {
+        (*c.admin_delay).into() >= b
+    } else if kind == PROP_RECOVERY_DELAY_GTE {
+        *c.guardian_threshold == 0 || (*c.recovery_delay).into() >= b
+    } else if kind == PROP_GUARDIANS_GTE {
+        (*c.guardians).len().into() >= b
+    } else if kind == PROP_IS_OWNER {
+        owner_in(*c.owners, bound)
+    } else if kind == PROP_IS_GUARDIAN {
+        owner_in(*c.guardians, bound)
+    } else if kind == PROP_NO_PENDING {
+        *state.pending_kind == PENDING_NONE
+    } else {
+        false
+    }
+}
+
 pub mod errors {
+    pub const PROPERTY_FALSE: felt252 = 'PROPERTY_FALSE';
     pub const BAD_REQUEST: felt252 = 'BAD_REQUEST';
     pub const EMPTY_BATCH: felt252 = 'EMPTY_BATCH';
     pub const UNKNOWN_STATE: felt252 = 'UNKNOWN_STATE';
@@ -157,6 +235,10 @@ pub trait IShieldedVaults<T> {
     fn create(ref self: T, commitment: felt252, blob: Span<felt252>);
     /// Real transaction with the batch proof attached; `blobs[i]` hashes to `entries[i].blob_hash`.
     fn publish_batch(ref self: T, entries: Span<ShieldedEntry>, blobs: Span<Span<felt252>>);
+    /// Real transaction with a property proof attached: records the statement.
+    fn attest_properties(ref self: T, tag: felt252, at: u64, properties: Span<(u8, felt252)>);
+    /// Block at which `property_statement(tag, at, properties)` was attested (0: never).
+    fn attested_at(self: @T, statement: felt252) -> u64;
 }
 
 #[starknet::interface]
@@ -303,8 +385,9 @@ pub mod ShieldedVaults {
     use super::{
         EFFECT_INSERT_ROLE, EFFECT_NONE, EFFECT_SET_ROLE, EFFECT_SIGN, PENDING_CONFIG, PENDING_NONE,
         PENDING_RECOVERY, ShieldedAction, ShieldedEntry, ShieldedRequest, VaultState, action_hash,
-        approval_digest, assert_approved, batch_message_body, config_hash, errors, leaf_owner_tag,
-        recovery_hash, state_commitment, state_nullifier, validate_config, vault_id,
+        approval_digest, assert_approved, batch_message_body, config_hash, disclosure_tag, errors,
+        has_property, leaf_owner_tag, properties_body, recovery_hash, state_commitment,
+        state_nullifier, validate_config, vault_id,
     };
 
     #[storage]
@@ -314,12 +397,21 @@ pub mod ShieldedVaults {
         proof_validity_blocks: u64,
         states: Map<felt252, bool>,
         nullifiers: Map<felt252, bool>,
+        attested: Map<felt252, u64>,
     }
 
     #[event]
     #[derive(Drop, starknet::Event)]
     pub enum Event {
         StatePublished: StatePublished,
+        PropertiesAttested: PropertiesAttested,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    pub struct PropertiesAttested {
+        #[key]
+        pub tag: felt252,
+        pub statement: felt252,
     }
 
     /// A new state and the blob its owners read it from (encrypted to them by the client).
@@ -367,6 +459,26 @@ pub mod ShieldedVaults {
             assert(!self.states.read(commitment), errors::STATE_EXISTS);
             self.states.write(commitment, true);
             self.emit(StatePublished { commitment, blob });
+        }
+
+        fn attest_properties(
+            ref self: ContractState, tag: felt252, at: u64, properties: Span<(u8, felt252)>,
+        ) {
+            let this = get_contract_address();
+            let body = properties_body(tag, at, properties);
+            let payload = message_payload(this, body.span());
+            assert_proven_message(
+                message_hash(this, payload.span()), self.proof_validity_blocks.read(),
+            );
+            let statement = core::poseidon::poseidon_hash_span(body.span());
+            if self.attested.read(statement) == 0 {
+                self.attested.write(statement, starknet::get_block_number());
+            }
+            self.emit(PropertiesAttested { tag, statement });
+        }
+
+        fn attested_at(self: @ContractState, statement: felt252) -> u64 {
+            self.attested.read(statement)
         }
 
         fn publish_batch(
@@ -431,8 +543,12 @@ pub mod ShieldedVaults {
             let call = calls[0];
             let this = get_contract_address();
             assert(*call.to == this, errors::BAD_REQUEST);
-            assert(*call.selector == selector!("authorize_actions"), errors::BAD_REQUEST);
             let mut calldata = *call.calldata;
+            if *call.selector == selector!("prove_properties") {
+                self.prove_properties(calldata);
+                return;
+            }
+            assert(*call.selector == selector!("authorize_actions"), errors::BAD_REQUEST);
             let requests = Serde::<Span<ShieldedRequest>>::deserialize(ref calldata)
                 .expect(errors::BAD_REQUEST);
             assert(calldata.is_empty() && !requests.is_empty(), errors::BAD_REQUEST);
@@ -570,6 +686,33 @@ pub mod ShieldedVaults {
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
+        /// Virtual: `(state, challenge, properties)`; the state must be current (known, not
+        /// spent); every property must hold. Message: `properties_body`.
+        fn prove_properties(ref self: ContractState, calldata: Span<felt252>) {
+            let mut data = calldata;
+            let state = Serde::<VaultState>::deserialize(ref data).expect(errors::BAD_REQUEST);
+            let challenge = Serde::<felt252>::deserialize(ref data).expect(errors::BAD_REQUEST);
+            let properties = Serde::<Span<(u8, felt252)>>::deserialize(ref data)
+                .expect(errors::BAD_REQUEST);
+            assert(data.is_empty() && !properties.is_empty(), errors::BAD_REQUEST);
+            assert(self.states.read(state_commitment(@state)), errors::UNKNOWN_STATE);
+            assert(
+                !self.nullifiers.read(state_nullifier(state.id_seed, state.nonce)),
+                errors::STATE_SPENT,
+            );
+            for p in properties {
+                let (kind, bound) = *p;
+                assert(has_property(@state, kind, bound), errors::PROPERTY_FALSE);
+            }
+            let tag = disclosure_tag(vault_id(state.id_seed), challenge);
+            let this = get_contract_address();
+            let body = properties_body(tag, get_block_timestamp(), properties);
+            send_message_to_l1_syscall(
+                to_address: 0, payload: message_payload(this, body.span()).span(),
+            )
+                .unwrap_syscall();
+        }
+
         fn owners_approved(
             self: @ContractState,
             state: @VaultState,

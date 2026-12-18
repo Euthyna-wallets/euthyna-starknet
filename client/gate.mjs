@@ -5,7 +5,7 @@ import { keccak256, serializeTransaction } from "viem";
 import { encodePayload, payloadTargets } from "./role_payloads.mjs";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
-export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V3");
+export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V4");
 export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V2");
 export const AGENT_SIG_TAG = tag("EUTHYNA_GATE_SIG_V1");
 export const BUDGET_NOTE_TAG = tag("EUTHYNA_BUDGET_NOTE_V1");
@@ -59,6 +59,7 @@ export const encodePolicy = (p) => [
   BigInt(p.permissionsRoot ?? 0),
   BigInt(p.permissionsDepth ?? 0),
   BigInt(p.selfAddress ?? 0),
+  ...u256(p.finalAbove ?? 0),
   BigInt(p.salt),
 ];
 
@@ -203,8 +204,8 @@ export function authorizeCalldata({ chainId, gate, agentId, tx, policy, budget, 
 // `inner = H(INNER, role key, policy commitment, wallet secret, role secret, epoch)`. A request
 // opens its leaf inside the proof; what is published names no vault and no role.
 
-export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V4");
-export const ENTRY_LEN = 8;
+export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V5");
+export const ENTRY_LEN = 9;
 export const ROLE_TREE_DEPTH = 20;
 export const LEAF_TAG = tag("EUTHYNA_ROLE_LEAF_V1");
 export const INNER_TAG = tag("EUTHYNA_ROLE_INNER_V1");
@@ -351,7 +352,7 @@ export function dummyEntry({ seed, root, domain = 0n, chain, chainId }) {
   return {
     root: BigInt(root), path: h(DUMMY_PATH_TAG), domain: BigInt(domain), chain: c, chainId: c,
     payloadHash: ((h(DUMMY_HASH_TAG, 1n) & MASK128) << 128n) | (h(DUMMY_HASH_TAG) & MASK128),
-    budgetNullifier: h(DUMMY_NF_TAG), newBudgetNote: h(DUMMY_NOTE_TAG),
+    budgetNullifier: h(DUMMY_NF_TAG), newBudgetNote: h(DUMMY_NOTE_TAG), finalL1: false,
   };
 }
 
@@ -370,7 +371,7 @@ export function authorizeBatchExecuteCalldata(gate, requests, { dummies = [], la
 }
 
 /** Entries of a batch L2->L1 message payload [class_hash, TAG, n, ENTRY_LEN felts per entry]:
- *  root, wallet path, curve, chain, hash, budget nullifier, new budget note. */
+ *  root, wallet path, curve, chain, hash, budget nullifier, new budget note, L1 finality. */
 export function decodeBatchMessage(payload) {
   const felts = payload.map(BigInt);
   if (felts[1] !== BATCH_TAG) throw new Error("not a batch message");
@@ -378,8 +379,8 @@ export function decodeBatchMessage(payload) {
   if (felts.length !== 3 + ENTRY_LEN * n) throw new Error("malformed batch message");
   const entries = [];
   for (let i = 0; i < n; i++) {
-    const [root, path, domain, chain, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
-    entries.push({ root, path, domain, chain, chainId: chain, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
+    const [root, path, domain, chain, low, high, budgetNullifier, newBudgetNote, finalL1] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
+    entries.push({ root, path, domain, chain, chainId: chain, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote, finalL1: finalL1 === 1n });
   }
   return entries;
 }
@@ -387,5 +388,5 @@ export function decodeBatchMessage(payload) {
 /** Calldata of `publish_batch(Span<BatchEntry>)`. */
 export const publishBatchCalldata = (entries) => [
   BigInt(entries.length),
-  ...entries.flatMap((e) => [e.root, e.path, BigInt(e.domain ?? 0n), BigInt(e.chain ?? e.chainId), ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
+  ...entries.flatMap((e) => [e.root, e.path, BigInt(e.domain ?? 0n), BigInt(e.chain ?? e.chainId), ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote, e.finalL1 ? 1n : 0n]),
 ];

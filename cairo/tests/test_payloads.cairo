@@ -45,6 +45,7 @@ fn policy_with(permissions: Span<AnyPermission>) -> GatePolicy {
         permissions_root: root,
         permissions_depth: depth,
         self_address: SELF_EVM.try_into().unwrap(),
+        final_above: 0,
         salt: 'payloads',
     }
 }
