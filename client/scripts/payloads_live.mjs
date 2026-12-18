@@ -56,7 +56,9 @@ const b58 = (bytes) => {
 };
 
 const adapters = await makeAdapters({ ...process.env, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
-const walletSecret = g.randomSalt(); // a fresh wallet set for this run
+// WALLET_SECRET: reuse a wallet set (e.g. one funded on Solana devnet); default: a fresh one.
+const walletSecret = process.env.WALLET_SECRET ? BigInt(process.env.WALLET_SECRET) : g.randomSalt();
+console.log("wallet secret", `0x${walletSecret.toString(16)}`);
 const pathOf = (domain, chain) => v.walletPath({ vault: b3.vault, walletSecret, domain, chain });
 const evm = await adapters.near.wallet(pathOf(0n, 84532), 0n);
 const solWallet = await adapters.near.wallet(pathOf(1n, "solana-devnet"), 1n);
@@ -108,6 +110,10 @@ try {
 } catch (e) {
   console.log("airdrop refused:", String(e.message).slice(0, 160));
 }
+// Wait until the registration's block can be proved against.
+const registeredAt = await provider.getBlockNumber();
+while ((await provider.getBlockNumber()) - 5 < registeredAt) await new Promise((r) => setTimeout(r, 5000));
+// The blockhash is valid ~60 s: fetched as late as possible.
 const { value: { blockhash } } = await sol("getLatestBlockhash", [{ commitment: "finalized" }]);
 const lamports = new Uint8Array(8);
 new DataView(lamports.buffer).setBigUint64(0, 1_000_000n, true);
@@ -115,12 +121,15 @@ const message = rp.solanaMessage({ keys: [bytesToHex(solKey), bytesToHex(solReci
 const solana = { solana: { cluster: "solana-devnet", message } };
 const bitcoin = { bitcoin: { network: "bitcoin-testnet", version: 2, locktime: 0, pubkeyHash: btc.pubkeyHash, inputs: [{ txid: "11".repeat(32), vout: 0, amount: 60_000, sequence: 0xfffffffd }, { txid: "22".repeat(32), vout: 1, amount: 30_000, sequence: 0xfffffffd }], outputs: [{ amount: 50_000, script: `0014${"33".repeat(20)}` }, { amount: 38_000, script: btc.script }] } };
 const delegation = { delegation: { chainId: 84532, address: SESSION, nonce: 0 } };
+const ONLY = process.env.ONLY;
 const payloads = [typed, solana, bitcoin, delegation];
 
 // --- one proof, one publication
 const chainId = await provider.getChainId();
 const roleTree = await loadRoleTree(provider, b3.gate);
-const requests = payloads.map((payload, k) => g.roleRequest({ chainId, gate: b3.gate, role, index: role.index, tree: roleTree, payload, note: role.note, newSalt: g.randomSalt(), permission: tree.witness(k) }));
+const chosen = payloads.map((p, k) => [p, k]).filter(([, k]) => !ONLY || ["typed", "solana", "bitcoin", "delegation"][k] === ONLY);
+const requests = chosen.map(([payload, k]) => g.roleRequest({ chainId, gate: b3.gate, role, index: role.index, tree: roleTree, payload, note: role.note, newSalt: g.randomSalt(), permission: tree.witness(k) }));
+const reqOf = (name) => requests[chosen.findIndex(([, k]) => ["typed", "solana", "bitcoin", "delegation"][k] === name)];
 const prover = {
   async prove({ block, virtualTx }) {
     const out = await new Promise((resolve, reject) => {
@@ -151,9 +160,6 @@ const starknet = {
     return { transactionHash: transaction_hash, receipt };
   },
 };
-// Wait until the registration's block can be proved against.
-const registeredAt = await provider.getBlockNumber();
-while ((await provider.getBlockNumber()) - 5 < registeredAt) await new Promise((r) => setTimeout(r, 5000));
 // MAX_BATCH=1: one proof per payload (a proof of all four needs more than 24 GB of memory).
 const bundler = new Bundler({ prover, starknet, gate: b3.gate, maxBatch: Number(process.env.MAX_BATCH ?? 4), windowMs: 30_000, log: (m) => console.log("  bundler:", m) });
 const entries = [];
@@ -164,36 +170,40 @@ const stat = bundler.stats[0];
 
 // --- NEAR signatures
 const relayer = new Relayer({ ...adapters, hub: b3.hub, log: (m) => console.log("  relayer:", m) });
-const kTyped = relayer.expectSignature({ path: pathOf(0n, 84532), hash: requests[0].digest }).key;
-const kSol = relayer.expect({ path: pathOf(1n, "solana-devnet"), domain: 1n, foreign: { solanaMessage: Buffer.from(message.slice(2), "hex") } }).key;
-const { keys: kBtc, txid } = relayer.expectBitcoin({ path: pathOf(0n, "bitcoin-testnet"), payload: bitcoin.bitcoin });
-const kAuth = relayer.expectSignature({ path: pathOf(0n, 84532), hash: requests[3].digest }).key;
+const has = (name) => !!reqOf(name);
+const kTyped = has("typed") && relayer.expectSignature({ path: pathOf(0n, 84532), hash: reqOf("typed").digest }).key;
+const kSol = has("solana") && relayer.expect({ path: pathOf(1n, "solana-devnet"), domain: 1n, foreign: { solanaMessage: Buffer.from(message.slice(2), "hex") } }).key;
+const btcExp = has("bitcoin") && relayer.expectBitcoin({ path: pathOf(0n, "bitcoin-testnet"), payload: bitcoin.bitcoin });
+const kAuth = has("delegation") && relayer.expectSignature({ path: pathOf(0n, 84532), hash: reqOf("delegation").digest }).key;
+const expected = relayer.pending.size;
 relayer.cursor = Math.min(...bundler.stats.map((x) => x.receipt.block_number));
 for (let i = 0; i < 60 && relayer.pending.size; i++) {
   await relayer.poll();
   if (relayer.pending.size) await new Promise((r) => setTimeout(r, 3000));
 }
-console.log(`NEAR signed ${relayer.done.size}/5`);
-
-const typedSig = relayer.done.get(kTyped).signature;
-console.log("EIP-712 Permit signed by", await recoverAddress({ hash: v.hex32(requests[0].digest), signature: typedSig }), "(role wallet", evm.address + ")");
-const authSig = relayer.done.get(kAuth).signature;
-const sigObj = { r: authSig.slice(0, 66), s: `0x${authSig.slice(66, 130)}`, yParity: parseInt(authSig.slice(130), 16) - 27 };
-console.log("EIP-7702 authorization signed by", await recoverAuthorizationAddress({ authorization: { chainId: 84532, address: SESSION, nonce: 0, ...sigObj } }));
-const btcOut = relayer.done.get(kBtc[kBtc.length - 1]);
-console.log("Bitcoin testnet tx", txid, "assembled:", btcOut.signedTransaction?.length / 2, "bytes (inputs are not real UTXOs: not broadcast)");
-for (const [k, h] of rp.bip143Sighashes(bitcoin.bitcoin, btc.pubkeyHash).entries()) {
-  void k; void h;
+console.log(`NEAR signed ${relayer.done.size}/${expected}`);
+if (kSol) {
+  // Broadcast first: the blockhash is about to expire.
+  const solOut = relayer.done.get(kSol);
+  const signed = new Uint8Array([1, ...Buffer.from(solOut.signature, "hex"), ...Buffer.from(message.slice(2), "hex")]);
+  try {
+    const txSig = await sol("sendTransaction", [Buffer.from(signed).toString("base64"), { encoding: "base64" }]);
+    console.log("Solana devnet tx", txSig);
+  } catch (e) {
+    console.log("Solana broadcast:", String(e.message).slice(0, 300));
+  }
+  const { ed25519 } = await import("@noble/curves/ed25519.js");
+  console.log("Solana signature verifies for the role's wallet:", ed25519.verify(Buffer.from(solOut.signature, "hex"), Buffer.from(message.slice(2), "hex"), solKey));
 }
-const solOut = relayer.done.get(kSol);
-const { ed25519 } = await import("@noble/curves/ed25519.js");
-console.log("Solana signature verifies for the role's wallet:", ed25519.verify(Buffer.from(solOut.signature, "hex"), Buffer.from(message.slice(2), "hex"), solKey));
-const signed = new Uint8Array([1, ...Buffer.from(solOut.signature, "hex"), ...Buffer.from(message.slice(2), "hex")]);
-try {
-  const txSig = await sol("sendTransaction", [Buffer.from(signed).toString("base64"), { encoding: "base64" }]);
-  console.log("Solana devnet tx", txSig);
-} catch (e) {
-  console.log("Solana broadcast:", String(e.message).slice(0, 300));
+if (kTyped) console.log("EIP-712 Permit signed by", await recoverAddress({ hash: v.hex32(reqOf("typed").digest), signature: relayer.done.get(kTyped).signature }), "(role wallet", evm.address + ")");
+if (kAuth) {
+  const authSig = relayer.done.get(kAuth).signature;
+  const sigObj = { r: authSig.slice(0, 66), s: `0x${authSig.slice(66, 130)}`, yParity: parseInt(authSig.slice(130), 16) - 27 };
+  console.log("EIP-7702 authorization signed by", await recoverAuthorizationAddress({ authorization: { chainId: 84532, address: SESSION, nonce: 0, ...sigObj } }));
+}
+if (btcExp) {
+  const btcOut = relayer.done.get(btcExp.keys[btcExp.keys.length - 1]);
+  console.log("Bitcoin testnet tx", btcExp.txid, "assembled:", btcOut.signedTransaction?.length / 2, "bytes (inputs are not real UTXOs: not broadcast)");
 }
 state.payloads = { role: { leaf: String(role.leaf), index: String(role.index) }, publish: bundler.stats.map((x) => x.transactionHash), wallets: { evm: evm.address, solana: solWallet.address, bitcoin: btc.address } };
 fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateFile, "utf8")), payloads: state.payloads }, null, 2), { mode: 0o600 });
