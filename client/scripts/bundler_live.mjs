@@ -15,6 +15,7 @@ import { SATELLITE } from "../satellite.mjs";
 import { createPublicClient, http as viemHttp } from "viem";
 import { Relayer } from "../relayer/core.mjs";
 import { makeAdapters } from "../relayer/adapters.mjs";
+import { walletSeed } from "./seed.mjs";
 
 const DIR = path.join(os.homedir(), ".starknet-credentials");
 const stateFile = path.join(DIR, "sepolia-euthyna.json");
@@ -24,7 +25,8 @@ const big = (o) => JSON.parse(JSON.stringify(o), (_, x) => (typeof x === "string
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia";
 const PROVER = process.env.PROVER_URL ?? "http://127.0.0.1:3000";
 const HUB_SALT = BigInt(shortString.encodeShortString("euthyna-hub-v3"));
-const WALLET = BigInt(shortString.encodeShortString("evm/ops"));
+// Roles' path: each role's wallet on a chain is chainPath(ROLE_PATH, chain).
+const ROLE_PATH = v.rolePathId({ seed: walletSeed(state, save), index: 1 });
 const ARTIFACTS = new URL("../../cairo/target/dev/", import.meta.url).pathname;
 const artifact = (name) => ({
   contract: JSON.parse(fs.readFileSync(`${ARTIFACTS}euthyna_starknet_${name}.contract_class.json`, "utf8")),
@@ -90,7 +92,7 @@ if (cmd === "roles") {
     const roleId = g.randomSalt();
     const policy = { expiresAt: now + 30n * 86400n, chainIds: [84532], maxValue: 100_000_000_000_000n, maxGasCost: 10n ** 15n, allowedTargets: [wallet], erc20Limits: [], erc20Recipients: [], budget: { period: 86400n, limit: 15_000_000n }, conditions: [], salt: g.randomSalt() };
     const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
-    calls.push({ to: BigInt(b3.gate), selector: BigInt(hash.getSelectorFromName("register_role")), calldata: [roleId, BigInt(ec.starkCurve.getStarkKey(roleKey)), g.policyCommitment(policy), WALLET, g.budgetNoteCommitment({ gate: b3.gate, agentId: roleId, note })] });
+    calls.push({ to: BigInt(b3.gate), selector: BigInt(hash.getSelectorFromName("register_role")), calldata: [roleId, BigInt(ec.starkCurve.getStarkKey(roleKey)), g.policyCommitment(policy), ROLE_PATH, g.budgetNoteCommitment({ gate: b3.gate, agentId: roleId, note })] });
     roles.push({ roleId, roleKey, policy, note, target: wallet });
   }
   const { transaction_hash, receipt } = await vaultDo({ Call: calls }, 400_000_000n);
@@ -150,7 +152,7 @@ if (cmd === "run") {
   if (sign) {
     adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: SIGNER, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
     base = createPublicClient({ transport: viemHttp("https://sepolia.base.org") });
-    const wallet = (await adapters.near.wallets(BigInt(b3.vault), WALLET)).evm;
+    const wallet = (await adapters.near.wallet(BigInt(b3.vault), v.chainPath(ROLE_PATH, 84532))).address;
     const [nonce, block, tip] = await Promise.all([base.getTransactionCount({ address: wallet }), base.getBlock(), base.request({ method: "eth_maxPriorityFeePerGas" }).then(BigInt)]);
     walletNonce = nonce;
     fees = { maxFeePerGas: block.baseFeePerGas * 2n + tip, maxPriorityFeePerGas: tip };
@@ -180,7 +182,7 @@ if (cmd === "run") {
   console.log(`hub SignRequested events: ${requested}; first hash ${num.toHex(entries[0].payloadHash)}`);
   if (sign) {
     const relayer = new Relayer({ ...adapters, hub: b3.hub, log: (m) => console.log("  relayer:", m) });
-    txs.forEach((tx) => relayer.expect({ vault: BigInt(b3.vault), pathId: WALLET, foreign: { evmTx: tx } }));
+    txs.forEach((tx) => relayer.expect({ vault: BigInt(b3.vault), pathId: v.chainPath(ROLE_PATH, tx.chainId), foreign: { evmTx: tx } }));
     relayer.cursor = r.block_number;
     const t1 = Date.now();
     for (let i = 0; i < 40 && relayer.pending.size; i++) {

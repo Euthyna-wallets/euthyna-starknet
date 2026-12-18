@@ -31,7 +31,7 @@ function mocks({ failNonce } = {}) {
       // nonce is the 3rd felt of each request (roleId, chainId, nonce, ...): find by scanning.
       for (let i = 5; i < felts.length - 1; i++) if (felts[i] === 8453n && felts[i + 5] === BigInt(USDC)) nonces.push(Number(felts[i + 1]));
       if (failNonce !== undefined && nonces.includes(failNonce)) throw new Error("prover: RECIPIENT_NOT_ALLOWED");
-      const payload = [0x1n, g.BATCH_TAG, BigInt(n), ...nonces.flatMap((nonce) => [BigInt(nonce), role.vault, role.pathId, role.policyCommitment, 0n, BigInt(nonce), 0n, 0n, 0n])];
+      const payload = [0x1n, g.BATCH_TAG, BigInt(n), ...nonces.flatMap((nonce) => [BigInt(nonce), role.vault, role.pathId, 8453n, role.policyCommitment, 0n, BigInt(nonce), 0n, 0n, 0n])];
       return { proof: "p", proofFacts: [1n], messages: [{ payload }] };
     },
   };
@@ -98,9 +98,10 @@ test("batch calldata layout: one call to authorize_batch with every request", ()
   assert.equal(calldata[2], g.AUTHORIZE_BATCH_SELECTOR);
   assert.equal(calldata[3], BigInt(calldata.length - 4));
   assert.equal(calldata[4], 2n);
-  const entries = g.decodeBatchMessage([1n, g.BATCH_TAG, 1n, 9n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n]);
-  assert.deepEqual(entries[0], { roleId: 9n, vault: 8n, pathId: 7n, policyCommitment: 6n, budgetEpoch: 5n, payloadHash: (3n << 128n) | 4n, budgetNullifier: 2n, newBudgetNote: 1n });
-  assert.deepEqual(g.publishBatchCalldata(entries), [1n, 9n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n]);
+  const entries = g.decodeBatchMessage([1n, g.BATCH_TAG, 1n, 9n, 8n, 7n, 8453n, 6n, 5n, 4n, 3n, 2n, 1n]);
+  assert.deepEqual(entries[0], { roleId: 9n, vault: 8n, pathId: 7n, chainId: 8453n, policyCommitment: 6n, budgetEpoch: 5n, payloadHash: (3n << 128n) | 4n, budgetNullifier: 2n, newBudgetNote: 1n });
+  assert.deepEqual(g.publishBatchCalldata(entries), [1n, 9n, 8n, 7n, 8453n, 6n, 5n, 4n, 3n, 2n, 1n]);
+  assert.throws(() => g.decodeBatchMessage([1n, g.BATCH_TAG, 2n, 9n, 8n, 7n]), /malformed/);
 });
 
 test("a publication failure fails the batch without re-proving halves", async () => {

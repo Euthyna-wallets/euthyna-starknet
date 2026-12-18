@@ -2,7 +2,7 @@
 //   node scripts/signer_live.mjs create  <parent> <sub>            (sub-account funded by parent)
 //   node scripts/signer_live.mjs deploy  <account> <wasm> <hub>
 //   node scripts/signer_live.mjs reject  <account> <starknet-tx>   (event not from the hub -> refused)
-//   node scripts/signer_live.mjs wallets <account> <vault> <path>  (EVM + Solana wallets of a vault)
+//   node scripts/signer_live.mjs wallets <account> <vault> <path> [curve]  (one wallet: 0 secp256k1, 1 ed25519)
 //   node scripts/signer_live.mjs keys    <account>                 (access keys left)
 //   node scripts/signer_live.mjs lock    <account> <hub>           (delete every full-access key, only if the arm runs for <hub>)
 import fs from "node:fs";
@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { Account, JsonRpcProvider, KeyPair, KeyPairSigner } from "near-api-js";
 import { buildSignPayload } from "../payload.mjs";
-import { vaultWallets } from "../vault.mjs";
+import { vaultWallet } from "../vault.mjs";
 
 const [cmd, accountId, ...rest] = process.argv.slice(2);
 const MPC = "v1.signer-prod.testnet";
@@ -59,8 +59,8 @@ if (cmd === "reject") {
 }
 
 if (cmd === "wallets") {
-  const [vault, pathId] = rest;
-  console.log(JSON.stringify(await vaultWallets({ provider, mpc: MPC, signer: accountId, vault, pathId })));
+  const [vault, pathId, domain = "0"] = rest;
+  console.log(JSON.stringify(await vaultWallet({ provider, mpc: MPC, signer: accountId, vault, pathId, domain: BigInt(domain) }), (_, x) => (typeof x === "bigint" ? x.toString() : x)));
 }
 
 if (cmd === "keys") {

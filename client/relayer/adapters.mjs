@@ -5,7 +5,7 @@ import path from "node:path";
 import { Account, RpcProvider, num } from "starknet";
 import { Account as NearAccount, JsonRpcProvider, KeyPair, KeyPairSigner } from "near-api-js";
 import { createPublicClient, http } from "viem";
-import { vaultWallets } from "../vault.mjs";
+import { vaultWallet } from "../vault.mjs";
 
 const expand = (p) => p.replace(/^~/, os.homedir());
 
@@ -71,7 +71,7 @@ export async function makeAdapters(env) {
       if (out.status.SuccessValue === undefined) throw new Error(`NEAR sign failed: ${JSON.stringify(out.status).slice(0, 300)}`);
       return JSON.parse(Buffer.from(out.status.SuccessValue, "base64").toString());
     },
-    wallets: (vault, pathId) => vaultWallets({ provider: nearRpc, mpc, signer: env.NEAR_SIGNER, vault, pathId }),
+    wallet: (vault, pathId, domain = 0n) => vaultWallet({ provider: nearRpc, mpc, signer: env.NEAR_SIGNER, vault, pathId, domain }),
   };
 
   const evm = {

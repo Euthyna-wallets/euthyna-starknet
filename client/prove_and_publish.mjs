@@ -107,7 +107,7 @@ const { transaction_hash } = await submitter.execute(
   {
     contractAddress: gate,
     entrypoint: "publish",
-    calldata: [hex(BigInt(agentId)), hex(payloadHash & MASK128), hex(payloadHash >> 128n), hex(nullifier), hex(newNote)],
+    calldata: [hex(BigInt(agentId)), hex(BigInt(request.tx.chainId)), hex(payloadHash & MASK128), hex(payloadHash >> 128n), hex(nullifier), hex(newNote)],
   },
   { tip: 0n, proof, proofFacts },
 );

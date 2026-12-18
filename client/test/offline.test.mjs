@@ -70,11 +70,11 @@ test("split amounts are uneven and sum up", () => {
 });
 
 test("vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
-  const evm = { SignForeign: { pathId: s("evm/treasury"), domain: 0n, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
+  const evm = { SignForeign: { pathId: s("evm/treasury"), domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
   const solMessage = Buffer.from("a Solana message longer than thirty-one bytes!");
   const expected = [
-    [evm, 0x1b689e6b72f0bb6123d49d7052ef3a4fcdb20106c786c30df231e088d925een],
-    [{ SignForeign: { pathId: s("sol/ops"), domain: 1n, payload: solMessage } }, 0x7f7446fa7dfb9eab4ffdc5101900151b367c3f3a4ef195203ba6974ba97a5b3n],
+    [evm, 0x16efbff6d63a10ce1db883782191b842c727c52ef3bed9804071b6314a969d8n],
+    [{ SignForeign: { pathId: s("sol/ops"), domain: 1n, chain: "solana", payload: solMessage } }, 0x11ef96a2f38abc42406c38d44a4239a50e51d86d0458b98df2f71d45be16e0cn],
     [{ Call: [{ to: 0x1234n, selector: 0x99n, calldata: [1n, 2n] }] }, 0x5461e1c4435b7bc620c847bf1ecd762d5ca3f4c176580aa8b4e86568a3abdcdn],
     [{ AddOwner: v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An) }, 0x29e6615894e73e47f3e71bcceae931ab3712c745d9593f7e33819359613a3d7n],
     [{ SetThreshold: 2 }, 0x5f4f7d2cce4ac473d815ab03b707b1bb79cb4fdf0ef1b10eb30cb9fc05ab361n],
@@ -82,8 +82,8 @@ test("vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", () =>
   ];
   for (const [action, h] of expected) assert.equal(v.actionHash(action), h);
   const digest = v.approvalDigest({ chainId: s("SN_SEPOLIA"), vault: 0x1234n, id: 1n, actionHash: v.actionHash(evm) });
-  assert.equal(digest, 0x47177980c2f2251c0524efb6939dd7ccba1726e9a115399a5d36ae71ab9aab0n);
-  assert.equal(BigInt(hashMessage({ raw: v.hex32(digest) })), 0x04cee836370de62eeadd81747459df3ac0f6535f0b619aa5a53b4c1cadaac191n);
+  assert.equal(digest, 0x5cad1a25179688f23de519dee62bf84fbe5633c495ec2ea553a157c8b06a0e8n);
+  assert.equal(BigInt(hashMessage({ raw: v.hex32(digest) })), 0xcf887172d59c4176d6c2516f59602d2b26c1cf9b65a60e1912e6dfeba73d05b6n);
   assert.equal(v.requestPayloadHash(1, solMessage), 0xeb855726c082a4171abb22be50405b4e7b0efe3c6e1be081ee3b4c208c2eb138n);
   assert.throws(() => v.requestPayloadHash(0, "1234"), /32 bytes/);
 });
@@ -125,4 +125,25 @@ test("passkey assertion: id, layout and P-256 signature (Cairo checks the same v
   const felts = pk.encodeWebauthnSignature(a);
   assert.equal(felts.length, 8 + v.encodeByteArray(a.authenticatorData).length + v.encodeByteArray(a.clientDataJSON).length);
   assert.notEqual(pk.passkeyId(x, y), 0n);
+});
+
+test("wallets: one random path per chain, one curve per path (cairo/tests/test_client_vectors.cairo)", () => {
+  // Same values in Cairo: `chain_path` of the hub, and the path ids the client derives.
+  assert.equal(v.chainPath(s("evm/ops"), 8453), 0x7c5dcc1bc4c18c06fbdccb109f0276fd43cf948724d9daa35c8b18a29ea0901n);
+  assert.equal(v.walletPathId({ seed: 0x5eedn, chain: "bitcoin", index: 2 }), 0x45270309eac87b492515f78cfcdd5650f42a83b36dfdc6c9e002e62d47f21e0n);
+  assert.equal(v.rolePathId({ seed: 0x5eedn, index: 1 }), 0x6a4e635b34762013a26c14f2ce437a59c418ae058309bc10e762cb8332683d8n);
+  // Distinct per chain and per index; nothing readable in the id.
+  const seed = v.randomWalletSeed();
+  const ids = ["bitcoin", "solana", 8453, 42161].flatMap((chain) => [0, 1].map((index) => v.walletPathId({ seed, chain, index })));
+  assert.equal(new Set(ids).size, ids.length);
+  assert.notEqual(v.walletPathId({ seed, chain: 8453 }), v.walletPathId({ seed: seed + 1n, chain: 8453 }));
+  // Chains: EVM ids as numbers, the others as short strings; a request without chain is refused.
+  assert.equal(v.chainTag(8453), 8453n);
+  assert.equal(v.chainTag("0x2105"), 8453n);
+  assert.equal(v.chainTag("bitcoin"), BigInt(s("bitcoin")));
+  assert.throws(() => v.chainTag(undefined), /names its chain/);
+  assert.equal(v.domainOf("solana-devnet"), v.DOMAIN_ED25519);
+  assert.equal(v.domainOf("bitcoin"), v.DOMAIN_SECP256K1);
+  assert.equal(v.domainOf(8453), v.DOMAIN_SECP256K1);
+  assert.throws(() => v.actionHash({ SignForeign: { pathId: 1n, domain: 0n, payload: "00".repeat(32) } }), /names its chain/);
 });

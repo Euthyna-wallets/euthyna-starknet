@@ -11,7 +11,7 @@
 //   POST /v1/execute  { vault, id, action, foreign? }              -> { transactionHash, signedTransaction?, broadcast? }
 //   POST /v1/expect   { vault, pathId, domain?, foreign }          -> { key, payloadHash }   (agent requests)
 //   GET  /v1/requests/<key>                                        -> result once signed
-//   GET  /v1/wallets/<vault>/<pathId>                              -> { evm, solana, path }
+//   GET  /v1/wallets/<vault>/<pathId>[/<domain>]                   -> { address, publicKey, path, domain }
 //   GET  /v1/digest/<vault>/propose/<actionHash> | /approve/<id>   -> digest the owner signs
 // `foreign`: { evmTx: {chainId, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas} }
 //            or { solanaMessage: "<hex>" }.
@@ -63,7 +63,7 @@ export function createServer({ relayer, adapters }) {
         const result = relayer.done.get(parts[2]);
         return json(res, result ? 200 : 404, result ?? { status: relayer.pending.has(parts[2]) ? "pending" : "unknown" });
       }
-      if (req.method === "GET" && parts[1] === "wallets") return json(res, 200, await adapters.near.wallets(big(parts[2]), big(parts[3])));
+      if (req.method === "GET" && parts[1] === "wallets") return json(res, 200, await adapters.near.wallet(big(parts[2]), big(parts[3]), big(parts[4] ?? 0)));
       if (req.method === "GET" && parts[1] === "digest") {
         const [vault, kind, arg] = parts.slice(2);
         const entrypoint = kind === "propose" ? "propose_digest" : "approval_digest";
