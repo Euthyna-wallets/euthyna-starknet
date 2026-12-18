@@ -165,9 +165,16 @@ Done when every role the v23 console can write has a hidden equivalent.
 
 ### 6. Hardened prover at Euthyna (S)
 
-- No logs, no retention: a request's witness is dropped after its proof; the vault secret is sent per
-  request, never stored.
-- Inputs encrypted in transit; documentation to self-host prover and node (Pathfinder).
+- [x] No logs, no retention: the gateway (`client/prover/gateway.mjs`) logs metadata only, zeroes
+      plaintext buffers, keeps no request after its answer; secrets travel inside each request,
+      never stored (the bundler holds requests in memory until published).
+- [x] Inputs encrypted in transit: requests and answers sealed to the gateway's X25519 key
+      (`sealRequest`, `gatewayProver`), whatever terminates TLS.
+- [x] Only virtual transactions of the shared gate and the shielded vaults are proved; one proof at
+      a time, size cap, timeout.
+- [x] Self-hosting the prover and the node (Pathfinder): `docs/SELF_HOSTING.md`.
+- [ ] A prover in a TEE (attested enclave) so Euthyna itself cannot read requests: depends on
+      StarkWare's prover running in one.
 
 ### 7. Recovery, disclosure, mainnet (L)
 
