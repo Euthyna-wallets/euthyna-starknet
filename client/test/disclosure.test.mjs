@@ -52,3 +52,10 @@ test("one wallet and a payment receipt", async () => {
   assert.ok(d.verifyReceipt(receipt));
   assert.ok(!d.verifyReceipt({ ...receipt, entry: { ...receipt.entry, path: w.path + 1n } }));
 });
+
+test("role statements match Cairo (test_js_role_disclosure_matches_cairo)", () => {
+  assert.equal(d.roleStatement(5n, 9n, [[1, 2]]), 0x40c10c02d664bcc593cd2b048315564067beeb5227f354e9cde01ad2f6b32c2n);
+  assert.equal(d.roleDisclosureTag(1n, 2n, 3n), 0x6d8c9e2fe77c0b51a3fbd12c38530c505ea166e93a56cf43da066bff24900en);
+  const calldata = d.proveRolePropertiesCalldata(0x6a7en, { vault: 1n, publicKey: 2n, walletSecret: 3n, roleSecret: 4n, epoch: 0n, index: 0n, siblings: [5n] }, { expiresAt: 1, chainIds: [8453], maxValue: 0, maxGasCost: 0, allowedTargets: [], erc20Limits: [], erc20Recipients: [], salt: 1n }, 7n, [[d.RPROP.BUDGET_LTE, 15_000_000]]);
+  assert.equal(calldata[2], d.PROVE_ROLE_PROPERTIES_SELECTOR);
+});

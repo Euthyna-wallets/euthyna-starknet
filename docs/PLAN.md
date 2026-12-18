@@ -187,7 +187,9 @@ Done when every role the v23 console can write has a hidden equivalent.
       `discloseStates`; one wallet: `walletDisclosure`); property proofs attested on chain
       (threshold, owners, delays, guardians, membership, nothing pending; `prove_properties` /
       `attest_properties`); payment receipts (`paymentReceipt`).
-- [ ] Property proofs about a role (an agent's cap, expiry) in the shared gate.
+- [x] Property proofs about a role (budget cap, expiry, max value, L1 finality, single chain) in
+      the shared gate, for an auditor who knows the vault and the role's key
+      (`prove_role_properties` / `attest_role_properties`).
 - [x] Mainnet: L1 finality above an amount (`final_above`, `SignRequestedFinal`, NEAR arm at
       `AcceptedOnL1`, relayer waits).
 - [ ] Mainnet: an escape path if Starknet halts, the signer arm's migration, NEAR vault users

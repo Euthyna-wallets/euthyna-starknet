@@ -403,3 +403,17 @@ fn test_js_disclosure_matches_cairo() {
         0x59912208dab10234e968767036f57a172e822e00095b320e554c8fba735b9c5
     );
 }
+
+#[test]
+fn test_js_role_disclosure_matches_cairo() {
+    // client/disclosure.mjs roleStatement(5, 9, [[1, 2]]), roleDisclosureTag(1, 2, 3)
+    let body = euthyna_starknet::shared_gate::role_properties_body(5, 9, array![(1, 2)].span());
+    assert_eq!(
+        core::poseidon::poseidon_hash_span(body.span()),
+        0x40c10c02d664bcc593cd2b048315564067beeb5227f354e9cde01ad2f6b32c2
+    );
+    assert_eq!(
+        euthyna_starknet::shared_gate::role_disclosure_tag(1, 2, 3),
+        0x6d8c9e2fe77c0b51a3fbd12c38530c505ea166e93a56cf43da066bff24900e
+    );
+}

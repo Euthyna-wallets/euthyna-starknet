@@ -38,6 +38,60 @@ pub const DUMMY_PATH_TAG: felt252 = 'EUTHYNA_DUMMY_PATH_V1';
 pub const DUMMY_HASH_TAG: felt252 = 'EUTHYNA_DUMMY_HASH_V1';
 pub const DUMMY_NF_TAG: felt252 = 'EUTHYNA_DUMMY_NF_V1';
 pub const DUMMY_NOTE_TAG: felt252 = 'EUTHYNA_DUMMY_NOTE_V1';
+/// Role property proofs (phase 7): "the role of key K in vault V spends at most X a day, expires
+/// before T...", for an auditor who knows V and K. Tag: `H(ROLE_DISCLOSE_TAG, V, K, challenge)`.
+pub const ROLE_DISCLOSE_TAG: felt252 = 'EUTHYNA_ROLE_DISCLOSE_V1';
+pub const ROLE_PROPERTY_TAG: felt252 = 'EUTHYNA_ROLE_PROPERTIES_V1';
+/// Budget limit (USD, 6 decimals) at most `bound`, with a period at least one day.
+pub const RPROP_BUDGET_LTE: u8 = 1;
+pub const RPROP_EXPIRES_BEFORE: u8 = 2;
+pub const RPROP_MAX_VALUE_LTE: u8 = 3;
+/// Final above at most `bound` (large payments wait for L1), and set.
+pub const RPROP_FINAL_ABOVE_LTE: u8 = 4;
+/// Signs only on EVM chain `bound` (every chain id of the policy equals it, no permissions).
+pub const RPROP_ONLY_CHAIN: u8 = 5;
+
+pub fn role_disclosure_tag(vault: felt252, public_key: felt252, challenge: felt252) -> felt252 {
+    core::poseidon::poseidon_hash_span(
+        array![ROLE_DISCLOSE_TAG, vault, public_key, challenge].span(),
+    )
+}
+
+pub fn role_properties_body(
+    tag: felt252, at: u64, properties: Span<(u8, felt252)>,
+) -> Array<felt252> {
+    let mut body = array![ROLE_PROPERTY_TAG, tag, at.into(), properties.len().into()];
+    for p in properties {
+        let (kind, bound) = *p;
+        body.append(kind.into());
+        body.append(bound);
+    }
+    body
+}
+
+pub fn role_has_property(policy: @GatePolicy, kind: u8, bound: felt252) -> bool {
+    let b: u256 = bound.into();
+    if kind == RPROP_BUDGET_LTE {
+        *policy.budget.period >= 86400 && *policy.budget.limit <= b
+    } else if kind == RPROP_EXPIRES_BEFORE {
+        (*policy.expires_at).into() <= b
+    } else if kind == RPROP_MAX_VALUE_LTE {
+        *policy.max_value <= b
+    } else if kind == RPROP_FINAL_ABOVE_LTE {
+        *policy.final_above != 0 && *policy.final_above <= b
+    } else if kind == RPROP_ONLY_CHAIN {
+        let mut all = !(*policy.chain_ids).is_empty() && *policy.permissions_root == 0;
+        for c in *policy.chain_ids {
+            let id: u256 = (*c).into();
+            if id != b {
+                all = false;
+            }
+        }
+        all
+    } else {
+        false
+    }
+}
 
 pub mod errors {
     pub const NOT_A_VAULT: felt252 = 'NOT_A_VAULT';
@@ -53,6 +107,7 @@ pub mod errors {
     pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
     pub const BAD_OWNER_TAG: felt252 = 'BAD_OWNER_TAG';
     pub const BAD_LAYOUT: felt252 = 'BAD_LAYOUT';
+    pub const PROPERTY_FALSE: felt252 = 'PROPERTY_FALSE';
 }
 
 /// What opens a role leaf (known to the role, its vault's owners and the prover).
@@ -161,6 +216,9 @@ pub trait ISharedGate<T> {
     fn get_leaf_owner_tag(self: @T, index: u64) -> felt252;
     /// Real transaction, with the batch proof attached.
     fn publish_batch(ref self: T, entries: Span<BatchEntry>);
+    /// Real transaction with a role property proof attached: records the statement.
+    fn attest_role_properties(ref self: T, tag: felt252, at: u64, properties: Span<(u8, felt252)>);
+    fn role_attested_at(self: @T, statement: felt252) -> u64;
 }
 
 #[starknet::interface]
@@ -240,7 +298,7 @@ pub mod SharedGate {
     use crate::fact_registry::{
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
-    use crate::gate_policy::{EthStateCondition, gate_policy_commitment};
+    use crate::gate_policy::{EthStateCondition, GatePolicy, gate_policy_commitment};
     use crate::payloads::check_payload;
     use crate::role_gate::next_budget_note;
     use crate::role_tree::{
@@ -251,9 +309,9 @@ pub mod SharedGate {
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
     };
     use super::{
-        BatchEntry, DummyRequest, NO_BUDGET_NF_TAG, NO_BUDGET_NOTE_TAG, RoleRequest,
-        batch_message_body, dummy_entry, errors, role_note_commitment, role_note_nullifier,
-        role_request_hash,
+        BatchEntry, DummyRequest, NO_BUDGET_NF_TAG, NO_BUDGET_NOTE_TAG, RoleOpening, RoleRequest,
+        batch_message_body, dummy_entry, errors, role_disclosure_tag, role_has_property,
+        role_note_commitment, role_note_nullifier, role_properties_body, role_request_hash,
     };
 
     #[storage]
@@ -273,6 +331,7 @@ pub mod SharedGate {
         leaf_owner_tag: Map<u64, felt252>,
         budget_notes: Map<felt252, bool>,
         budget_nullifiers: Map<felt252, bool>,
+        attested: Map<felt252, u64>,
     }
 
     #[event]
@@ -413,6 +472,25 @@ pub mod SharedGate {
             self.leaf_owner_tag.read(index)
         }
 
+        fn attest_role_properties(
+            ref self: ContractState, tag: felt252, at: u64, properties: Span<(u8, felt252)>,
+        ) {
+            let this = get_contract_address();
+            let body = role_properties_body(tag, at, properties);
+            let payload = message_payload(this, body.span());
+            assert_proven_message(
+                message_hash(this, payload.span()), self.proof_validity_blocks.read(),
+            );
+            let statement = core::poseidon::poseidon_hash_span(body.span());
+            if self.attested.read(statement) == 0 {
+                self.attested.write(statement, get_block_number());
+            }
+        }
+
+        fn role_attested_at(self: @ContractState, statement: felt252) -> u64 {
+            self.attested.read(statement)
+        }
+
         fn publish_batch(ref self: ContractState, entries: Span<BatchEntry>) {
             assert(!entries.is_empty(), errors::EMPTY_BATCH);
             let this = get_contract_address();
@@ -463,8 +541,12 @@ pub mod SharedGate {
             let call = calls[0];
             let this = get_contract_address();
             assert(*call.to == this, errors::BAD_REQUEST);
-            assert(*call.selector == selector!("authorize_batch"), errors::BAD_REQUEST);
             let mut calldata = *call.calldata;
+            if *call.selector == selector!("prove_role_properties") {
+                self.prove_role_properties(calldata);
+                return;
+            }
+            assert(*call.selector == selector!("authorize_batch"), errors::BAD_REQUEST);
             let requests = Serde::<Span<RoleRequest>>::deserialize(ref calldata)
                 .expect(errors::BAD_REQUEST);
             let dummies = Serde::<Span<DummyRequest>>::deserialize(ref calldata)
@@ -637,6 +719,40 @@ pub mod SharedGate {
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
+        /// Virtual: `(opening, policy, challenge, properties)`; the role's leaf is in a recent
+        /// root; every property holds. Message: `role_properties_body`.
+        fn prove_role_properties(ref self: ContractState, calldata: Span<felt252>) {
+            let mut data = calldata;
+            let role = Serde::<RoleOpening>::deserialize(ref data).expect(errors::BAD_REQUEST);
+            let policy = Serde::<GatePolicy>::deserialize(ref data).expect(errors::BAD_REQUEST);
+            let challenge = Serde::<felt252>::deserialize(ref data).expect(errors::BAD_REQUEST);
+            let properties = Serde::<Span<(u8, felt252)>>::deserialize(ref data)
+                .expect(errors::BAD_REQUEST);
+            assert(data.is_empty() && !properties.is_empty(), errors::BAD_REQUEST);
+            let inner = role_inner(
+                role.public_key,
+                gate_policy_commitment(@policy),
+                role.wallet_secret,
+                role.role_secret,
+                role.epoch,
+            );
+            let leaf = role_leaf(role.vault, inner);
+            assert(
+                self.known_root(merkle_root(leaf, role.index, role.siblings)), errors::STALE_ROOT,
+            );
+            for p in properties {
+                let (kind, bound) = *p;
+                assert(role_has_property(@policy, kind, bound), errors::PROPERTY_FALSE);
+            }
+            let tag = role_disclosure_tag(role.vault, role.public_key, challenge);
+            let this = get_contract_address();
+            let body = role_properties_body(tag, get_block_timestamp(), properties);
+            send_message_to_l1_syscall(
+                to_address: 0, payload: message_payload(this, body.span()).span(),
+            )
+                .unwrap_syscall();
+        }
+
         fn assert_shielded(self: @ContractState) -> ContractAddress {
             let shielded = IVaultHubDispatcher { contract_address: self.hub.read() }
                 .get_shielded_vaults();

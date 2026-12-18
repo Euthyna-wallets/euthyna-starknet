@@ -1200,3 +1200,60 @@ fn test_large_payments_wait_for_l1_finality() {
             .is_requested(wallet, 0, signing_hash(@large))
     );
 }
+
+// ---------------------------------------------------------------- role property proofs (phase 7)
+
+fn role_property_calls(
+    s: Setup, role: Role, policy: GatePolicy, challenge: felt252, properties: Span<(u8, felt252)>,
+) -> Array<Call> {
+    let mut calldata = array![];
+    opening(s, role).serialize(ref calldata);
+    policy.serialize(ref calldata);
+    challenge.serialize(ref calldata);
+    properties.serialize(ref calldata);
+    array![
+        Call {
+            to: s.gate, selector: selector!("prove_role_properties"), calldata: calldata.span()
+        },
+    ]
+}
+
+#[test]
+fn test_an_auditor_gets_an_agents_caps_proven() {
+    let s = setup();
+    let role = s.r1;
+    let properties = array![
+        (euthyna_starknet::shared_gate::RPROP_BUDGET_LTE, (15 * USDC).try_into().unwrap()),
+        (euthyna_starknet::shared_gate::RPROP_EXPIRES_BEFORE, (NOW + 30 * DAY).into()),
+    ]
+        .span();
+    let calls = role_property_calls(s, role, policy(role.policy_salt), 'audit', properties);
+    let mut spy = spy_messages_to_l1();
+    zero_fees(s.gate);
+    IVirtualBatchAccountDispatcher { contract_address: s.gate }.__execute__(calls);
+    let messages = spy.get_messages().messages;
+    let (_, message) = messages.at(0);
+    let payload = message.payload.span();
+    let tag = euthyna_starknet::shared_gate::role_disclosure_tag(
+        role.vault.into(), role.key.public_key, 'audit',
+    );
+    assert_eq!(*payload[2], tag);
+    assert!(!contains(payload, role.vault.into()) && !contains(payload, role.key.public_key));
+    attach_proof(s, message_hash(s.gate, payload));
+    gate_d(s).attest_role_properties(tag, NOW, properties);
+    let statement = core::poseidon::poseidon_hash_span(
+        euthyna_starknet::shared_gate::role_properties_body(tag, NOW, properties).span(),
+    );
+    assert_eq!(gate_d(s).role_attested_at(statement), BLOCK);
+    // A tighter cap than the real one cannot be proven.
+    let lie = array![
+        (euthyna_starknet::shared_gate::RPROP_BUDGET_LTE, (14 * USDC).try_into().unwrap())
+    ]
+        .span();
+    let calls = role_property_calls(s, role, policy(role.policy_salt), 'a', lie);
+    assert_eq!(virtual_calls_error(s, calls), 'PROPERTY_FALSE');
+    // Two chains: "only Base" is false.
+    let only = array![(euthyna_starknet::shared_gate::RPROP_ONLY_CHAIN, BASE.into())].span();
+    let calls = role_property_calls(s, role, policy(role.policy_salt), 'a', only);
+    assert_eq!(virtual_calls_error(s, calls), 'PROPERTY_FALSE');
+}

@@ -13,6 +13,7 @@ import { openState, sealState } from "./state_box.mjs";
 import { encodeState, stateCommitment, vaultId } from "./shielded.mjs";
 import { walletPath } from "./vault.mjs";
 import { payloadTargets } from "./role_payloads.mjs";
+import { encodePolicy } from "./gate.mjs";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
 const poseidon = (items) => BigInt(hash.computePoseidonHashOnElements(items.map(BigInt)));
@@ -77,4 +78,27 @@ export const paymentReceipt = ({ payload, entry, wallet }) => ({ payload, entry,
 export function verifyReceipt({ payload, entry, wallet }) {
   const { targets } = payloadTargets(payload);
   return verifyWalletDisclosure(wallet) && BigInt(entry.path) === BigInt(wallet.path) && targets.some((t) => t.hash === BigInt(entry.payloadHash));
+}
+
+// ------------------------------------------------------------------ roles (shared gate)
+
+export const ROLE_DISCLOSE_TAG = tag("EUTHYNA_ROLE_DISCLOSE_V1");
+export const ROLE_PROPERTY_TAG = tag("EUTHYNA_ROLE_PROPERTIES_V1");
+export const RPROP = { BUDGET_LTE: 1, EXPIRES_BEFORE: 2, MAX_VALUE_LTE: 3, FINAL_ABOVE_LTE: 4, ONLY_CHAIN: 5 };
+export const PROVE_ROLE_PROPERTIES_SELECTOR = BigInt(hash.getSelectorFromName("prove_role_properties"));
+
+/** Tag of a role for an auditor who knows its vault and its key. */
+export const roleDisclosureTag = (vault, publicKey, challenge) => poseidon([ROLE_DISCLOSE_TAG, vault, publicKey, challenge]);
+export const roleStatement = (t, at, properties) =>
+  poseidon([ROLE_PROPERTY_TAG, BigInt(t), BigInt(at), BigInt(properties.length), ...properties.flatMap(([k, b]) => [BigInt(k), BigInt(b)])]);
+
+/** Calldata of the gate's virtual `__execute__` proving `properties` of a role (`roleRequest`'s
+ *  `opening` and the role's policy). */
+export function proveRolePropertiesCalldata(gate, opening, policy, challenge, properties) {
+  const calldata = [
+    BigInt(opening.vault), BigInt(opening.publicKey), BigInt(opening.walletSecret), BigInt(opening.roleSecret), BigInt(opening.epoch ?? 0n), BigInt(opening.index),
+    BigInt(opening.siblings.length), ...opening.siblings.map(BigInt),
+    ...encodePolicy(policy), BigInt(challenge), BigInt(properties.length), ...properties.flatMap(([k, b]) => [BigInt(k), BigInt(b)]),
+  ];
+  return [1n, BigInt(gate), PROVE_ROLE_PROPERTIES_SELECTOR, BigInt(calldata.length), ...calldata];
 }
