@@ -134,7 +134,8 @@ pub fn decode_erc20_transfer(data: @ByteArray) -> Option<(EthAddress, u256)> {
     Some((recipient_felt.try_into().unwrap(), amount))
 }
 
-fn read_word(data: @ByteArray, offset: u32) -> u256 {
+/// The 32-byte big-endian word at `offset` (the caller checks the length).
+pub fn read_word(data: @ByteArray, offset: u32) -> u256 {
     let mut value: u256 = 0;
     let mut i: u32 = 0;
     while i != 32 {

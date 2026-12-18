@@ -29,11 +29,11 @@ a new signer arm, hence new addresses).
 
 | Suite | Command | Toolchain | Result |
 |---|---|---|---|
-| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 108 / 108 |
+| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 124 / 124 |
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 13 / 13 |
-| Client offline | `cd client && npm test` | Node 22 | 26 / 26 |
+| Client offline | `cd client && npm test` | Node 22 | 28 / 28 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints | 4 / 4 |
 
 Live runs on public test networks (2026-12-05):

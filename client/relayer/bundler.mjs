@@ -29,6 +29,22 @@ export function precheck(request, rootKnown, now) {
   if (BigInt(tx.value) > BigInt(policy.maxValue)) return "value over limit";
   if (BigInt(tx.gas) * BigInt(tx.maxFeePerGas) > BigInt(policy.maxGasCost)) return "gas over limit";
   const to = BigInt(tx.to);
+  if (request.permission) {
+    // The permission it opens: in the role's tree, for this chain, target and function (the
+    // conditions are evaluated by the proof).
+    const { permission, index, siblings } = request.permission;
+    let node = g.permissionLeaf(permission);
+    let position = BigInt(index);
+    for (const sibling of siblings) {
+      node = position % 2n === 0n ? g.hashPair(node, sibling) : g.hashPair(sibling, node);
+      position /= 2n;
+    }
+    if (siblings.length !== Number(policy.permissionsDepth ?? 0) || node !== BigInt(policy.permissionsRoot ?? 0)) return "permission not in the role";
+    if (Number(permission.chainId) !== Number(tx.chainId) || BigInt(permission.target) !== to) return "function not allowed";
+    if (BigInt(tx.value) > BigInt(permission.maxValue ?? 0)) return "value over limit";
+    if (!permission.anyFunction && !String(tx.data ?? "0x").replace(/^0x/, "").startsWith(Number(permission.selector).toString(16).padStart(8, "0"))) return "function not allowed";
+    return null;
+  }
   if (policy.allowedTargets.some((t) => BigInt(t) === to)) return null;
   const limit = policy.erc20Limits.find((l) => BigInt(l.token) === to);
   if (!limit) return "target not allowed";

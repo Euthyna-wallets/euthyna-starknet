@@ -4,7 +4,8 @@ import { ec, hash, shortString } from "starknet";
 import { keccak256, serializeTransaction } from "viem";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
-export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V2");
+export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V3");
+export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V1");
 export const AGENT_SIG_TAG = tag("EUTHYNA_GATE_SIG_V1");
 export const BUDGET_NOTE_TAG = tag("EUTHYNA_BUDGET_NOTE_V1");
 export const BUDGET_NULLIFIER_TAG = tag("EUTHYNA_BUDGET_NF_V1");
@@ -54,8 +55,55 @@ export const encodePolicy = (p) => [
     ...u256(c.maxValue),
     BigInt(c.maxAge),
   ]),
+  BigInt(p.permissionsRoot ?? 0),
+  BigInt(p.permissionsDepth ?? 0),
+  BigInt(p.selfAddress ?? 0),
   BigInt(p.salt),
 ];
+
+// ------------------------------------------------------------------ Zodiac-style permissions
+//
+// `{ chainId, target, selector, anyFunction, maxValue, conditions: [{ parent, op, param, value }] }`
+// (`cairo/src/conditions.cairo`). A role's permissions are the leaves of a Merkle tree; its policy
+// keeps the root (`permissionsRoot`, `permissionsDepth`), a request opens only the one it uses.
+
+export const OP = { PASS: 0, AND: 1, OR: 2, NOR: 3, EQ: 10, GT: 11, LT: 12, EQ_SELF: 13, ALLOWANCE: 15, VALUE_LTE: 16 };
+
+export const encodePermission = (p) => [
+  BigInt(p.chainId), BigInt(p.target), BigInt(p.selector ?? 0), p.anyFunction ? 1n : 0n, ...u256(p.maxValue ?? 0),
+  ...span(p.conditions ?? [], (c) => [BigInt(c.parent ?? 0), BigInt(c.op), BigInt(c.param ?? 0), ...u256(c.value ?? 0)]),
+];
+
+export const permissionLeaf = (p) => poseidon([PERMISSION_TAG, ...encodePermission(p)]);
+
+/** The role's permission tree: `{ root, depth, witness(i) }` (`witness` is what a request carries). */
+export function permissionTree(permissions) {
+  const leaves = permissions.map(permissionLeaf);
+  let depth = 0;
+  while (1 << depth < Math.max(leaves.length, 1)) depth++;
+  const levels = [leaves.concat(Array((1 << depth) - leaves.length).fill(0n))];
+  for (let d = 0; d < depth; d++) {
+    const prev = levels[d];
+    const next = [];
+    for (let i = 0; i < prev.length; i += 2) next.push(hashPair(prev[i], prev[i + 1]));
+    levels.push(next);
+  }
+  return {
+    root: levels[depth][0],
+    depth,
+    witness(index) {
+      const siblings = [];
+      let position = index;
+      for (let d = 0; d < depth; d++) {
+        siblings.push(levels[d][position ^ 1]);
+        position >>= 1;
+      }
+      return { permission: permissions[index], index: BigInt(index), siblings };
+    },
+  };
+}
+
+export const encodePermissionWitness = (w) => [...encodePermission(w.permission), BigInt(w.index), ...span(w.siblings)];
 
 export const policyCommitment = (p) => poseidon([GATE_POLICY_TAG, ...encodePolicy(p)]);
 
@@ -228,7 +276,7 @@ export function newRole({ gate, vault, roleKey, policy, walletSecret, roleSecret
 
 /** A role request, signed by the role's key (agent or employee); sent to the bundler only.
  *  `role`: from `newRole`, with its leaf `index`; `tree`: the current `RoleTree`. */
-export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, note, newSalt, stateBlocks = [] }) {
+export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, note, newSalt, stateBlocks = [], permission }) {
   const payloadHash = ethSigningHash(tx);
   const leaf = roleLeaf(role.vault, roleInner({ ...role, policyCommitment: policyCommitment(role.policy) }));
   const sig = ec.starkCurve.sign(`0x${roleRequestHash({ chainId, gate, leaf, payloadHash }).toString(16)}`, role.roleKey);
@@ -236,7 +284,7 @@ export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, no
   return {
     opening: { vault: role.vault, publicKey: role.publicKey, walletSecret: role.walletSecret, roleSecret: role.roleSecret, epoch: role.epoch, index: BigInt(index), siblings: path },
     leaf, root: merkleRoot(leaf, index, path),
-    tx, policy: role.policy, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s, payloadHash,
+    tx, policy: role.policy, permission, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s, payloadHash,
   };
 }
 
@@ -245,6 +293,7 @@ const encodeRoleRequest = (q) => [
   ...span(q.opening.siblings),
   ...encodeTx(q.tx),
   ...encodePolicy(q.policy),
+  ...span(q.permission ? [q.permission] : [], encodePermissionWitness),
   BigInt(q.note?.windowStart ?? 0n), ...u256(q.note?.spent ?? 0n), BigInt(q.note?.salt ?? 0n), BigInt(q.newSalt ?? 0n),
   ...span(q.stateBlocks, (b) => u256(b)),
   BigInt(q.r),

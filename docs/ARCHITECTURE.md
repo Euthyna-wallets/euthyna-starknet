@@ -174,6 +174,18 @@ sequenceDiagram
 
 `RoleGate` (one gate per vault, public agent records) remains as the earlier, non-private variant.
 
+### Zodiac-style permissions
+
+Besides allowed targets and ERC-20 transfer rules, a role's policy can hold permissions
+(`conditions` module, Zodiac Roles' shape): `{ chain, target, selector | any function, max native
+value, conditions }`, where conditions are a flattened tree over the call's static parameters:
+`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF` (the role's own wallet), `VALUE_LTE`, and
+`ALLOWANCE` (charges the parameter to the rolling budget; only the taken branch is charged).
+
+The permissions are the leaves of a Merkle tree; the policy keeps its root and depth. A request
+that uses one sends only that permission and its path: the proof (and the prover) sees one
+permission, never the role's whole rule set. Dynamic parameters (bytes, arrays) are not read yet.
+
 ### Rolling budget across chains
 
 The budget state `(window_start, spent)` is a private note: `commitment = H(gate, role secret, epoch,

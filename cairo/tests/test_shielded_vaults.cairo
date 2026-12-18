@@ -454,6 +454,9 @@ fn agent_policy() -> GatePolicy {
         erc20_recipients: array![].span(),
         budget: BudgetRule { period: 0, limit: 0 },
         conditions: array![].span(),
+        permissions_root: 0,
+        permissions_depth: 0,
+        self_address: 0.try_into().unwrap(),
         salt: 'policy-salt',
     }
 }
@@ -517,6 +520,7 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
         },
         tx: tx.clone(),
         policy: agent_policy(),
+        permission: array![].span(),
         witness: BudgetWitness {
             note: BudgetNote { window_start: 0, spent: 0, salt: 0 }, new_salt: 0,
         },

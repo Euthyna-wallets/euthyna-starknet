@@ -119,3 +119,18 @@ test("a publication failure fails the batch without re-proving halves", async ()
   assert.ok(results.every((r) => r.status === "rejected"));
   assert.deepEqual(m.proofs, [3]);
 });
+
+test("pre-check: a request opening a permission is checked against it", () => {
+  const approve = { chainId: 8453, target: USDC, selector: 0x095ea7b3, maxValue: 0n, conditions: [{ parent: 0, op: g.OP.EQ, param: 0, value: BigInt(SUPPLIER) }] };
+  const tree = g.permissionTree([approve]);
+  const zodiacPolicy = { ...policy, permissionsRoot: tree.root, permissionsDepth: tree.depth };
+  const r = g.newRole({ gate: GATE, vault: VAULT, roleKey: "0x99", policy: zodiacPolicy, walletSecret: 1n, roleSecret: 2n });
+  const t = new g.RoleTree();
+  t.set(0, r.leaf);
+  const data = `0x095ea7b3${BigInt(SUPPLIER).toString(16).padStart(64, "0")}${(1n).toString(16).padStart(64, "0")}`;
+  const call = { ...tx(1), data };
+  const q = g.roleRequest({ chainId: 1n, gate: GATE, role: r, index: 0, tree: t, tx: call, note: { windowStart: 0n, spent: 0n, salt: 1n }, newSalt: 2n, permission: tree.witness(0) });
+  assert.equal(precheck(q, true, 1_900_000_000), null);
+  assert.equal(precheck({ ...q, tx: { ...call, data: `0xa9059cbb${data.slice(10)}` } }, true, 1_900_000_000), "function not allowed");
+  assert.equal(precheck({ ...q, permission: { ...q.permission, permission: { ...approve, maxValue: 1n } } }, true, 1_900_000_000), "permission not in the role");
+});

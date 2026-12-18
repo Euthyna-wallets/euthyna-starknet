@@ -566,6 +566,9 @@ fn gate_policy() -> GatePolicy {
         erc20_recipients: array![supplier()].span(),
         budget: BudgetRule { period: 0, limit: 0 },
         conditions: array![].span(),
+        permissions_root: 0,
+        permissions_depth: 0,
+        self_address: 0.try_into().unwrap(),
         salt: 'hidden',
     }
 }

@@ -6,12 +6,11 @@
 //!   `role_gate`);
 //! - conditions on Ethereum state proven on Starknet by Herodotus Satellite
 //!   (`EthStateCondition`).
-use core::panic_with_felt252;
 use core::poseidon::poseidon_hash_span;
 use starknet::EthAddress;
 use crate::eth_tx::{Eip1559Tx, decode_erc20_transfer};
 
-pub const GATE_POLICY_TAG: felt252 = 'EUTHYNA_GATE_POLICY_V2';
+pub const GATE_POLICY_TAG: felt252 = 'EUTHYNA_GATE_POLICY_V3';
 /// Budget amounts are counted in USD with 6 decimals (1 USDC = 1_000_000).
 pub const BUDGET_DECIMALS: u8 = 6;
 
@@ -71,6 +70,12 @@ pub struct GatePolicy {
     pub erc20_recipients: Span<EthAddress>,
     pub budget: BudgetRule,
     pub conditions: Span<EthStateCondition>,
+    /// Zodiac-style permissions (`conditions` module), as the root of a Merkle tree of
+    /// `permissions_depth` levels; 0: none.
+    pub permissions_root: felt252,
+    pub permissions_depth: u8,
+    /// The role's own wallet on EVM chains (for `EQ_SELF`, e.g. "the recipient is ourselves").
+    pub self_address: EthAddress,
     pub salt: felt252,
 }
 
@@ -129,12 +134,37 @@ pub fn to_budget_units(amount: u256, decimals: u8) -> u256 {
 
 /// Checks the per-transaction rules and returns the amount the transaction counts in the budget.
 pub fn check_eth_tx(policy: @GatePolicy, tx: @Eip1559Tx, now: u64) -> u256 {
+    check_eth_tx_with(policy, tx, now, array![].span())
+}
+
+/// Same, with the permission the request opens (at most one): used when the target is neither an
+/// allowed target nor an ERC-20 of the simple rules.
+pub fn check_eth_tx_with(
+    policy: @GatePolicy,
+    tx: @Eip1559Tx,
+    now: u64,
+    permission: Span<crate::conditions::PermissionWitness>,
+) -> u256 {
     assert(now <= *policy.expires_at, errors::ROLE_EXPIRED);
     assert(contains_chain(*policy.chain_ids, *tx.chain_id), errors::CHAIN_NOT_ALLOWED);
     assert(*tx.value <= *policy.max_value, errors::VALUE_OVER_LIMIT);
     let gas_cost: u256 = (*tx.gas_limit).into() * (*tx.max_fee_per_gas).into();
     assert(gas_cost <= *policy.max_gas_cost, errors::GAS_OVER_LIMIT);
 
+    // A request that opens a permission is checked against it alone.
+    if !permission.is_empty() {
+        assert(permission.len() == 1 && *policy.permissions_root != 0, errors::TARGET_NOT_ALLOWED);
+        let witness = permission[0];
+        let leaf = crate::conditions::permission_leaf(witness.permission);
+        assert(
+            crate::conditions::permission_root(
+                leaf, *witness.index, *witness.siblings, *policy.permissions_depth,
+            ) == *policy
+                .permissions_root,
+            crate::conditions::errors::PERMISSION_NOT_IN_ROLE,
+        );
+        return crate::conditions::check_permission(witness.permission, tx, *policy.self_address);
+    }
     if contains_address(*policy.allowed_targets, *tx.to) {
         return 0;
     }
@@ -154,6 +184,6 @@ pub fn check_eth_tx(policy: @GatePolicy, tx: @Eip1559Tx, now: u64) -> u256 {
                 0
             }
         },
-        None => panic_with_felt252(errors::TARGET_NOT_ALLOWED),
+        None => core::panic_with_felt252(errors::TARGET_NOT_ALLOWED),
     }
 }

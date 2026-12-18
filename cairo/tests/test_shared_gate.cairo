@@ -90,6 +90,9 @@ fn policy(salt: felt252) -> GatePolicy {
         erc20_recipients: array![supplier()].span(),
         budget: BudgetRule { period: DAY, limit: 15 * USDC },
         conditions: array![].span(),
+        permissions_root: 0,
+        permissions_depth: 0,
+        self_address: 0.try_into().unwrap(),
         salt,
     }
 }
@@ -253,6 +256,7 @@ fn request(
         role: opening(s, role),
         tx,
         policy: policy(role.policy_salt),
+        permission: array![].span(),
         witness: BudgetWitness { note, new_salt },
         state_blocks: array![].span(),
         r,
@@ -686,4 +690,120 @@ fn test_the_tree_matches_its_leaves() {
     );
     assert_eq!(root, gate.get_root());
     assert!(gate.is_known_root(root));
+}
+
+// ---------------------------------------------------------------- Zodiac-style permissions
+
+fn approve_permission() -> euthyna_starknet::conditions::Permission {
+    euthyna_starknet::conditions::Permission {
+        chain_id: BASE,
+        target: usdc(),
+        selector: 0x095ea7b3,
+        any_function: false,
+        max_value: 0,
+        conditions: array![
+            euthyna_starknet::conditions::Condition {
+                parent: 0, op: euthyna_starknet::conditions::OP_AND, param: 0, value: 0,
+            },
+            euthyna_starknet::conditions::Condition {
+                parent: 0, op: euthyna_starknet::conditions::OP_EQ, param: 0, value: 0x7777,
+            },
+            euthyna_starknet::conditions::Condition {
+                parent: 0, op: euthyna_starknet::conditions::OP_ALLOWANCE, param: 1, value: 6,
+            },
+        ]
+            .span(),
+    }
+}
+
+fn permission_policy() -> GatePolicy {
+    let mut p = policy('perm-salt');
+    p.permissions_root = euthyna_starknet::conditions::permission_leaf(@approve_permission());
+    p.permissions_depth = 0;
+    p
+}
+
+fn approve_tx(nonce: u64, amount: u256) -> Eip1559Tx {
+    let mut data: ByteArray = Default::default();
+    data.append_word(0x095ea7b3, 4);
+    data.append_word(0, 16);
+    data.append_word(0x7777, 16);
+    data.append_word(amount.high.into(), 16);
+    data.append_word(amount.low.into(), 16);
+    Eip1559Tx {
+        chain_id: BASE,
+        nonce,
+        max_priority_fee_per_gas: 1_000_000,
+        max_fee_per_gas: 1_000_000_000,
+        gas_limit: 60000,
+        to: usdc(),
+        value: 0,
+        data,
+    }
+}
+
+fn permission_request(
+    s: Setup, role: Role, tx: Eip1559Tx, note: BudgetNote, new_salt: felt252,
+) -> RoleRequest {
+    let policy = permission_policy();
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@policy),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let leaf = role_leaf(role.vault.into(), inner);
+    let (r, sig_s) = role
+        .key
+        .sign(role_request_hash(starknet::get_tx_info().chain_id, s.gate, leaf, signing_hash(@tx)))
+        .unwrap();
+    RoleRequest {
+        role: opening(s, role),
+        tx,
+        policy,
+        permission: array![
+            euthyna_starknet::conditions::PermissionWitness {
+                permission: approve_permission(), index: 0, siblings: array![].span(),
+            },
+        ]
+            .span(),
+        witness: BudgetWitness { note, new_salt },
+        state_blocks: array![].span(),
+        r,
+        s: sig_s,
+    }
+}
+
+#[test]
+fn test_a_role_calls_a_function_under_conditions_within_its_budget() {
+    let s = setup();
+    // Vault A hires a role whose only right: approve(0x7777, amount), amount charged to 15
+    // USDC/day.
+    let role = new_role(s.gate, s.vault_a, 'ALICE', 'zodiac', 3);
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@permission_policy()),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let mut calldata = array![];
+    inner.serialize(ref calldata);
+    role_note_commitment(s.gate, role.role_secret, 0, @first_note(role)).serialize(ref calldata);
+    gate_call(s, role, selector!("register_role"), calldata);
+    let after = BudgetNote { window_start: NOW, spent: 10 * USDC, salt: 'n1' };
+    let (msg, entries) = prove(
+        s, array![permission_request(s, role, approve_tx(1, 10 * USDC), first_note(role), 'n1')],
+    );
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    // 10 + 6 > 15: the second approval is over the budget.
+    let over = array![permission_request(s, role, approve_tx(2, 6 * USDC), after, 'n2')];
+    assert_eq!(virtual_error(s, over), 'BUDGET_EXCEEDED');
+    // Another spender: refused by the hidden condition.
+    let mut other = approve_tx(2, 1 * USDC);
+    other.data = transfer(2, supplier(), 1).data;
+    let refused = array![permission_request(s, role, other, after, 'n2')];
+    assert_eq!(virtual_error(s, refused), 'FUNCTION_NOT_ALLOWED');
 }
