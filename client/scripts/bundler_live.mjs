@@ -50,22 +50,24 @@ const [cmd, arg] = process.argv.slice(2);
 const b3 = state.bundler ? big(state.bundler) : {};
 
 if (cmd === "deploy") {
-  for (const name of ["EuthynaVault", "SharedGate", "VaultHub"]) {
+  for (const name of ["EuthynaVault", "SharedGate", "ShieldedVaults", "VaultHub"]) {
     const { contract, casm } = artifact(name);
     const res = await account.declareIfNot({ contract, casm, compiledClassHash: hash.computeCompiledClassHashBlake(casm) }, await bounds(BigInt(contract.sierra_program.length) * 150_000n));
     if (res.transaction_hash) await provider.waitForTransaction(res.transaction_hash);
     b3[`${name}Class`] = res.class_hash;
     console.log("declared", name, res.class_hash);
   }
-  const ctor = [b3.EuthynaVaultClass, b3.SharedGateClass, 450, SATELLITE.SN_SEPOLIA];
+  const ctor = [b3.EuthynaVaultClass, b3.SharedGateClass, b3.ShieldedVaultsClass, 450, SATELLITE.SN_SEPOLIA];
   const hub = num.toHex64(hash.calculateContractAddressFromHash(HUB_SALT, b3.VaultHubClass, ctor, 0));
   if (!(await provider.getClassHashAt(hub).catch(() => null))) {
     const res = await account.deploy({ classHash: b3.VaultHubClass, constructorCalldata: ctor, salt: num.toHex(HUB_SALT), unique: false }, await bounds(150_000_000n));
     await provider.waitForTransaction(res.transaction_hash);
   }
   const [gate] = await provider.callContract({ contractAddress: hub, entrypoint: "get_shared_gate", calldata: [] });
+  const [shielded] = await provider.callContract({ contractAddress: hub, entrypoint: "get_shielded_vaults", calldata: [] });
   b3.hub = hub;
   b3.gate = num.toHex64(gate);
+  b3.shielded = num.toHex64(shielded);
   console.log("hub", hub, "shared gate", b3.gate);
   const { receipt } = await invoke([{ contractAddress: hub, entrypoint: "create_vault", calldata: [...v.encodeConfig({ owners: [v.owner(v.OWNER_STARKNET, key.address)], threshold: 1 }), BigInt(shortString.encodeShortString("bundler-demo"))] }]);
   b3.vault = num.toHex64(receipt.events.find((e) => BigInt(e.from_address) === BigInt(hub)).keys[1]);

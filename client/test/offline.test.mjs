@@ -165,3 +165,32 @@ test("wallets: one path per wallet, curve and chain; nothing readable in it", ()
   assert.equal(v.domainOf("bitcoin"), v.DOMAIN_SECP256K1);
   assert.throws(() => v.actionHash({ SignForeign: { walletSecret: 1n, domain: 0n, payload: "00".repeat(32) } }), /names its chain/);
 });
+
+test("shielded vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", async () => {
+  const sh = await import("../shielded.mjs");
+  const owners = [v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An), v.owner(2, 0x55n)];
+  const config = { owners, threshold: 1, guardians: [v.owner(0, 0x66n)], guardianThreshold: 1, adminDelay: 172800, recoveryDelay: 604800 };
+  const state = { idSeed: 0x5eedn, config, nonce: 3, pendingKind: 1, pendingHash: 0x77n, pendingAfter: 1800000000, salt: 0x88n };
+  assert.equal(sh.stateCommitment(state), 0x36dd1affc1fc027ead9fcd184805ec48daf12799157fcfaebca08369e30931n);
+  assert.equal(sh.stateNullifier(0x5eedn, 3), 0x747ffe144614233b64d91da418965de82eae19e60a8f603dd75d8dbb0fab179n);
+  assert.equal(sh.vaultId(0x5eedn), 0x1f74f3111267bf747098f847e41a8cf76ceed48a8d723e7d857ddce3c2f0743n);
+  assert.equal(sh.configHash(config), 0x79100d047ebb1e43195bccde89fb345d182075482ac7cd2d7559b3de94b141cn);
+  assert.equal(sh.recoveryHash(owners, 1), 0xedb37bbe998216b78a7d7ba95300a1a557e012809a2f75a47b0adb118ecc26n);
+  const actions = [
+    { SignForeign: { walletSecret: 0x11n, domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } },
+    { RegisterRole: { inner: 0x22n, budgetNote: 0x33n, ownerSalt: 0x44n } },
+    { SetRole: { index: 5, ownerSalt: 0x44n, inner: 0n, budgetNote: 0n } },
+    { ProposeConfig: config }, { ProposeRecovery: { owners, threshold: 1 } }, { CancelPending: true }, { ApplyPending: config },
+  ];
+  const expected = [0x324a4c80cd1ef253682774e5f0759debb2bddf921a082e65935703b73b750d5n, 0x7018c7ce041fdc6d82ba122598bba7e6789c07ca3709cbf97c084afaba9ea59n, 0x51f90af95ed8a04c0609e29f9a120ddb4bf1f67da59864c91ca1b7703623996n, 0x32dbd870a9867765370c8270b7af03083afd9336c2f0d979462eb65a2e482c2n, 0x6ebfeafbf4f79abb84439b6eb45c09394e34002a7c040baca8da46d262225fbn, 0x54cc3b7c0ba849623da8f063f4daa76f632e3c10d3b64a27b9240dcb8d936cen, 0xf8a4ba546f50955cd9aff1ebd6c573731cc7b52d27560ef878d44072d5fcf5n];
+  actions.forEach((a, i) => assert.equal(sh.actionHash(a), expected[i]));
+  assert.equal(sh.approvalDigest({ chainId: s("SN_SEPOLIA"), contract: 0x1234n, commitment: 0x99n, actionHash: 0xaan }), 0x73722b5ec69b9010e2fb88a52b024286ef5c4fce24407d9d19e2a0c9faba52cn);
+  assert.equal(sh.leafOwnerTag(0x5eedn, 0x44n), 0x2b114a50fb34d1f3406edb8849c962d53e0ad2f1ef6eb5022f5eeed751892b7n);
+  // The state the owners keep after each action.
+  const next = sh.nextState({ ...state, pendingKind: 0, pendingHash: 0n, pendingAfter: 0 }, { ProposeConfig: config }, { newSalt: 9n, now: 100n });
+  assert.equal(next.nonce, 4n);
+  assert.equal(next.pendingKind, sh.PENDING.config);
+  assert.equal(next.pendingAfter, 172900n);
+  const entries = sh.decodeBatchMessage([1n, sh.BATCH_TAG, 1n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n]);
+  assert.deepEqual(sh.publishBatchCalldata(entries, [[1n, 2n]]), [1n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 1n, 2n, 1n, 2n]);
+});

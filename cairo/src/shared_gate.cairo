@@ -41,12 +41,15 @@ pub mod errors {
     pub const BUDGET_NOTE_EXISTS: felt252 = 'BUDGET_NOTE_EXISTS';
     pub const BAD_SIGNATURE: felt252 = 'BAD_SIGNATURE';
     pub const BAD_INNER: felt252 = 'BAD_INNER';
+    pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
+    pub const BAD_OWNER_TAG: felt252 = 'BAD_OWNER_TAG';
 }
 
 /// What opens a role leaf (known to the role, its vault's owners and the prover).
 #[derive(Serde, Copy, Drop, PartialEq, Debug)]
 pub struct RoleOpening {
-    pub vault: ContractAddress,
+    /// A vault contract's address, or a shielded vault's id.
+    pub vault: felt252,
     pub public_key: felt252,
     pub wallet_secret: felt252,
     pub role_secret: felt252,
@@ -96,6 +99,17 @@ pub trait ISharedGate<T> {
     /// note of a new epoch (0: none).
     fn update_role(ref self: T, index: u64, inner: felt252, budget_note: felt252);
     fn revoke_role(ref self: T, index: u64);
+    /// Shielded vaults only: inserts a leaf the proof computed from the vault's hidden id.
+    /// `owner_tag`: a hash only that vault can reproduce, required to change the leaf later.
+    fn insert_shielded_role(
+        ref self: T, leaf: felt252, budget_note: felt252, owner_tag: felt252,
+    ) -> u64;
+    /// Shielded vaults only: replaces (or revokes, leaf 0) a leaf whose owner tag the proof
+    /// reproduced.
+    fn set_shielded_role(
+        ref self: T, index: u64, owner_tag: felt252, leaf: felt252, budget_note: felt252,
+    );
+    fn get_leaf_owner_tag(self: @T, index: u64) -> felt252;
     /// Real transaction, with the batch proof attached.
     fn publish_batch(ref self: T, entries: Span<BatchEntry>);
 }
@@ -200,6 +214,8 @@ pub mod SharedGate {
         /// Block at which a root stopped being current (0: never was, or is current).
         root_retired_at: Map<felt252, u64>,
         leaf_vault: Map<u64, ContractAddress>,
+        /// Leaves of shielded vaults: a hash of the vault's id (never published) and a salt.
+        leaf_owner_tag: Map<u64, felt252>,
         budget_notes: Map<felt252, bool>,
         budget_nullifiers: Map<felt252, bool>,
     }
@@ -290,7 +306,7 @@ pub mod SharedGate {
             self.next_index.write(index + 1);
             self.leaf_vault.write(index, vault);
             self.add_note(budget_note);
-            self.set_leaf(index, role_leaf(vault, inner));
+            self.set_leaf(index, role_leaf(vault.into(), inner));
             index
         }
 
@@ -298,12 +314,48 @@ pub mod SharedGate {
             let vault = self.owned(index);
             assert(inner != 0, errors::BAD_INNER);
             self.add_note(budget_note);
-            self.set_leaf(index, role_leaf(vault, inner));
+            self.set_leaf(index, role_leaf(vault.into(), inner));
         }
 
         fn revoke_role(ref self: ContractState, index: u64) {
             self.owned(index);
             self.set_leaf(index, 0);
+        }
+
+        fn insert_shielded_role(
+            ref self: ContractState, leaf: felt252, budget_note: felt252, owner_tag: felt252,
+        ) -> u64 {
+            let shielded = self.assert_shielded();
+            assert(leaf != 0, errors::BAD_INNER);
+            assert(owner_tag != 0, errors::BAD_OWNER_TAG);
+            let index = self.next_index.read();
+            assert(index < self.capacity(), crate::role_tree::errors::TREE_FULL);
+            self.next_index.write(index + 1);
+            self.leaf_vault.write(index, shielded);
+            self.leaf_owner_tag.write(index, owner_tag);
+            self.add_note(budget_note);
+            self.set_leaf(index, leaf);
+            index
+        }
+
+        fn set_shielded_role(
+            ref self: ContractState,
+            index: u64,
+            owner_tag: felt252,
+            leaf: felt252,
+            budget_note: felt252,
+        ) {
+            self.owned(index);
+            assert(
+                owner_tag != 0 && self.leaf_owner_tag.read(index) == owner_tag,
+                errors::BAD_OWNER_TAG,
+            );
+            self.add_note(budget_note);
+            self.set_leaf(index, leaf);
+        }
+
+        fn get_leaf_owner_tag(self: @ContractState, index: u64) -> felt252 {
+            self.leaf_owner_tag.read(index)
         }
 
         fn publish_batch(ref self: ContractState, entries: Span<BatchEntry>) {
@@ -446,6 +498,16 @@ pub mod SharedGate {
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
+        fn assert_shielded(self: @ContractState) -> ContractAddress {
+            let shielded = IVaultHubDispatcher { contract_address: self.hub.read() }
+                .get_shielded_vaults();
+            assert(
+                shielded.is_non_zero() && get_caller_address() == shielded,
+                errors::NOT_SHIELDED_VAULTS,
+            );
+            shielded
+        }
+
         fn capacity(self: @ContractState) -> u64 {
             let mut capacity: u64 = 1;
             let mut i = 0;
@@ -466,7 +528,8 @@ pub mod SharedGate {
             if note == 0 {
                 return;
             }
-            assert(!self.budget_notes.read(note), errors::BUDGET_NOTE_EXISTS);
+            // Idempotent: another vault inserting the same commitment first cannot block this one
+            // (a note opens only with its role secret).
             self.budget_notes.write(note, true);
         }
 

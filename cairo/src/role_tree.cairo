@@ -11,7 +11,6 @@
 //! never share a path, and another vault cannot reach this vault's wallets (its leaves carry its
 //! own address).
 use core::poseidon::poseidon_hash_span;
-use starknet::ContractAddress;
 
 pub const ROLE_TREE_DEPTH: u32 = 20;
 pub const LEAF_TAG: felt252 = 'EUTHYNA_ROLE_LEAF_V1';
@@ -23,11 +22,10 @@ pub mod errors {
     pub const TREE_FULL: felt252 = 'TREE_FULL';
 }
 
-/// The wallet of `vault` named `wallet_secret`, on one curve and one chain.
-pub fn wallet_path(
-    vault: ContractAddress, wallet_secret: felt252, domain: u64, chain: felt252,
-) -> felt252 {
-    poseidon_hash_span(array![WALLET_TAG, vault.into(), wallet_secret, domain.into(), chain].span())
+/// The wallet of `vault` named `wallet_secret`, on one curve and one chain. `vault`: a vault
+/// contract's address, or a shielded vault's id (`shielded_vaults::vault_id`, a hash).
+pub fn wallet_path(vault: felt252, wallet_secret: felt252, domain: u64, chain: felt252) -> felt252 {
+    poseidon_hash_span(array![WALLET_TAG, vault, wallet_secret, domain.into(), chain].span())
 }
 
 /// What a vault inserts: everything about the role but the vault, hashed.
@@ -43,8 +41,8 @@ pub fn role_inner(
     )
 }
 
-pub fn role_leaf(vault: ContractAddress, inner: felt252) -> felt252 {
-    poseidon_hash_span(array![LEAF_TAG, vault.into(), inner].span())
+pub fn role_leaf(vault: felt252, inner: felt252) -> felt252 {
+    poseidon_hash_span(array![LEAF_TAG, vault, inner].span())
 }
 
 pub fn hash_pair(left: felt252, right: felt252) -> felt252 {

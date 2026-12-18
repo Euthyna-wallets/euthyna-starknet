@@ -16,6 +16,7 @@
 //!   bundler (the relayer).
 //! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
 //! - `role_tree`: roles as Merkle leaves, and wallet paths that name no vault.
+//! - `shielded_vaults`: multisigs that are only commitments; owners' approvals checked in proofs.
 pub mod eth_tx;
 pub mod fact_registry;
 pub mod gate_policy;
@@ -25,6 +26,7 @@ pub mod private_role_account;
 pub mod role_gate;
 pub mod role_tree;
 pub mod shared_gate;
+pub mod shielded_vaults;
 pub mod testing;
 pub mod vault;
 pub mod vault_hub;

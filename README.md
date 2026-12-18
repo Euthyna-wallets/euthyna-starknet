@@ -12,12 +12,13 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Plan: [docs/PLAN.md]
 Since the live runs below: a wallet is `wallet_path(vault, secret, curve, chain)`, so the NEAR
 signer derives from `euthyna/<path>` and no event names a vault; one wallet serves one chain;
 roles are leaves of a Merkle tree opened inside the proof, so a role payment names no vault and no
-role. Those runs used the previous contracts: running the live scripts again needs a new hub (and
+role; and a shielded vault is only a commitment: owners, threshold, guardians and approvals are
+checked inside the proof (`client/scripts/shielded_live.mjs`, not run yet). Those runs used the previous contracts: running the live scripts again needs a new hub (and
 a new signer arm, hence new addresses).
 
 | Path | What |
 |---|---|
-| `cairo/` | Scarb package (Cairo 2.22) `euthyna_starknet`: `EuthynaVault`, `VaultHub`, `SharedGate` (role tree), `RoleGate`, `PrivateRoleAccount`, EIP-1559 encoding, Herodotus Satellite interface, test-network `AuthorizedEmitter` |
+| `cairo/` | Scarb package (Cairo 2.22) `euthyna_starknet`: `EuthynaVault`, `ShieldedVaults` (the multisig as a commitment), `VaultHub`, `SharedGate` (role tree), `RoleGate`, `PrivateRoleAccount`, EIP-1559 encoding, Herodotus Satellite interface, test-network `AuthorizedEmitter` |
 | `strk20-integration/` | Tests of `PrivateRoleAccount` inside StarkWare's privacy pool test crate (`run.sh` fetches `starkware-libs/starknet-privacy` at a pinned commit) |
 | `near/euthyna-signer/` | NEAR signer arm: MPC-verified `SignRequested` event of the hub → MPC signature on the vault wallet (secp256k1 / ed25519) |
 | `client/relayer/` | Relayer service: pays all gas (Starknet, NEAR, destination chains), submits owners' signed proposals / approvals, executes, relays `SignRequested` to the NEAR arm, assembles and broadcasts. HTTP API + hub watcher |
@@ -28,11 +29,11 @@ a new signer arm, hence new addresses).
 
 | Suite | Command | Toolchain | Result |
 |---|---|---|---|
-| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 98 / 98 |
+| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 108 / 108 |
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 13 / 13 |
-| Client offline | `cd client && npm test` | Node 22 | 25 / 25 |
+| Client offline | `cd client && npm test` | Node 22 | 26 / 26 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints | 4 / 4 |
 
 Live runs on public test networks (2026-12-05):

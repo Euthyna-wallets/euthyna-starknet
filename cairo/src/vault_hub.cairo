@@ -11,7 +11,9 @@
 //!   the caller;
 //! - a role gate registered by V (legacy, per vault): the hub computes the path from V;
 //! - the shared gate, for a role proven in a batch: the proof computed the path from the role's
-//!   leaf, and only V can insert leaves naming V.
+//!   leaf, and only V can insert leaves naming V;
+//! - the shielded vaults, for a vault that is only a commitment: the proof checked its owners'
+//!   approvals and computed the path from its hidden id.
 use starknet::{ClassHash, ContractAddress};
 use crate::vault::VaultConfig;
 
@@ -25,6 +27,7 @@ pub mod errors {
     pub const BAD_PAYLOAD: felt252 = 'BAD_PAYLOAD';
     pub const ALREADY_REQUESTED: felt252 = 'ALREADY_REQUESTED';
     pub const NOT_SHARED_GATE: felt252 = 'NOT_SHARED_GATE';
+    pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
     pub const BAD_CHAIN: felt252 = 'BAD_CHAIN';
 }
 
@@ -53,6 +56,11 @@ pub trait IVaultHub<T> {
     /// Called by the shared gate only: `path_id` was computed inside the proof from the role's
     /// leaf.
     fn request_shared_signature(ref self: T, path_id: felt252, chain: felt252, payload_hash: u256);
+    /// The shielded vaults contract this hub deployed (vaults that are only commitments).
+    fn get_shielded_vaults(self: @T) -> ContractAddress;
+    /// Called by the shielded vaults only: the proof checked the owners' approvals and computed
+    /// `path_id` from the vault's hidden id.
+    fn request_shielded_signature(ref self: T, path_id: felt252, domain: u64, payload_hash: u256);
 }
 
 /// Hash bound in the event: the 32-byte hash itself for secp256k1, keccak256 of the message for
@@ -97,6 +105,7 @@ pub mod VaultHub {
         gates: Map<ContractAddress, ContractAddress>,
         requested: Map<(felt252, u64, u256), bool>,
         shared_gate: ContractAddress,
+        shielded_vaults: ContractAddress,
     }
 
     #[event]
@@ -136,6 +145,7 @@ pub mod VaultHub {
         ref self: ContractState,
         vault_class_hash: ClassHash,
         shared_gate_class_hash: ClassHash,
+        shielded_vaults_class_hash: ClassHash,
         proof_validity_blocks: u64,
         fact_registry: ContractAddress,
     ) {
@@ -147,6 +157,18 @@ pub mod VaultHub {
         let (gate, _) = deploy_syscall(shared_gate_class_hash, 0, calldata.span(), false)
             .unwrap_syscall();
         self.shared_gate.write(gate);
+        // The shielded vaults (zero class: none).
+        if shielded_vaults_class_hash.is_non_zero() {
+            let mut calldata = array![];
+            get_contract_address().serialize(ref calldata);
+            gate.serialize(ref calldata);
+            proof_validity_blocks.serialize(ref calldata);
+            let (shielded, _) = deploy_syscall(
+                shielded_vaults_class_hash, 0, calldata.span(), false,
+            )
+                .unwrap_syscall();
+            self.shielded_vaults.write(shielded);
+        }
     }
 
     #[abi(embed_v0)]
@@ -224,6 +246,25 @@ pub mod VaultHub {
             self.emit_path(path_id, DOMAIN_SECP256K1, payload_hash);
         }
 
+        fn get_shielded_vaults(self: @ContractState) -> ContractAddress {
+            self.shielded_vaults.read()
+        }
+
+        fn request_shielded_signature(
+            ref self: ContractState, path_id: felt252, domain: u64, payload_hash: u256,
+        ) {
+            let shielded = self.shielded_vaults.read();
+            assert(
+                shielded.is_non_zero() && get_caller_address() == shielded,
+                errors::NOT_SHIELDED_VAULTS,
+            );
+            assert(
+                domain == DOMAIN_SECP256K1 || domain == crate::vault::DOMAIN_ED25519,
+                errors::BAD_DOMAIN,
+            );
+            self.emit_path(path_id, domain, payload_hash);
+        }
+
         fn request_gate_signature(
             ref self: ContractState, wallet_secret: felt252, chain: felt252, payload_hash: u256,
         ) {
@@ -244,7 +285,10 @@ pub mod VaultHub {
             payload_hash: u256,
         ) {
             assert(chain != 0, errors::BAD_CHAIN);
-            self.emit_path(wallet_path(vault, wallet_secret, domain, chain), domain, payload_hash);
+            self
+                .emit_path(
+                    wallet_path(vault.into(), wallet_secret, domain, chain), domain, payload_hash,
+                );
         }
 
         fn emit_path(ref self: ContractState, path_id: felt252, domain: u64, payload_hash: u256) {

@@ -88,7 +88,8 @@ in phase 2.
       own wallet (`test_a_vault_cannot_reach_another_vaults_wallet`).
 - [ ] The same attack against live data (Sepolia + NEAR testnet + Base Sepolia), after redeployment.
 
-Known limits: owners' own signatures (`SignForeign`) stay linked to the vault until phase 4;
+Known limits: owners' own signatures (`SignForeign`) of a public `EuthynaVault` stay linked to it
+(a shielded vault fixes that, phase 4);
 revocation takes effect within `proof_validity_blocks` (450 on Sepolia, about 13 minutes).
 
 ### 3. Usage and relayer, without the pool (M)
@@ -103,14 +104,19 @@ Done when the attack script also fails on funding, timing and amounts.
 
 ### 4. Hidden multisig (L)
 
-- The vault becomes a commitment in a shared contract, not a deployed contract.
-- Owners' signatures (Starknet, Ethereum, passkey) and the threshold are checked inside the proof.
-- Admin delay: a pending-change note the owners can cancel.
-- Guardians inside the commitment.
-- Vault state published encrypted for owners and guardians (a lost state is a lost vault).
+- [x] `ShieldedVaults`: the vault is a commitment in a shared contract; its id is a hash.
+- [x] Owners' signatures (Starknet, Ethereum, passkey) and the threshold are checked inside the
+      proof; approvals bind the state and the action.
+- [x] Admin delay: a pending change the owners can cancel; recovery by guardians after its delay.
+- [x] Guardians inside the commitment.
+- [x] Role leaves inserted and replaced by a shielded vault without naming it (owner tags).
+- [x] Each publication carries a blob for the owners (bound by the proof).
+- [ ] The console encrypts the state into that blob (to the owners' keys) and syncs from it.
+- [ ] Live run on Sepolia (`client/scripts/shielded_live.mjs`).
 
 Done when nobody can tell from public data how many owners a vault has, who they are, or who approved
-what.
+what: checked by `test_two_owners_sign_and_nothing_public_names_the_vault`. Owners' signatures of a
+public `EuthynaVault` stay public; organisations that want privacy use a shielded vault.
 
 ### 5. Zodiac-level roles, and parity with the NEAR vault (L)
 
