@@ -518,7 +518,7 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
             index: 0,
             siblings: siblings.span(),
         },
-        tx: tx.clone(),
+        payload: euthyna_starknet::payloads::RolePayload::Evm(tx.clone()),
         policy: agent_policy(),
         permission: array![].span(),
         witness: BudgetWitness {
@@ -555,10 +555,11 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
                 BatchEntry {
                     root: *payload[3],
                     path_id: wallet,
-                    chain_id: BASE,
+                    domain: 0,
+                    chain: BASE.into(),
                     payload_hash: signing_hash(@tx),
-                    budget_nullifier: *payload[8],
-                    new_budget_note: *payload[9],
+                    budget_nullifier: *payload[9],
+                    new_budget_note: *payload[10],
                 },
             ]
                 .span(),

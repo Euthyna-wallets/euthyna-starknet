@@ -11,6 +11,7 @@ import { keccak256, recoverAddress, serializeTransaction } from "viem";
 import { buildSignPayload } from "../payload.mjs";
 import * as v from "../vault.mjs";
 import { isUniform } from "../privacy.mjs";
+import { assembleBitcoinTx, bip143Sighashes, bitcoinTxid } from "../role_payloads.mjs";
 
 const PROPOSED = BigInt(hash.getSelectorFromName("Proposed"));
 const SIGN_REQUESTED = BigInt(hash.getSelectorFromName("SignRequested"));
@@ -63,8 +64,8 @@ export class Relayer {
    */
   /** `broadcastDelayMs()`: wait before each broadcast (phase 3: a random delay, so the time a
    *  transaction appears does not point at the Starknet publication that authorized it). */
-  constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {}, broadcastDelayMs = () => 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), requireUniform = false }) {
-    Object.assign(this, { starknet, near, evm, hub: BigInt(hub), buildPayload, log, broadcastDelayMs, sleep, requireUniform });
+  constructor({ starknet, near, evm, bitcoin, hub, buildPayload = buildSignPayload, log = () => {}, broadcastDelayMs = () => 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), requireUniform = false }) {
+    Object.assign(this, { starknet, near, evm, bitcoin, hub: BigInt(hub), buildPayload, log, broadcastDelayMs, sleep, requireUniform });
     this.pending = new Map(); // requestKey -> { foreign, resolve }
     this.done = new Map(); // requestKey -> result
     this.cursor = null;
@@ -132,6 +133,30 @@ export class Relayer {
     return { key, payloadHash };
   }
 
+  /** A signature only (EIP-712 typed data, personal message): `hash` is the digest the role's
+   *  request named; the result carries the 65-byte signature. */
+  expectSignature({ path, hash }) {
+    const request = { path: BigInt(path), domain: 0n, payloadHash: BigInt(hash), kind: "signature" };
+    const key = requestKey(request);
+    this.pending.set(key, request);
+    return { key };
+  }
+
+  /** A Bitcoin transaction (`role_payloads.mjs` bitcoin payload): one signature per input; once
+   *  all are in, the relayer assembles the segwit transaction and broadcasts it
+   *  (`bitcoin.broadcast(network, rawHex)`). */
+  expectBitcoin({ path, payload }) {
+    const hashes = bip143Sighashes(payload, payload.pubkeyHash);
+    const group = { payload, signatures: Array(hashes.length).fill(null), path: BigInt(path) };
+    const keys = hashes.map((h, input) => {
+      const request = { path: BigInt(path), domain: 0n, payloadHash: h, kind: "bitcoin", group, input };
+      const key = requestKey(request);
+      this.pending.set(key, request);
+      return key;
+    });
+    return { keys, txid: bitcoinTxid(payload) };
+  }
+
   /** A padding entry of a batch (bundler `onDummies`): signed on NEAR like a payment, so NEAR
    *  traffic does not tell dummies apart; never broadcast. */
   expectDummy({ path, payloadHash }) {
@@ -177,9 +202,28 @@ export class Relayer {
       this.pending.delete(key);
       return result;
     }
-    const { address: wallet } = await this.near.wallet(request.path, request.domain);
+    const walletInfo = await this.near.wallet(request.path, request.domain);
+    const { address: wallet } = walletInfo;
     let result;
-    if (isEvm) {
+    if (request.kind === "signature" || request.kind === "bitcoin") {
+      const signature = { r: BigInt(`0x${sig.big_r.affine_point.slice(2)}`), s: BigInt(`0x${sig.s.scalar}`), yParity: sig.recovery_id };
+      const signer = await recoverAddress({ hash: v.hex32(request.payloadHash), signature: { r: v.hex32(signature.r), s: v.hex32(signature.s), yParity: signature.yParity } });
+      if (signer.toLowerCase() !== wallet.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallet}`);
+      if (request.kind === "signature") {
+        result = { wallet, signature: `${v.hex32(signature.r)}${v.hex32(signature.s).slice(2)}${(27 + signature.yParity).toString(16)}` };
+      } else {
+        const { group, input } = request;
+        group.signatures[input] = signature;
+        result = { wallet, input };
+        if (group.signatures.every(Boolean)) {
+          const raw = assembleBitcoinTx(group.payload, group.signatures, walletInfo.publicKey);
+          const delay = this.broadcastDelayMs();
+          if (delay > 0) await this.sleep(delay);
+          const broadcast = this.bitcoin ? await this.bitcoin.broadcast(group.payload.network, raw).catch((e) => ({ error: String(e.message).slice(0, 200) })) : null;
+          Object.assign(result, { chain: group.payload.network, signedTransaction: raw, txid: bitcoinTxid(group.payload), broadcast });
+        }
+      }
+    } else if (isEvm) {
       const signature = { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id };
       const signer = await recoverAddress({ hash: v.hex32(request.payloadHash), signature });
       if (signer.toLowerCase() !== wallet.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallet}`);

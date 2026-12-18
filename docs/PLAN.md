@@ -139,12 +139,27 @@ public `EuthynaVault` stay public; organisations that want privacy use a shielde
 - [x] Zodiac-style permissions in Cairo (`conditions`): target, function, conditions on static
       parameters (`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF`, `VALUE_LTE`, `ALLOWANCE` charged
       to the rolling budget); permissions as a Merkle tree, so a request opens only the one it uses.
-- [ ] The rest of the OmniRoles condition tree: dynamic parameters (bytes, arrays, tuples:
-      `Matches`, `ArraySome`, `ArrayEvery`), `Bitmask`, `WithinRatio`, typed signatures.
-- Hidden roles for Solana (instruction parsing) and Bitcoin (sighash / PSBT).
-- Parity with v23: typed signatures (EIP-712, personal_sign, BIP-322), Hyperliquid, NEAR calls and
-  tokens, the euro IBAN (`bank-signer` answers Starknet-attested orders), sponsored gas, agent quotas.
-- Trading sessions: one proof opens a bounded session (Hyperliquid agent key, EIP-7702 session key).
+- [x] More of the OmniRoles condition tree: dynamic parameters (`EQ_BYTES` on `bytes` / `string`,
+      `LEN_LTE`, `ARRAY_SOME` / `ARRAY_EVERY` over static-element arrays; static tuples are
+      consecutive words), `BITMASK`, `ALLOWANCE_PRICED` (non-stable tokens at a price the owners
+      set).
+- [x] Typed signatures: EIP-712 (`TypedPermission`: one domain, one primary type, conditions on
+      the `encodeData` words; checked against viem's `hashTypedData`) and personal_sign (one
+      message, or any).
+- [x] Hidden roles for Solana: the message is parsed in the proof (legacy and v0 without lookup
+      tables), one permission per instruction (program, data prefix, conditions on little-endian
+      data fields and on accounts), ed25519 signature of the wallet on that cluster.
+- [x] Hidden roles for Bitcoin: segwit transactions from the role's P2WPKH wallet, BIP143 hashes
+      computed in the proof (one signature per input, so the fee is exact), allowed output scripts,
+      change back to the wallet, caps on amount and fee, budget at a fixed price. The relayer
+      assembles and broadcasts the signed transaction (`role_payloads.mjs`).
+- [ ] `WithinRatio` (needs prices proven on Starknet), nested dynamic types (arrays of tuples,
+      `Matches` on dynamic tuples), BIP-322, Taproot (needs Schnorr signatures from NEAR MPC).
+- [ ] Parity with v23: Hyperliquid (orders are EIP-712: covered by typed permissions; a helper
+      and a live run remain), NEAR calls and tokens, the euro IBAN (`bank-signer` answers
+      Starknet-attested orders), sponsored gas, agent quotas.
+- [ ] Trading sessions: one proof opens a bounded session (Hyperliquid agent key: an
+      `ApproveAgent` typed permission; EIP-7702 session key: a new payload kind).
 
 Done when every role the v23 console can write has a hidden equivalent.
 

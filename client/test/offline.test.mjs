@@ -200,9 +200,9 @@ test("Zodiac-style permissions: leaf and tree match Cairo (cairo/tests/test_cond
     { parent: 0, op: g.OP.AND }, { parent: 0, op: g.OP.EQ, param: 0, value: 0x2222222222222222222222222222222222222222n }, { parent: 0, op: g.OP.ALLOWANCE, param: 1, value: 6n },
   ] };
   const anyFn = { chainId: 8453, target: 0x3333333333333333333333333333333333333333n, anyFunction: true, maxValue: 10n ** 15n };
-  assert.equal(g.permissionLeaf(perm), 0xb9c320a4bff67cf04e822f1d35f9f28a1ee465983bb5c56e05f59292362b49n);
+  assert.equal(g.permissionLeaf(perm), 0x7bd9b8c82daf2390700b1c181a0898a56eee50f7f71c3e044995960bf254913n);
   const tree = g.permissionTree([perm, anyFn, perm]);
-  assert.equal(tree.root, 0x3101a48676fad17e97614bd56e4b3c59fcb9c106868bffd8a3464bcc3595fa2n);
+  assert.equal(tree.root, 0x17be1159e5e3c45c24b75607cacabec8f6ed2c94087438e5358ee0e470adec2n);
   assert.equal(tree.depth, 2);
   const w = tree.witness(2);
   let node = g.permissionLeaf(w.permission);

@@ -179,6 +179,21 @@ sequenceDiagram
 
 `RoleGate` (one gate per vault, public agent records) remains as the earlier, non-private variant.
 
+### Every chain a role signs for
+
+A request carries a payload (`payloads.cairo`): an EVM transaction, EIP-712 typed data, a personal
+message, a Solana message or a Bitcoin transaction. Each gives the signatures it needs (curve,
+chain, hash) from the role's wallet on that curve and chain, and the digest the role's key signs.
+Typed data, messages, Solana and Bitcoin always open permissions (`AnyPermission`); only EVM
+transactions can also pass the simple rules. Entries publish the curve and the chain (as NEAR's
+`sign` calls do anyway).
+
+- EIP-712: the payload is the domain separator and `encodeData`; the proof computes the digest and
+  checks the type hash and the conditions on the fields.
+- Solana: the proof parses the message; every instruction needs a permission of its program.
+- Bitcoin: every input spends the role's P2WPKH output; the proof computes each BIP143 hash (one
+  entry per input) and checks the outputs (allowed scripts, change, caps, fee).
+
 ### Batches that hide timing and volume (phase 3)
 
 A batch can be padded to a fixed size with dummy entries (`DummyRequest { seed, root, chain }`,
@@ -196,12 +211,13 @@ attacks they defeat.
 Besides allowed targets and ERC-20 transfer rules, a role's policy can hold permissions
 (`conditions` module, Zodiac Roles' shape): `{ chain, target, selector | any function, max native
 value, conditions }`, where conditions are a flattened tree over the call's static parameters:
-`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF` (the role's own wallet), `VALUE_LTE`, and
-`ALLOWANCE` (charges the parameter to the rolling budget; only the taken branch is charged).
+`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF` (the role's own wallet), `BITMASK`, `VALUE_LTE`,
+`ALLOWANCE` / `ALLOWANCE_PRICED` (charge the parameter to the rolling budget; only the taken branch
+is charged), and on dynamic parameters `EQ_BYTES`, `LEN_LTE`, `ARRAY_SOME`, `ARRAY_EVERY`.
 
 The permissions are the leaves of a Merkle tree; the policy keeps its root and depth. A request
 that uses one sends only that permission and its path: the proof (and the prover) sees one
-permission, never the role's whole rule set. Dynamic parameters (bytes, arrays) are not read yet.
+permission, never the role's whole rule set.
 
 ### Rolling budget across chains
 

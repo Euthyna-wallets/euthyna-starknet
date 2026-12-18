@@ -55,7 +55,9 @@ pub trait IVaultHub<T> {
     fn get_shared_gate(self: @T) -> ContractAddress;
     /// Called by the shared gate only: `path_id` was computed inside the proof from the role's
     /// leaf.
-    fn request_shared_signature(ref self: T, path_id: felt252, chain: felt252, payload_hash: u256);
+    fn request_shared_signature(
+        ref self: T, path_id: felt252, domain: u64, chain: felt252, payload_hash: u256,
+    );
     /// The shielded vaults contract this hub deployed (vaults that are only commitments).
     fn get_shielded_vaults(self: @T) -> ContractAddress;
     /// Called by the shielded vaults only: the proof checked the owners' approvals and computed
@@ -95,7 +97,7 @@ pub mod VaultHub {
     };
     use crate::role_gate::{IRoleGateDispatcher, IRoleGateDispatcherTrait};
     use crate::role_tree::wallet_path;
-    use crate::vault::{DOMAIN_SECP256K1, VaultConfig};
+    use crate::vault::{DOMAIN_ED25519, DOMAIN_SECP256K1, VaultConfig};
     use super::{errors, payload_hash};
 
     #[storage]
@@ -239,11 +241,16 @@ pub mod VaultHub {
         }
 
         fn request_shared_signature(
-            ref self: ContractState, path_id: felt252, chain: felt252, payload_hash: u256,
+            ref self: ContractState,
+            path_id: felt252,
+            domain: u64,
+            chain: felt252,
+            payload_hash: u256,
         ) {
             assert(get_caller_address() == self.shared_gate.read(), errors::NOT_SHARED_GATE);
             assert(chain != 0, errors::BAD_CHAIN);
-            self.emit_path(path_id, DOMAIN_SECP256K1, payload_hash);
+            assert(domain == DOMAIN_SECP256K1 || domain == DOMAIN_ED25519, errors::BAD_DOMAIN);
+            self.emit_path(path_id, domain, payload_hash);
         }
 
         fn get_shielded_vaults(self: @ContractState) -> ContractAddress {

@@ -20,11 +20,10 @@
 //! `proof_validity_blocks` blocks.
 use starknet::ContractAddress;
 use starknet::account::Call;
-use crate::eth_tx::Eip1559Tx;
 use crate::gate_policy::GatePolicy;
 use crate::role_gate::BudgetWitness;
 
-pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V3';
+pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V4';
 pub const ENTRY_LEN: usize = 7;
 pub const ROLE_SIG_TAG: felt252 = 'EUTHYNA_ROLE_SIG_V2';
 pub const ROLE_NOTE_TAG: felt252 = 'EUTHYNA_ROLE_NOTE_V1';
@@ -73,9 +72,12 @@ pub struct RoleOpening {
 #[derive(Serde, Drop)]
 pub struct RoleRequest {
     pub role: RoleOpening,
-    pub tx: Eip1559Tx,
+    /// An EVM transaction, typed data, a personal message, a Solana message or a Bitcoin
+    /// transaction (`payloads`).
+    pub payload: crate::payloads::RolePayload,
     pub policy: GatePolicy,
-    /// The permission this transaction uses, when it is not covered by the simple rules (0 or 1).
+    /// The permissions the payload uses: 0 or 1 for an EVM transaction (0: the simple rules), 1
+    /// for typed data, personal messages and Bitcoin, one per instruction for Solana.
     pub permission: Span<crate::conditions::PermissionWitness>,
     pub witness: BudgetWitness,
     pub state_blocks: Span<u256>,
@@ -89,7 +91,8 @@ pub struct RoleRequest {
 pub struct DummyRequest {
     pub seed: felt252,
     pub root: felt252,
-    pub chain_id: u64,
+    pub domain: u64,
+    pub chain: felt252,
 }
 
 /// The entry a dummy request publishes (only its seed tells it apart).
@@ -103,7 +106,8 @@ pub fn dummy_entry(dummy: @DummyRequest) -> BatchEntry {
     BatchEntry {
         root: *dummy.root,
         path_id: h(DUMMY_PATH_TAG),
-        chain_id: *dummy.chain_id,
+        domain: *dummy.domain,
+        chain: *dummy.chain,
         payload_hash: u256 { low: low.low, high: high.low },
         budget_nullifier: h(DUMMY_NF_TAG),
         new_budget_note: h(DUMMY_NOTE_TAG),
@@ -115,7 +119,9 @@ pub fn dummy_entry(dummy: @DummyRequest) -> BatchEntry {
 pub struct BatchEntry {
     pub root: felt252,
     pub path_id: felt252,
-    pub chain_id: u64,
+    pub domain: u64,
+    /// EVM chain id, or a chain name (`'solana'`, `'bitcoin'`...).
+    pub chain: felt252,
     pub payload_hash: u256,
     pub budget_nullifier: felt252,
     pub new_budget_note: felt252,
@@ -198,7 +204,8 @@ pub fn batch_message_body(entries: Span<BatchEntry>) -> Array<felt252> {
     for entry in entries {
         body.append(*entry.root);
         body.append(*entry.path_id);
-        body.append((*entry.chain_id).into());
+        body.append((*entry.domain).into());
+        body.append(*entry.chain);
         body.append((*entry.payload_hash).low.into());
         body.append((*entry.payload_hash).high.into());
         body.append(*entry.budget_nullifier);
@@ -222,16 +229,15 @@ pub mod SharedGate {
         ContractAddress, SyscallResultTrait, VALIDATED, get_block_number, get_block_timestamp,
         get_caller_address, get_contract_address, get_tx_info,
     };
-    use crate::eth_tx::signing_hash;
     use crate::fact_registry::{
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
-    use crate::gate_policy::{EthStateCondition, check_eth_tx_with, gate_policy_commitment};
+    use crate::gate_policy::{EthStateCondition, gate_policy_commitment};
+    use crate::payloads::check_payload;
     use crate::role_gate::next_budget_note;
     use crate::role_tree::{
         ROLE_TREE_DEPTH, hash_pair, merkle_root, role_inner, role_leaf, wallet_path, zero_node,
     };
-    use crate::vault::DOMAIN_SECP256K1;
     use crate::vault_hub::{IVaultHubDispatcher, IVaultHubDispatcherTrait};
     use crate::virtual_os::{
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
@@ -421,7 +427,7 @@ pub mod SharedGate {
                 // The hub refuses a hash already requested for that wallet (no replay).
                 hub
                     .request_shared_signature(
-                        *entry.path_id, (*entry.chain_id).into(), *entry.payload_hash,
+                        *entry.path_id, *entry.domain, *entry.chain, *entry.payload_hash,
                     );
             }
             self.emit(BatchPublished { size: entries.len() });
@@ -437,8 +443,8 @@ pub mod SharedGate {
         }
 
         /// `calls = [Call { to: gate, selector: "authorize_batch", calldata: (Span<RoleRequest>,
-        /// Span<DummyRequest>, layout: Span<bool>) }]`; `layout[i]`: entry `i` is the next dummy
-        /// (true) or the next request (false), so dummies sit anywhere in the batch.
+        /// Span<DummyRequest>, layout: Span<bool>) }]`; `layout[i]`: the next dummy (true) or the
+        /// next request's entries (false), so dummies sit anywhere in the batch.
         fn __execute__(ref self: ContractState, calls: Array<Call>) {
             assert_virtual_account_call();
             assert(calls.len() == 1, errors::BAD_REQUEST);
@@ -461,6 +467,8 @@ pub mod SharedGate {
             let mut new_notes: Felt252Dict<bool> = Default::default();
             let mut spent: Felt252Dict<bool> = Default::default();
             let mut real: Array<BatchEntry> = array![];
+            // Entries of each request (several for a Bitcoin transaction: one per input).
+            let mut counts: Array<u32> = array![];
             for request in requests {
                 let role = request.role;
                 // Who: a leaf of a recent root, opened in the proof only.
@@ -474,19 +482,19 @@ pub mod SharedGate {
                 let leaf = role_leaf(*role.vault, inner);
                 let root = merkle_root(leaf, *role.index, *role.siblings);
                 assert(self.known_root(root), errors::STALE_ROOT);
-                let payload_hash = signing_hash(request.tx);
+                // What and when: the payload against the hidden policy and the permissions it
+                // opens.
+                let (targets, digest, amount) = check_payload(
+                    request.policy, request.payload, *request.permission, now,
+                );
                 assert(
                     check_ecdsa_signature(
-                        role_request_hash(chain_id, this, leaf, payload_hash),
+                        role_request_hash(chain_id, this, leaf, digest),
                         *role.public_key,
                         *request.r,
                         *request.s,
                     ),
                     errors::BAD_SIGNATURE,
-                );
-                // What and when: the transaction against the hidden policy.
-                let amount = check_eth_tx_with(
-                    request.policy, request.tx, now, *request.permission,
                 );
                 self.check_conditions(*request.policy.conditions, *request.state_blocks, now);
                 // How much: the role's private budget note.
@@ -542,25 +550,46 @@ pub mod SharedGate {
                     new_notes.insert(new_note, true);
                     (nullifier, new_note)
                 };
-                // Where: the role's wallet on this chain; the vault stays inside the hash.
-                let chain: felt252 = (*request.tx.chain_id).into();
-                real
-                    .append(
-                        BatchEntry {
-                            root,
-                            path_id: wallet_path(
-                                *role.vault, *role.wallet_secret, DOMAIN_SECP256K1, chain,
+                // Where: the role's wallet on each target's curve and chain; the vault stays inside
+                // the hash. Extra targets (Bitcoin inputs) get their own nullifier and note.
+                let mut k: u32 = 0;
+                for target in targets.span() {
+                    let (nf, note) = if k == 0 {
+                        (nullifier, new_note)
+                    } else {
+                        let extra_nf = core::poseidon::poseidon_hash_span(
+                            array![NO_BUDGET_NF_TAG, this.into(), nullifier, k.into()].span(),
+                        );
+                        assert(!self.budget_nullifiers.read(extra_nf), errors::BUDGET_NOTE_SPENT);
+                        (
+                            extra_nf,
+                            core::poseidon::poseidon_hash_span(
+                                array![NO_BUDGET_NOTE_TAG, this.into(), nullifier, k.into()].span(),
                             ),
-                            chain_id: *request.tx.chain_id,
-                            payload_hash,
-                            budget_nullifier: nullifier,
-                            new_budget_note: new_note,
-                        },
-                    );
+                        )
+                    };
+                    real
+                        .append(
+                            BatchEntry {
+                                root,
+                                path_id: wallet_path(
+                                    *role.vault, *role.wallet_secret, *target.domain, *target.chain,
+                                ),
+                                domain: *target.domain,
+                                chain: *target.chain,
+                                payload_hash: *target.hash,
+                                budget_nullifier: nf,
+                                new_budget_note: note,
+                            },
+                        );
+                    k += 1;
+                }
+                counts.append(k);
             }
             // Interleave the dummies as the layout says.
             let mut entries: Array<BatchEntry> = array![];
             let mut next_real = 0;
+            let mut next_request = 0;
             let mut next_dummy = 0;
             for is_dummy in layout {
                 if *is_dummy {
@@ -576,8 +605,14 @@ pub mod SharedGate {
                     entries.append(entry);
                     next_dummy += 1;
                 } else {
-                    entries.append(*real[next_real]);
-                    next_real += 1;
+                    let n = *counts[next_request];
+                    let mut c = 0;
+                    while c != n {
+                        entries.append(*real[next_real]);
+                        next_real += 1;
+                        c += 1;
+                    }
+                    next_request += 1;
                 }
             }
             let payload = message_payload(this, batch_message_body(entries.span()).span());

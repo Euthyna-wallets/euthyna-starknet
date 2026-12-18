@@ -22,6 +22,7 @@ pub mod conditions;
 pub mod eth_tx;
 pub mod fact_registry;
 pub mod gate_policy;
+pub mod payloads;
 pub mod policy;
 pub mod pool_types;
 pub mod private_role_account;

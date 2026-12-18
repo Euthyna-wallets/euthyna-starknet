@@ -154,16 +154,15 @@ pub fn check_eth_tx_with(
     // A request that opens a permission is checked against it alone.
     if !permission.is_empty() {
         assert(permission.len() == 1 && *policy.permissions_root != 0, errors::TARGET_NOT_ALLOWED);
-        let witness = permission[0];
-        let leaf = crate::conditions::permission_leaf(witness.permission);
-        assert(
-            crate::conditions::permission_root(
-                leaf, *witness.index, *witness.siblings, *policy.permissions_depth,
-            ) == *policy
-                .permissions_root,
-            crate::conditions::errors::PERMISSION_NOT_IN_ROLE,
+        let opened = crate::conditions::open_permission(
+            permission[0], *policy.permissions_root, *policy.permissions_depth,
         );
-        return crate::conditions::check_permission(witness.permission, tx, *policy.self_address);
+        return match opened {
+            crate::conditions::AnyPermission::Evm(p) => crate::conditions::check_permission(
+                p, tx, *policy.self_address,
+            ),
+            _ => core::panic_with_felt252(crate::conditions::errors::WRONG_PERMISSION_KIND),
+        };
     }
     if contains_address(*policy.allowed_targets, *tx.to) {
         return 0;

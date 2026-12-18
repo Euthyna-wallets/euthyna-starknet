@@ -2,10 +2,11 @@
 // BudgetWitness) and the gate hashes. Checked against Cairo in cairo/tests/test_client_vectors.cairo.
 import { ec, hash, shortString } from "starknet";
 import { keccak256, serializeTransaction } from "viem";
+import { encodePayload, payloadTargets } from "./role_payloads.mjs";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
 export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V3");
-export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V1");
+export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V2");
 export const AGENT_SIG_TAG = tag("EUTHYNA_GATE_SIG_V1");
 export const BUDGET_NOTE_TAG = tag("EUTHYNA_BUDGET_NOTE_V1");
 export const BUDGET_NULLIFIER_TAG = tag("EUTHYNA_BUDGET_NF_V1");
@@ -63,16 +64,49 @@ export const encodePolicy = (p) => [
 
 // ------------------------------------------------------------------ Zodiac-style permissions
 //
-// `{ chainId, target, selector, anyFunction, maxValue, conditions: [{ parent, op, param, value }] }`
-// (`cairo/src/conditions.cairo`). A role's permissions are the leaves of a Merkle tree; its policy
-// keeps the root (`permissionsRoot`, `permissionsDepth`), a request opens only the one it uses.
+// (`cairo/src/conditions.cairo`) `kind` selects the permission:
+// - "evm" (default): `{ chainId, target, selector, anyFunction, maxValue, conditions }`
+// - "typed": `{ chainId, domainSeparator, typeHash, conditions }` (EIP-712)
+// - "personal": `{ chainId, messageHash }` (personal_sign; 0: any message)
+// - "solana": `{ cluster, program, dataPrefix (hex), selfKey, conditions }` (one instruction)
+// - "bitcoin": `{ network, selfPubkeyHash, recipients (sha256 of scripts), maxAmount, maxFee, price }`
+// Conditions: `[{ parent, op, param, value }]`. A role's permissions are the leaves of a Merkle
+// tree; its policy keeps the root (`permissionsRoot`, `permissionsDepth`), a request opens only
+// the ones it uses.
 
-export const OP = { PASS: 0, AND: 1, OR: 2, NOR: 3, EQ: 10, GT: 11, LT: 12, EQ_SELF: 13, ALLOWANCE: 15, VALUE_LTE: 16 };
+export const OP = {
+  PASS: 0, AND: 1, OR: 2, NOR: 3, EQ: 10, GT: 11, LT: 12, EQ_SELF: 13, BITMASK: 14, ALLOWANCE: 15, VALUE_LTE: 16,
+  ALLOWANCE_PRICED: 17, EQ_BYTES: 18, LEN_LTE: 19, ARRAY_SOME: 20, ARRAY_EVERY: 21,
+};
+/** Solana `param` reading the instruction's account `i`: `SOLANA_ACCOUNT + i`. */
+export const SOLANA_ACCOUNT = 0x10000;
+/** `BITMASK` value: `(word >> 8 * shift) & mask == expected` (mask and expected: 120 bits). */
+export const bitmask = ({ shift = 0, mask, expected }) => (BigInt(shift) << 240n) | (BigInt(mask) << 120n) | BigInt(expected);
+/** `ALLOWANCE_PRICED` value: a fixed price in micro-USD per whole token. */
+export const priced = ({ priceMicroUsd, decimals }) => (BigInt(priceMicroUsd) << 8n) | BigInt(decimals);
 
-export const encodePermission = (p) => [
-  BigInt(p.chainId), BigInt(p.target), BigInt(p.selector ?? 0), p.anyFunction ? 1n : 0n, ...u256(p.maxValue ?? 0),
-  ...span(p.conditions ?? [], (c) => [BigInt(c.parent ?? 0), BigInt(c.op), BigInt(c.param ?? 0), ...u256(c.value ?? 0)]),
-];
+const encodeConditions = (cs) => span(cs ?? [], (c) => [BigInt(c.parent ?? 0), BigInt(c.op), BigInt(c.param ?? 0), ...u256(c.value ?? 0)]);
+const chainFelt = (c) => (typeof c === "string" && !/^(0x[0-9a-f]+|[0-9]+)$/i.test(c) ? tag(c) : BigInt(c));
+export const PERMISSION_KINDS = ["evm", "typed", "personal", "solana", "bitcoin"];
+
+export function encodePermission(p) {
+  const kind = p.kind ?? "evm";
+  const k = BigInt(PERMISSION_KINDS.indexOf(kind));
+  switch (kind) {
+    case "evm":
+      return [k, BigInt(p.chainId), BigInt(p.target), BigInt(p.selector ?? 0), p.anyFunction ? 1n : 0n, ...u256(p.maxValue ?? 0), ...encodeConditions(p.conditions)];
+    case "typed":
+      return [k, BigInt(p.chainId), ...u256(p.domainSeparator), ...u256(p.typeHash), ...encodeConditions(p.conditions)];
+    case "personal":
+      return [k, BigInt(p.chainId), ...u256(p.messageHash ?? 0)];
+    case "solana":
+      return [k, chainFelt(p.cluster), ...u256(p.program), ...byteArray(p.dataPrefix ?? "0x"), ...u256(p.selfKey ?? 0), ...encodeConditions(p.conditions)];
+    case "bitcoin":
+      return [k, chainFelt(p.network), ...u256(p.selfPubkeyHash), ...span(p.recipients ?? [], (r) => u256(r)), BigInt(p.maxAmount), BigInt(p.maxFee), BigInt(p.price ?? 0)];
+    default:
+      throw new Error(`unknown permission kind ${kind}`);
+  }
+}
 
 export const permissionLeaf = (p) => poseidon([PERMISSION_TAG, ...encodePermission(p)]);
 
@@ -169,8 +203,8 @@ export function authorizeCalldata({ chainId, gate, agentId, tx, policy, budget, 
 // `inner = H(INNER, role key, policy commitment, wallet secret, role secret, epoch)`. A request
 // opens its leaf inside the proof; what is published names no vault and no role.
 
-export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V3");
-export const ENTRY_LEN = 7;
+export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V4");
+export const ENTRY_LEN = 8;
 export const ROLE_TREE_DEPTH = 20;
 export const LEAF_TAG = tag("EUTHYNA_ROLE_LEAF_V1");
 export const INNER_TAG = tag("EUTHYNA_ROLE_INNER_V1");
@@ -275,25 +309,30 @@ export function newRole({ gate, vault, roleKey, policy, walletSecret, roleSecret
 }
 
 /** A role request, signed by the role's key (agent or employee); sent to the bundler only.
- *  `role`: from `newRole`, with its leaf `index`; `tree`: the current `RoleTree`. */
-export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, note, newSalt, stateBlocks = [], permission }) {
-  const payloadHash = ethSigningHash(tx);
+ *  `role`: from `newRole`, with its leaf `index`; `tree`: the current `RoleTree`. `payload`: see
+ *  `role_payloads.mjs` (`tx` alone: an EVM transaction). `permission`: one witness, or a list (one
+ *  per Solana instruction). */
+export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, payload, note, newSalt, stateBlocks = [], permission }) {
+  const p = payload ?? { evm: tx };
+  const { targets, digest } = payloadTargets(p);
   const leaf = roleLeaf(role.vault, roleInner({ ...role, policyCommitment: policyCommitment(role.policy) }));
-  const sig = ec.starkCurve.sign(`0x${roleRequestHash({ chainId, gate, leaf, payloadHash }).toString(16)}`, role.roleKey);
+  const sig = ec.starkCurve.sign(`0x${roleRequestHash({ chainId, gate, leaf, payloadHash: digest }).toString(16)}`, role.roleKey);
   const path = siblings ?? tree.siblings(index);
+  const permissions = permission === undefined ? [] : Array.isArray(permission) ? permission : [permission];
   return {
     opening: { vault: role.vault, publicKey: role.publicKey, walletSecret: role.walletSecret, roleSecret: role.roleSecret, epoch: role.epoch, index: BigInt(index), siblings: path },
     leaf, root: merkleRoot(leaf, index, path),
-    tx, policy: role.policy, permission, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s, payloadHash,
+    payload: p, tx: p.evm, targets, policy: role.policy, permission: permissions[0], permissions, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s,
+    payloadHash: targets[0].hash, digest,
   };
 }
 
 const encodeRoleRequest = (q) => [
   q.opening.vault, q.opening.publicKey, q.opening.walletSecret, q.opening.roleSecret, q.opening.epoch, q.opening.index,
   ...span(q.opening.siblings),
-  ...encodeTx(q.tx),
+  ...encodePayload(q.payload ?? { evm: q.tx }),
   ...encodePolicy(q.policy),
-  ...span(q.permission ? [q.permission] : [], encodePermissionWitness),
+  ...span(q.permissions ?? (q.permission ? [q.permission] : []), encodePermissionWitness),
   BigInt(q.note?.windowStart ?? 0n), ...u256(q.note?.spent ?? 0n), BigInt(q.note?.salt ?? 0n), BigInt(q.newSalt ?? 0n),
   ...span(q.stateBlocks, (b) => u256(b)),
   BigInt(q.r),
@@ -305,31 +344,33 @@ export const DUMMY_HASH_TAG = tag("EUTHYNA_DUMMY_HASH_V1");
 export const DUMMY_NF_TAG = tag("EUTHYNA_DUMMY_NF_V1");
 export const DUMMY_NOTE_TAG = tag("EUTHYNA_DUMMY_NOTE_V1");
 
-/** The entry a padding request `{ seed, root, chainId }` publishes (`dummy_entry` in Cairo). */
-export function dummyEntry({ seed, root, chainId }) {
+/** The entry a padding request `{ seed, root, domain, chain }` publishes (`dummy_entry` in Cairo). */
+export function dummyEntry({ seed, root, domain = 0n, chain, chainId }) {
   const h = (t, ...x) => poseidon([t, BigInt(seed), ...x]);
+  const c = BigInt(chain ?? chainId);
   return {
-    root: BigInt(root), path: h(DUMMY_PATH_TAG), chainId: BigInt(chainId),
+    root: BigInt(root), path: h(DUMMY_PATH_TAG), domain: BigInt(domain), chain: c, chainId: c,
     payloadHash: ((h(DUMMY_HASH_TAG, 1n) & MASK128) << 128n) | (h(DUMMY_HASH_TAG) & MASK128),
     budgetNullifier: h(DUMMY_NF_TAG), newBudgetNote: h(DUMMY_NOTE_TAG),
   };
 }
 
 /** Calldata of the virtual `__execute__`: one call to `authorize_batch(requests, dummies, layout)`;
- *  `layout[i]`: entry i is the next dummy (true) or the next request. Default: requests only. */
+ *  `layout[i]`: entry i is the next dummy (true) or the next request's entries. Default: requests
+ *  only. */
 export function authorizeBatchExecuteCalldata(gate, requests, { dummies = [], layout } = {}) {
   const order = layout ?? requests.map(() => false);
   if (order.length !== requests.length + dummies.length) throw new Error("bad layout");
   const calldata = [
     BigInt(requests.length), ...requests.flatMap(encodeRoleRequest),
-    BigInt(dummies.length), ...dummies.flatMap((d) => [BigInt(d.seed), BigInt(d.root), BigInt(d.chainId)]),
+    BigInt(dummies.length), ...dummies.flatMap((d) => [BigInt(d.seed), BigInt(d.root), BigInt(d.domain ?? 0n), BigInt(d.chain ?? d.chainId)]),
     BigInt(order.length), ...order.map((x) => (x ? 1n : 0n)),
   ];
   return [1n, BigInt(gate), AUTHORIZE_BATCH_SELECTOR, BigInt(calldata.length), ...calldata];
 }
 
 /** Entries of a batch L2->L1 message payload [class_hash, TAG, n, ENTRY_LEN felts per entry]:
- *  root, wallet path, chain, hash, budget nullifier, new budget note. */
+ *  root, wallet path, curve, chain, hash, budget nullifier, new budget note. */
 export function decodeBatchMessage(payload) {
   const felts = payload.map(BigInt);
   if (felts[1] !== BATCH_TAG) throw new Error("not a batch message");
@@ -337,8 +378,8 @@ export function decodeBatchMessage(payload) {
   if (felts.length !== 3 + ENTRY_LEN * n) throw new Error("malformed batch message");
   const entries = [];
   for (let i = 0; i < n; i++) {
-    const [root, path, chainId, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
-    entries.push({ root, path, chainId, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
+    const [root, path, domain, chain, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
+    entries.push({ root, path, domain, chain, chainId: chain, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
   }
   return entries;
 }
@@ -346,5 +387,5 @@ export function decodeBatchMessage(payload) {
 /** Calldata of `publish_batch(Span<BatchEntry>)`. */
 export const publishBatchCalldata = (entries) => [
   BigInt(entries.length),
-  ...entries.flatMap((e) => [e.root, e.path, BigInt(e.chainId), ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
+  ...entries.flatMap((e) => [e.root, e.path, BigInt(e.domain ?? 0n), BigInt(e.chain ?? e.chainId), ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
 ];

@@ -18,6 +18,16 @@ import * as g from "../gate.mjs";
 
 const ERC20_TRANSFER = "a9059cbb";
 
+function inTree({ permission, index, siblings }, policy) {
+  let node = g.permissionLeaf(permission);
+  let position = BigInt(index);
+  for (const sibling of siblings) {
+    node = position % 2n === 0n ? g.hashPair(node, sibling) : g.hashPair(sibling, node);
+    position /= 2n;
+  }
+  return siblings.length === Number(policy.permissionsDepth ?? 0) && node === BigInt(policy.permissionsRoot ?? 0);
+}
+
 /** Off-chain mirror of the gate's per-request checks. `rootKnown`: whether the gate knows the root
  *  the request's leaf opens to (a role revoked, updated or never inserted opens to none). */
 export function precheck(request, rootKnown, now) {
@@ -26,6 +36,14 @@ export function precheck(request, rootKnown, now) {
   const root = g.merkleRoot(g.roleLeaf(opening.vault, inner), opening.index, opening.siblings);
   if (root !== BigInt(request.root) || !rootKnown) return "unknown role";
   if (BigInt(now) > BigInt(policy.expiresAt)) return "role expired";
+  if (request.payload && !request.payload.evm) {
+    // Typed data, messages, Solana, Bitcoin: each needs permissions of the role's tree (the proof
+    // checks them; here only that they are in the tree).
+    const ws = request.permissions ?? [];
+    if (!ws.length) return "permission required";
+    for (const w of ws) if (!inTree(w, policy)) return "permission not in the role";
+    return null;
+  }
   if (!policy.chainIds.map(Number).includes(Number(tx.chainId))) return "chain not allowed";
   if (BigInt(tx.value) > BigInt(policy.maxValue)) return "value over limit";
   if (BigInt(tx.gas) * BigInt(tx.maxFeePerGas) > BigInt(policy.maxGasCost)) return "gas over limit";
@@ -33,14 +51,8 @@ export function precheck(request, rootKnown, now) {
   if (request.permission) {
     // The permission it opens: in the role's tree, for this chain, target and function (the
     // conditions are evaluated by the proof).
-    const { permission, index, siblings } = request.permission;
-    let node = g.permissionLeaf(permission);
-    let position = BigInt(index);
-    for (const sibling of siblings) {
-      node = position % 2n === 0n ? g.hashPair(node, sibling) : g.hashPair(sibling, node);
-      position /= 2n;
-    }
-    if (siblings.length !== Number(policy.permissionsDepth ?? 0) || node !== BigInt(policy.permissionsRoot ?? 0)) return "permission not in the role";
+    const { permission } = request.permission;
+    if (!inTree(request.permission, policy)) return "permission not in the role";
     if (Number(permission.chainId) !== Number(tx.chainId) || BigInt(permission.target) !== to) return "function not allowed";
     if (BigInt(tx.value) > BigInt(permission.maxValue ?? 0)) return "value over limit";
     if (!permission.anyFunction && !String(tx.data ?? "0x").replace(/^0x/, "").startsWith(Number(permission.selector).toString(16).padStart(8, "0"))) return "function not allowed";
@@ -135,10 +147,14 @@ export class Bundler {
       if (!items.length && !padding) return;
       const roots = items.map((i) => BigInt(i.request.root));
       if (!roots.length) roots.push(BigInt(await this.starknet.currentRoot()));
-      const chains = this.dummyChains.length ? this.dummyChains : items.map((i) => i.request.tx.chainId);
-      const dummies = Array.from({ length: padding }, () => ({
-        seed: this.random.felt(), root: roots[this.random.int(roots.length)], chainId: BigInt(chains[this.random.int(chains.length)] ?? 8453),
-      }));
+      // Dummies pretend to sign on the curves and chains of the batch (or the configured ones).
+      const targets = this.dummyChains.length
+        ? this.dummyChains.map((c) => (typeof c === "object" ? c : { domain: 0n, chain: BigInt(c) }))
+        : items.flatMap((i) => i.request.targets ?? [{ domain: 0n, chain: BigInt(i.request.tx.chainId) }]);
+      const dummies = Array.from({ length: padding }, () => {
+        const t = targets[this.random.int(targets.length)] ?? { domain: 0n, chain: 8453n };
+        return { seed: this.random.felt(), root: roots[this.random.int(roots.length)], domain: BigInt(t.domain), chain: BigInt(t.chain) };
+      });
       const layout = randomLayout(items.length + padding, padding, this.random.int);
       const virtualTx = {
         type: "INVOKE", version: "0x3", sender_address: num.toHex(this.gate),
@@ -161,9 +177,19 @@ export class Bundler {
       const published = await this.starknet.publish(g.publishBatchCalldata(entries), { proof, proofFacts });
       this.stats.push({ size: items.length, provingMs, transactionHash: published.transactionHash, receipt: published.receipt });
       this.log(`batch of ${items.length} (+${padding} dummies) published ${published.transactionHash} (proof ${(provingMs / 1000).toFixed(0)} s)`);
-      const real = entries.filter((_, k) => !layout[k]);
-      items.forEach((item, k) => item.resolve({ ...real[k], provedAt, transactionHash: published.transactionHash }));
-      const padded = entries.filter((_, k) => layout[k]);
+      // `layout` places each request's entries (several for a Bitcoin transaction) as one block.
+      const real = [];
+      const padded = [];
+      let at = 0;
+      for (let k = 0, r = 0; k < layout.length; k++) {
+        if (layout[k]) padded.push(entries[at++]);
+        else {
+          const n = items[r++].request.targets?.length ?? 1;
+          real.push(entries.slice(at, at + n));
+          at += n;
+        }
+      }
+      items.forEach((item, k) => item.resolve({ ...real[k][0], entries: real[k], provedAt, transactionHash: published.transactionHash }));
       if (padded.length) this.onDummies(padded.map((e) => ({ ...e, transactionHash: published.transactionHash })));
     } catch (e) {
       // Only a proving failure points at a bad request; a publication failure (expired proof,

@@ -374,7 +374,9 @@ fn test_js_shielded_encoders_match_cairo() {
 fn test_js_dummy_entry_matches_cairo() {
     // client/gate.mjs dummyEntry({ seed: "pad-1", root: 5, chainId: 8453 })
     let e = euthyna_starknet::shared_gate::dummy_entry(
-        @euthyna_starknet::shared_gate::DummyRequest { seed: 'pad-1', root: 5, chain_id: 8453 },
+        @euthyna_starknet::shared_gate::DummyRequest {
+            seed: 'pad-1', root: 5, domain: 0, chain: 8453,
+        },
     );
     assert_eq!(e.path_id, 0x7b66537c14cc50c2425897ab3e5c747156a7b671d48114bc20743ce95631fa7);
     assert_eq!(e.payload_hash, 0xa5962188069d15a331a26338463b3e901b80cfca09147200c9219eca9b00cc67);
