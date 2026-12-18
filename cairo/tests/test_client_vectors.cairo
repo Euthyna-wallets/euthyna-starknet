@@ -12,6 +12,7 @@ use euthyna_starknet::role_gate::{
 };
 use euthyna_starknet::role_tree::{role_inner, role_leaf, wallet_path};
 use euthyna_starknet::shared_gate::{role_note_commitment, role_note_nullifier, role_request_hash};
+use euthyna_starknet::shielded_vaults as sh;
 use euthyna_starknet::vault::{
     APPROVAL_TAG, Action, OWNER_ETHEREUM, Owner, action_hash, eth_personal_sign_hash,
 };
@@ -249,7 +250,7 @@ fn root_of(leaves: Span<felt252>) -> felt252 {
 #[test]
 fn test_js_wallets_and_role_tree_match_cairo() {
     assert_eq!(
-        wallet_path(0x1234.try_into().unwrap(), 'evm/ops', 0, 8453),
+        wallet_path(0x1234, 'evm/ops', 0, 8453),
         0x7c9ca654b7269ce845d0c9e9a4e4529fb3afe3b2b6baf599a520a20a9cdea08,
     );
     assert_eq!(
@@ -259,8 +260,7 @@ fn test_js_wallets_and_role_tree_match_cairo() {
     let inner = role_inner(0x11, 0x22, 0x33, 0x44, 1);
     assert_eq!(inner, 0x6828e9ef2680f78f0ea369e6507e525332e97f7719efa2538804abc66cd1d18);
     assert_eq!(
-        role_leaf(0x1234.try_into().unwrap(), inner),
-        0x23f130cc1302c541059dc7834a287140f1a95c300c813bd37ba77f7486f4042,
+        role_leaf(0x1234, inner), 0x23f130cc1302c541059dc7834a287140f1a95c300c813bd37ba77f7486f4042,
     );
     assert_eq!(
         root_of(array![0xaa, 0xbb, 0xcc].span()),
@@ -287,5 +287,82 @@ fn test_js_wallets_and_role_tree_match_cairo() {
             0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7,
         ),
         0x585e4769b3190aa3a24ccfbf69d28e2a2077a1b7644280138da3575662cf229,
+    );
+}
+
+/// Values from `node client/scripts/vault_vectors.mjs` (client/shielded.mjs).
+#[test]
+fn test_js_shielded_encoders_match_cairo() {
+    let owners = array![
+        Owner { kind: OWNER_ETHEREUM, id: 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A },
+        Owner { kind: 2, id: 0x55 },
+    ]
+        .span();
+    let config = sh::VaultConfig {
+        owners,
+        threshold: 1,
+        guardians: array![Owner { kind: 0, id: 0x66 }].span(),
+        guardian_threshold: 1,
+        admin_delay: 172800,
+        recovery_delay: 604800,
+    };
+    let state = sh::VaultState {
+        id_seed: 0x5eed,
+        config,
+        nonce: 3,
+        pending_kind: 1,
+        pending_hash: 0x77,
+        pending_after: 1800000000,
+        salt: 0x88,
+    };
+    assert_eq!(
+        sh::state_commitment(@state),
+        0x36dd1affc1fc027ead9fcd184805ec48daf12799157fcfaebca08369e30931
+    );
+    assert_eq!(
+        sh::state_nullifier(0x5eed, 3),
+        0x747ffe144614233b64d91da418965de82eae19e60a8f603dd75d8dbb0fab179
+    );
+    assert_eq!(
+        sh::vault_id(0x5eed), 0x1f74f3111267bf747098f847e41a8cf76ceed48a8d723e7d857ddce3c2f0743
+    );
+    assert_eq!(
+        sh::config_hash(@config), 0x79100d047ebb1e43195bccde89fb345d182075482ac7cd2d7559b3de94b141c
+    );
+    assert_eq!(
+        sh::recovery_hash(owners, 1),
+        0xedb37bbe998216b78a7d7ba95300a1a557e012809a2f75a47b0adb118ecc26
+    );
+    let mut payload: ByteArray = Default::default();
+    payload.append_word(0x7e621e2084d8ba6d19adda0aefc5c135, 16);
+    payload.append_word(0xbf7e5e69d386dd2d24dc2de9322588b7, 16);
+    let actions = array![
+        sh::ShieldedAction::SignForeign((0x11, 0, 8453, payload)),
+        sh::ShieldedAction::RegisterRole((0x22, 0x33, 0x44)),
+        sh::ShieldedAction::SetRole((5, 0x44, 0, 0)), sh::ShieldedAction::ProposeConfig(config),
+        sh::ShieldedAction::ProposeRecovery((owners, 1)), sh::ShieldedAction::CancelPending,
+        sh::ShieldedAction::ApplyPending(config),
+    ];
+    let expected = array![
+        0x324a4c80cd1ef253682774e5f0759debb2bddf921a082e65935703b73b750d5,
+        0x7018c7ce041fdc6d82ba122598bba7e6789c07ca3709cbf97c084afaba9ea59,
+        0x51f90af95ed8a04c0609e29f9a120ddb4bf1f67da59864c91ca1b7703623996,
+        0x32dbd870a9867765370c8270b7af03083afd9336c2f0d979462eb65a2e482c2,
+        0x6ebfeafbf4f79abb84439b6eb45c09394e34002a7c040baca8da46d262225fb,
+        0x54cc3b7c0ba849623da8f063f4daa76f632e3c10d3b64a27b9240dcb8d936ce,
+        0xf8a4ba546f50955cd9aff1ebd6c573731cc7b52d27560ef878d44072d5fcf5
+    ];
+    let mut i = 0;
+    while i != 7 {
+        assert_eq!(sh::action_hash(actions.at(i)), *expected.at(i));
+        i += 1;
+    }
+    assert_eq!(
+        sh::approval_digest('SN_SEPOLIA', 0x1234.try_into().unwrap(), 0x99, 0xaa),
+        0x73722b5ec69b9010e2fb88a52b024286ef5c4fce24407d9d19e2a0c9faba52c,
+    );
+    assert_eq!(
+        sh::leaf_owner_tag(0x5eed, 0x44),
+        0x2b114a50fb34d1f3406edb8849c962d53e0ad2f1ef6eb5022f5eeed751892b7
     );
 }

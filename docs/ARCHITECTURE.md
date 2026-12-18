@@ -95,6 +95,46 @@ sequenceDiagram
   O1->>E: broadcast
 ```
 
+## 0b. Shielded vaults: the multisig as a commitment (`ShieldedVaults`)
+
+The public `EuthynaVault` shows its owners, threshold, guardians and every approval. A shielded
+vault shows none of them: its state (owners, threshold, guardians, delays, a pending change, a
+nonce) is kept by its owners, and only `state_commitment(state)` is on chain.
+
+```mermaid
+sequenceDiagram
+  participant O as Owners (any 2 of 3)
+  participant B as Bundler + prover (Euthyna)
+  participant S as ShieldedVaults (Starknet)
+  participant HB as VaultHub / SharedGate
+  O->>O: sign approval_digest(state commitment, action)
+  O->>B: state, action, approvals, encrypted next state
+  B->>S: __execute__ (virtual): state known and unspent, threshold, action
+  S-->>B: L2->L1 message [nullifier, new commitment, effect] per action
+  B->>S: publish_batch(entries, blobs) + proof
+  S->>HB: effect: SignRequested(wallet path, curve, H) / role leaf inserted or replaced
+```
+
+- **Id**: `vault_id = H(ID_TAG, id seed)`, a hash, so it cannot be chosen to equal another vault's
+  address or id. It names the vault's wallets (`wallet_path(vault_id, secret, curve, chain)`) and
+  its role leaves (`role_leaf(vault_id, inner)`), always inside hashes.
+- **Approvals**: owners sign `approval_digest(chain, contract, state commitment, action hash)`
+  (Starknet accounts, Ethereum keys, passkeys, as in `EuthynaVault`). The signatures are only in
+  the proof's witness. An approval is valid for one state and one action.
+- **Actions**: `SignForeign` (a wallet of the vault), `RegisterRole` / `SetRole` (role leaves in the
+  shared gate; a leaf's owner tag `H(vault_id, salt)` is required to change it), `ProposeConfig`
+  (owners; applied after `admin_delay`), `ProposeRecovery` (guardians; new owners and threshold
+  after `recovery_delay`), `CancelPending` (owners), `ApplyPending` (anyone holding the state,
+  after the delay).
+- **Public per action**: a nullifier `H(id seed, nonce)`, a new commitment, the effect (wallet path
+  and hash, or a role leaf, a budget note and an owner tag) and an encrypted blob for the owners.
+  The attacker test `test_two_owners_sign_and_nothing_public_names_the_vault` checks the proven
+  message, the calldata and the events for owners, seed, id, wallet secret, state and config.
+- **Ordering**: an action spends the state it opens; a batch can chain actions of one vault.
+- **Kept by the owners**: the state. Losing every copy loses the vault: each publication carries
+  the next state, encrypted to the owners by the client (the console's job).
+- **Seen by the prover**: everything, while proving (Euthyna runs it today).
+
 ## 1. Hidden roles, unlinkable payments (`SharedGate`)
 
 ```mermaid

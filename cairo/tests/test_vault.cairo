@@ -99,7 +99,7 @@ fn setup() -> Setup {
         .deploy(
             @array![
                 (*vault_class.class_hash).into(),
-                (*declare("SharedGate").unwrap().contract_class().class_hash).into(), 450, 0,
+                (*declare("SharedGate").unwrap().contract_class().class_hash).into(), 0, 450, 0,
             ],
         )
         .unwrap();
@@ -208,7 +208,7 @@ fn hash_bytes(value: u256) -> ByteArray {
 }
 
 fn evm_wallet(vault: ContractAddress) -> felt252 {
-    wallet_path(vault, EVM_WALLET, DOMAIN_SECP256K1, BASE)
+    wallet_path(vault.into(), EVM_WALLET, DOMAIN_SECP256K1, BASE)
 }
 
 fn sign_action(hash: u256) -> Action {
@@ -286,7 +286,9 @@ fn test_solana_message_is_bound_by_its_keccak() {
                     s.hub,
                     VaultHub::Event::SignRequested(
                         VaultHub::SignRequested {
-                            path_id: wallet_path(s.vault, 'sol/ops', DOMAIN_ED25519, 'solana'),
+                            path_id: wallet_path(
+                                s.vault.into(), 'sol/ops', DOMAIN_ED25519, 'solana'
+                            ),
                             domain: DOMAIN_ED25519,
                             payload_hash: euthyna_starknet::eth_tx::keccak_be(@message),
                         },
@@ -397,9 +399,9 @@ fn test_one_secret_gives_one_wallet_per_chain_and_curve() {
     let solana = sign_on(EVM_WALLET, DOMAIN_ED25519, 'solana', message);
     let id = approved(s, @solana);
     vault_d(s).execute(id, solana);
-    let on_base = wallet_path(s.vault, EVM_WALLET, DOMAIN_SECP256K1, BASE);
-    let on_bitcoin = wallet_path(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 'bitcoin');
-    let on_solana = wallet_path(s.vault, EVM_WALLET, DOMAIN_ED25519, 'solana');
+    let on_base = wallet_path(s.vault.into(), EVM_WALLET, DOMAIN_SECP256K1, BASE);
+    let on_bitcoin = wallet_path(s.vault.into(), EVM_WALLET, DOMAIN_SECP256K1, 'bitcoin');
+    let on_solana = wallet_path(s.vault.into(), EVM_WALLET, DOMAIN_ED25519, 'solana');
     assert_ne!(on_base, on_bitcoin);
     assert_ne!(on_base, on_solana);
     assert_ne!(on_bitcoin, on_solana);
@@ -687,7 +689,7 @@ fn test_agent_of_the_vault_gate_gets_a_vault_wallet_signature() {
                         VaultHub::SignRequested {
                             // The agent's wallet on this chain.
                             path_id: wallet_path(
-                                s.vault, EVM_WALLET, DOMAIN_SECP256K1, chain_id.into(),
+                                s.vault.into(), EVM_WALLET, DOMAIN_SECP256K1, chain_id.into(),
                             ),
                             domain: DOMAIN_SECP256K1,
                             payload_hash,

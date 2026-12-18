@@ -196,8 +196,8 @@ fn setup() -> Setup {
         .contract_class()
         .deploy(
             @array![
-                (*vault_class.class_hash).into(), (*gate_class.class_hash).into(), VALIDITY.into(),
-                0,
+                (*vault_class.class_hash).into(), (*gate_class.class_hash).into(), 0,
+                VALIDITY.into(), 0,
             ],
         )
         .unwrap();
@@ -233,7 +233,7 @@ fn opening(s: Setup, role: Role) -> RoleOpening {
         level += 1;
     }
     RoleOpening {
-        vault: role.vault,
+        vault: role.vault.into(),
         public_key: role.key.public_key,
         wallet_secret: role.wallet_secret,
         role_secret: role.role_secret,
@@ -246,7 +246,7 @@ fn opening(s: Setup, role: Role) -> RoleOpening {
 fn request(
     s: Setup, role: Role, tx: Eip1559Tx, note: BudgetNote, new_salt: felt252,
 ) -> RoleRequest {
-    let leaf = role_leaf(role.vault, inner_of(role));
+    let leaf = role_leaf(role.vault.into(), inner_of(role));
     let hash = role_request_hash(starknet::get_tx_info().chain_id, s.gate, leaf, signing_hash(@tx));
     let (r, sig_s) = role.key.sign(hash).unwrap();
     RoleRequest {
@@ -345,7 +345,7 @@ fn attach_proof(s: Setup, msg: felt252) {
 }
 
 fn wallet_of(role: Role, chain: u64) -> felt252 {
-    wallet_path(role.vault, role.wallet_secret, 0, chain.into())
+    wallet_path(role.vault.into(), role.wallet_secret, 0, chain.into())
 }
 
 fn three_requests(s: Setup) -> (Array<RoleRequest>, Array<u256>) {
@@ -429,7 +429,7 @@ fn test_nothing_published_names_a_vault_or_a_role() {
         assert!(!contains(public, role.wallet_secret));
         assert!(!contains(public, role.role_secret));
         assert!(!contains(public, inner_of(role)));
-        assert!(!contains(public, role_leaf(role.vault, inner_of(role))));
+        assert!(!contains(public, role_leaf(role.vault.into(), inner_of(role))));
         assert!(!contains(public, gate_policy_commitment(@policy(role.policy_salt))));
     }
 }
@@ -522,7 +522,7 @@ fn test_forged_signature_policy_or_wallet_fails() {
     let mut other_vault = request(
         s, s.r3, transfer(1, supplier(), 5 * USDC), first_note(s.r3), 'n3',
     );
-    other_vault.role.vault = s.vault_a;
+    other_vault.role.vault = s.vault_a.into();
     assert_eq!(virtual_error(s, array![other_vault]), 'STALE_ROOT');
 }
 
@@ -663,7 +663,9 @@ fn test_a_vault_cannot_reach_another_vaults_wallet() {
     register(s, thief);
     let tx = transfer(1, supplier(), 5 * USDC);
     let (msg, entries) = prove(s, array![request(s, thief, tx.clone(), first_note(thief), 'n1')]);
-    assert_eq!(*entries[0].path_id, wallet_path(s.vault_b, s.r1.wallet_secret, 0, BASE.into()));
+    assert_eq!(
+        *entries[0].path_id, wallet_path(s.vault_b.into(), s.r1.wallet_secret, 0, BASE.into())
+    );
     assert_ne!(*entries[0].path_id, wallet_of(s.r1, BASE));
     attach_proof(s, msg);
     gate_d(s).publish_batch(entries);
@@ -677,10 +679,10 @@ fn test_the_tree_matches_its_leaves() {
     let gate = gate_d(s);
     assert_eq!(gate.get_next_index(), 3);
     assert_eq!(gate.get_leaf_vault(2), s.vault_b);
-    assert_eq!(gate.get_node(0, 0), role_leaf(s.vault_a, inner_of(s.r1)));
+    assert_eq!(gate.get_node(0, 0), role_leaf(s.vault_a.into(), inner_of(s.r1)));
     let opening = opening(s, s.r3);
     let root = euthyna_starknet::role_tree::merkle_root(
-        role_leaf(s.vault_b, inner_of(s.r3)), 2, opening.siblings,
+        role_leaf(s.vault_b.into(), inner_of(s.r3)), 2, opening.siblings,
     );
     assert_eq!(root, gate.get_root());
     assert!(gate.is_known_root(root));
