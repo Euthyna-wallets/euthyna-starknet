@@ -62,11 +62,13 @@ export const ONE_CLICK = "https://1click.chaindefuser.com/v0";
 
 /** NEAR Intents (1Click) quote that pays `amount` of `destinationAsset` to `recipient` from a
  *  deposit of `originAsset`. `dry: false` returns the deposit address to send to. */
-export async function fundingQuote({ originAsset, destinationAsset, amount, recipient, refundTo, dry = true, minutes = 30, fetch = globalThis.fetch, jwt }) {
+/** `confidentiality`: "public" (default), or "basic" / "advanced" (NEAR Intents' confidential
+ *  intents; need a 1Click account, `jwt`). */
+export async function fundingQuote({ originAsset, destinationAsset, amount, recipient, refundTo, dry = true, minutes = 30, fetch = globalThis.fetch, jwt, confidentiality = jwt ? "advanced" : "public" }) {
   const body = {
     dry, swapType: "EXACT_OUTPUT", slippageTolerance: 100, originAsset, depositType: "ORIGIN_CHAIN",
     destinationAsset, amount: String(amount), refundTo, refundType: "ORIGIN_CHAIN", recipient,
-    recipientType: "DESTINATION_CHAIN", deadline: new Date(Date.now() + minutes * 60_000).toISOString(),
+    recipientType: "DESTINATION_CHAIN", deadline: new Date(Date.now() + minutes * 60_000).toISOString(), confidentiality,
   };
   const res = await fetch(`${ONE_CLICK}/quote`, { method: "POST", headers: { "content-type": "application/json", ...(jwt ? { authorization: `Bearer ${jwt}` } : {}) }, body: JSON.stringify(body) });
   const json = await res.json();

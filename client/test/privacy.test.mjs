@@ -58,7 +58,10 @@ test("funding quote: request shape (mocked 1Click)", async () => {
   assert.equal(sent.url, `${pv.ONE_CLICK}/quote`);
   assert.equal(sent.body.swapType, "EXACT_OUTPUT");
   assert.equal(sent.body.recipientType, "DESTINATION_CHAIN");
+  assert.equal(sent.body.confidentiality, "public");
   assert.equal(q.amountOut, 2n * 10n ** 15n);
+  await pv.fundingQuote({ originAsset: "a", destinationAsset: "b", amount: 1n, recipient: "0x33", refundTo: "0x22", fetch, jwt: "token" });
+  assert.equal(sent.body.confidentiality, "advanced");
 });
 
 test("funding quote: live dry quote from NEAR Intents", { skip: !process.env.LIVE }, async () => {
@@ -68,4 +71,6 @@ test("funding quote: live dry quote from NEAR Intents", { skip: !process.env.LIV
   });
   assert.equal(q.amountOut, 2n * 10n ** 15n);
   assert.ok(q.amountIn > 0n);
+  // Confidential intents exist and need an account.
+  await assert.rejects(pv.fundingQuote({ originAsset: "nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near", destinationAsset: "nep141:base.omft.near", amount: 2n * 10n ** 15n, recipient: "0x3333333333333333333333333333333333333333", refundTo: "0x2222222222222222222222222222222222222222", confidentiality: "advanced" }), /401/);
 });

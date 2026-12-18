@@ -57,6 +57,9 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 - [ ] The proofs hide their inputs (zero knowledge), not only prove them.
 - [ ] Proving time on a larger machine (221 s on 2 vCPU today).
 - [ ] NEAR Intents: can a deposit and a withdrawal be linked from `intents.near`'s public data?
+      Found (live, 2026-12-18): 1Click quotes are `"confidentiality": "public"` by default;
+      `"basic"` / `"advanced"` confidential intents exist and need a 1Click account (401
+      without). `fundingQuote` uses `advanced` when given a token. Needs a 1Click account to test.
 
 ### 1. No link between chains (S)
 
