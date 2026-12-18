@@ -57,6 +57,14 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   leaves, policy commitments, secrets, shielded owners, id and seed) searched in the calldata,
   proof facts and events of every publication: none found. Role registrations show the vault and
   the leaf, by design.
+- Payloads of every kind, live (`client/scripts/payloads_live.mjs`): one role with four permissions
+  (EIP-712 Permit, Solana devnet transfer, Bitcoin testnet spend, EIP-7702 authorization), one proof
+  each (13 to 17 s, 1.6 STRK each; a proof of all four needs more than the 24 GB free here), five
+  NEAR signatures: the Permit and the authorization recover to the role's Base Sepolia wallet, the
+  Solana signature verifies for its ed25519 wallet, both Bitcoin inputs are signed and the segwit
+  transaction assembled. Not broadcast: the Solana devnet faucet is closed to RPC requests (and the
+  blockhash expires in the ~60 s the loop takes: a durable nonce is needed), the Bitcoin inputs are
+  not real UTXOs (no testnet coins).
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 

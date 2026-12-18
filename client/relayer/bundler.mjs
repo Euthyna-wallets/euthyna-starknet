@@ -133,7 +133,8 @@ export class Bundler {
     this.timer = null;
     const batch = this.queue.splice(0, this.maxBatch);
     if (!batch.length) return Promise.resolve();
-    const run = this.run(batch);
+    // Batches are proved one after another: a prover holds one proof in memory at a time.
+    const run = (this.chain = (this.chain ?? Promise.resolve()).then(() => this.run(batch)));
     if (this.queue.length && !this.intervalMs) this.flush();
     return run;
   }
