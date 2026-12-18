@@ -64,6 +64,8 @@ pub struct RoleRequest {
     pub role: RoleOpening,
     pub tx: Eip1559Tx,
     pub policy: GatePolicy,
+    /// The permission this transaction uses, when it is not covered by the simple rules (0 or 1).
+    pub permission: Span<crate::conditions::PermissionWitness>,
     pub witness: BudgetWitness,
     pub state_blocks: Span<u256>,
     pub r: felt252,
@@ -186,7 +188,7 @@ pub mod SharedGate {
     use crate::fact_registry::{
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
-    use crate::gate_policy::{EthStateCondition, check_eth_tx, gate_policy_commitment};
+    use crate::gate_policy::{EthStateCondition, check_eth_tx_with, gate_policy_commitment};
     use crate::role_gate::next_budget_note;
     use crate::role_tree::{
         ROLE_TREE_DEPTH, hash_pair, merkle_root, role_inner, role_leaf, wallet_path, zero_node,
@@ -439,7 +441,9 @@ pub mod SharedGate {
                     errors::BAD_SIGNATURE,
                 );
                 // What and when: the transaction against the hidden policy.
-                let amount = check_eth_tx(request.policy, request.tx, now);
+                let amount = check_eth_tx_with(
+                    request.policy, request.tx, now, *request.permission,
+                );
                 self.check_conditions(*request.policy.conditions, *request.state_blocks, now);
                 // How much: the role's private budget note.
                 let (nullifier, new_note) = if *request.policy.budget.period == 0 {

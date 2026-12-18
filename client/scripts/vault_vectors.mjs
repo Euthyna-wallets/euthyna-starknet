@@ -38,3 +38,9 @@ for (const a of [
 ]) console.log("sh_action 0x"+sh.actionHash(a).toString(16));
 console.log("sh_digest 0x"+sh.approvalDigest({ chainId: s("SN_SEPOLIA"), contract: 0x1234n, commitment: 0x99n, actionHash: 0xaan }).toString(16));
 console.log("sh_tag 0x"+sh.leafOwnerTag(0x5eedn, 0x44n).toString(16));
+const perm = { chainId: 8453, target: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238n, selector: 0x095ea7b3, anyFunction: false, maxValue: 0n, conditions: [
+  { parent: 0, op: g.OP.AND }, { parent: 0, op: g.OP.EQ, param: 0, value: 0x2222222222222222222222222222222222222222n }, { parent: 0, op: g.OP.ALLOWANCE, param: 1, value: 6n },
+] };
+const anyFn = { chainId: 8453, target: 0x3333333333333333333333333333333333333333n, anyFunction: true, maxValue: 10n ** 15n };
+const ptree = g.permissionTree([perm, anyFn, perm]);
+console.log("perm_leaf 0x"+g.permissionLeaf(perm).toString(16), "perm_root 0x"+ptree.root.toString(16), "depth", ptree.depth);

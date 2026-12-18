@@ -71,11 +71,14 @@ fn test_js_encoders_match_cairo() {
             },
         ]
             .span(),
+        permissions_root: 0,
+        permissions_depth: 0,
+        self_address: 0.try_into().unwrap(),
         salt: 'secret-salt-123',
     };
     assert_eq!(
         gate_policy_commitment(@policy),
-        0x33bad2b3b92eb68b627ab20366b44e75fdd69fd1cbf84d8af7f336fdb92084b,
+        0x78804097eda09fb49fe98499e047fbdf58f8c1e1cb65386fcdf3c784efbe3c9,
     );
 
     let tx = Eip1559Tx {

@@ -120,8 +120,11 @@ public `EuthynaVault` stay public; organisations that want privacy use a shielde
 
 ### 5. Zodiac-level roles, and parity with the NEAR vault (L)
 
-- The OmniRoles condition tree (`omniroles-conditions`) in Cairo; permissions as a Merkle tree, so a
-  proof opens only the permission it uses.
+- [x] Zodiac-style permissions in Cairo (`conditions`): target, function, conditions on static
+      parameters (`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF`, `VALUE_LTE`, `ALLOWANCE` charged
+      to the rolling budget); permissions as a Merkle tree, so a request opens only the one it uses.
+- [ ] The rest of the OmniRoles condition tree: dynamic parameters (bytes, arrays, tuples:
+      `Matches`, `ArraySome`, `ArrayEvery`), `Bitmask`, `WithinRatio`, typed signatures.
 - Hidden roles for Solana (instruction parsing) and Bitcoin (sighash / PSBT).
 - Parity with v23: typed signatures (EIP-712, personal_sign, BIP-322), Hyperliquid, NEAR calls and
   tokens, the euro IBAN (`bank-signer` answers Starknet-attested orders), sponsored gas, agent quotas.
