@@ -10,6 +10,7 @@ import { hash } from "starknet";
 import { keccak256, recoverAddress, serializeTransaction } from "viem";
 import { buildSignPayload } from "../payload.mjs";
 import * as v from "../vault.mjs";
+import { isUniform } from "../privacy.mjs";
 
 const PROPOSED = BigInt(hash.getSelectorFromName("Proposed"));
 const SIGN_REQUESTED = BigInt(hash.getSelectorFromName("SignRequested"));
@@ -60,8 +61,10 @@ export class Relayer {
    * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallet(path, domain) -> { address } }
    * @param evm { broadcast(chainId, rawTx) -> txHash | null } (null: no RPC for that chain)
    */
-  constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {} }) {
-    Object.assign(this, { starknet, near, evm, hub: BigInt(hub), buildPayload, log });
+  /** `broadcastDelayMs()`: wait before each broadcast (phase 3: a random delay, so the time a
+   *  transaction appears does not point at the Starknet publication that authorized it). */
+  constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {}, broadcastDelayMs = () => 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), requireUniform = false }) {
+    Object.assign(this, { starknet, near, evm, hub: BigInt(hub), buildPayload, log, broadcastDelayMs, sleep, requireUniform });
     this.pending = new Map(); // requestKey -> { foreign, resolve }
     this.done = new Map(); // requestKey -> result
     this.cursor = null;
@@ -109,6 +112,7 @@ export class Relayer {
   checkForeign({ domain, payloadHash }, foreign) {
     if (BigInt(domain) === v.DOMAIN_SECP256K1) {
       if (!foreign?.evmTx) throw new Error("evmTx required for a secp256k1 request");
+      if (this.requireUniform && !isUniform(foreign.evmTx)) throw new Error("transaction parameters are not uniform (privacy.mjs uniformEvmTx)");
       if (evmTxHash(foreign.evmTx) !== BigInt(payloadHash)) throw new Error("evmTx does not match the approved hash");
     } else {
       if (!foreign?.solanaMessage) throw new Error("solanaMessage required for an ed25519 request");
@@ -120,11 +124,21 @@ export class Relayer {
    *  fulfills it when the hub emits the matching `SignRequested`. `path` is the role's wallet on
    *  the transaction's chain (`walletPath`). */
   expect({ path, domain = 0n, foreign }) {
+    if (this.requireUniform && BigInt(domain) === 0n && !isUniform(foreign.evmTx)) throw new Error("transaction parameters are not uniform (privacy.mjs uniformEvmTx)");
     const payloadHash = BigInt(domain) === 0n ? evmTxHash(foreign.evmTx) : v.requestPayloadHash(1, foreign.solanaMessage);
     const request = { path: BigInt(path), domain: BigInt(domain), payloadHash };
     const key = requestKey(request);
     this.pending.set(key, { ...request, foreign });
     return { key, payloadHash };
+  }
+
+  /** A padding entry of a batch (bundler `onDummies`): signed on NEAR like a payment, so NEAR
+   *  traffic does not tell dummies apart; never broadcast. */
+  expectDummy({ path, payloadHash }) {
+    const request = { path: BigInt(path), domain: 0n, payloadHash: BigInt(payloadHash), dummy: true };
+    const key = requestKey(request);
+    this.pending.set(key, request);
+    return { key };
   }
 
   /** One polling round over `SignRequested` events of the hub. */
@@ -157,6 +171,12 @@ export class Relayer {
     const isEvm = BigInt(request.domain) === v.DOMAIN_SECP256K1;
     const message = isEvm ? null : Buffer.from(request.foreign.solanaMessage).toString("hex");
     const sig = await this.near.sign(payload, message);
+    if (request.dummy) {
+      const result = { dummy: true };
+      this.done.set(key, result);
+      this.pending.delete(key);
+      return result;
+    }
     const { address: wallet } = await this.near.wallet(request.path, request.domain);
     let result;
     if (isEvm) {
@@ -165,6 +185,8 @@ export class Relayer {
       if (signer.toLowerCase() !== wallet.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallet}`);
       const tx = request.foreign.evmTx;
       const raw = serializeTransaction({ type: "eip1559", accessList: [], ...tx }, signature);
+      const delay = this.broadcastDelayMs();
+      if (delay > 0) await this.sleep(delay);
       // Broadcast failures (unfunded wallet, nonce...) do not lose the signature: it is returned.
       const broadcast = await this.evm.broadcast(tx.chainId, raw).catch((e) => ({ error: String(e.details ?? e.shortMessage ?? e.message).slice(0, 200) }));
       result = { chain: `eip155:${tx.chainId}`, wallet, signedTransaction: raw, broadcast };
@@ -177,3 +199,6 @@ export class Relayer {
     return result;
   }
 }
+
+/** A random delay in [minMs, maxMs] (crypto randomness): `new Relayer({ broadcastDelayMs: randomDelay(5e3, 600e3) })`. */
+export const randomDelay = (minMs, maxMs) => () => minMs + (crypto.getRandomValues(new Uint32Array(1))[0] % Math.max(maxMs - minMs + 1, 1));

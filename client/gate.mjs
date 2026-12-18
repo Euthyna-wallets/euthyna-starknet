@@ -300,9 +300,31 @@ const encodeRoleRequest = (q) => [
   BigInt(q.s),
 ];
 
-/** Calldata of the virtual `__execute__`: one call to `authorize_batch(Span<RoleRequest>)`. */
-export function authorizeBatchExecuteCalldata(gate, requests) {
-  const calldata = [BigInt(requests.length), ...requests.flatMap(encodeRoleRequest)];
+export const DUMMY_PATH_TAG = tag("EUTHYNA_DUMMY_PATH_V1");
+export const DUMMY_HASH_TAG = tag("EUTHYNA_DUMMY_HASH_V1");
+export const DUMMY_NF_TAG = tag("EUTHYNA_DUMMY_NF_V1");
+export const DUMMY_NOTE_TAG = tag("EUTHYNA_DUMMY_NOTE_V1");
+
+/** The entry a padding request `{ seed, root, chainId }` publishes (`dummy_entry` in Cairo). */
+export function dummyEntry({ seed, root, chainId }) {
+  const h = (t, ...x) => poseidon([t, BigInt(seed), ...x]);
+  return {
+    root: BigInt(root), path: h(DUMMY_PATH_TAG), chainId: BigInt(chainId),
+    payloadHash: ((h(DUMMY_HASH_TAG, 1n) & MASK128) << 128n) | (h(DUMMY_HASH_TAG) & MASK128),
+    budgetNullifier: h(DUMMY_NF_TAG), newBudgetNote: h(DUMMY_NOTE_TAG),
+  };
+}
+
+/** Calldata of the virtual `__execute__`: one call to `authorize_batch(requests, dummies, layout)`;
+ *  `layout[i]`: entry i is the next dummy (true) or the next request. Default: requests only. */
+export function authorizeBatchExecuteCalldata(gate, requests, { dummies = [], layout } = {}) {
+  const order = layout ?? requests.map(() => false);
+  if (order.length !== requests.length + dummies.length) throw new Error("bad layout");
+  const calldata = [
+    BigInt(requests.length), ...requests.flatMap(encodeRoleRequest),
+    BigInt(dummies.length), ...dummies.flatMap((d) => [BigInt(d.seed), BigInt(d.root), BigInt(d.chainId)]),
+    BigInt(order.length), ...order.map((x) => (x ? 1n : 0n)),
+  ];
   return [1n, BigInt(gate), AUTHORIZE_BATCH_SELECTOR, BigInt(calldata.length), ...calldata];
 }
 

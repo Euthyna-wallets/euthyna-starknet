@@ -134,6 +134,10 @@ if (cmd === "run") {
       const [known] = await provider.callContract({ contractAddress: b3.gate, entrypoint: "is_known_root", calldata: [num.toHex(root)] });
       return BigInt(known) === 1n;
     },
+    async currentRoot() {
+      const [root] = await provider.callContract({ contractAddress: b3.gate, entrypoint: "get_root", calldata: [] });
+      return BigInt(root);
+    },
     provingBlock: async () => (await provider.getBlockNumber()) - 5,
     blockTimestamp: async (block) => (await provider.getBlockWithTxHashes(block)).timestamp,
     async publish(calldata, { proof, proofFacts }) {

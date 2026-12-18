@@ -531,6 +531,9 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
     let mut spy = spy_messages_to_l1();
     let mut calldata = array![];
     array![role_request].span().serialize(ref calldata);
+    let no_dummies: Array<euthyna_starknet::shared_gate::DummyRequest> = array![];
+    no_dummies.span().serialize(ref calldata);
+    array![false].span().serialize(ref calldata);
     zero_fees(s.gate);
     IVirtualBatchAccountDispatcher { contract_address: s.gate }
         .__execute__(
@@ -554,8 +557,8 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
                     path_id: wallet,
                     chain_id: BASE,
                     payload_hash: signing_hash(@tx),
-                    budget_nullifier: 0,
-                    new_budget_note: 0,
+                    budget_nullifier: *payload[8],
+                    new_budget_note: *payload[9],
                 },
             ]
                 .span(),

@@ -2,7 +2,7 @@
 // splitting a failing batch so one bad request never blocks the others.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Bundler, precheck } from "../relayer/bundler.mjs";
+import { Bundler, precheck, randomLayout } from "../relayer/bundler.mjs";
 import * as g from "../gate.mjs";
 
 const GATE = 0x6a7en;
@@ -133,4 +133,74 @@ test("pre-check: a request opening a permission is checked against it", () => {
   assert.equal(precheck(q, true, 1_900_000_000), null);
   assert.equal(precheck({ ...q, tx: { ...call, data: `0xa9059cbb${data.slice(10)}` } }, true, 1_900_000_000), "function not allowed");
   assert.equal(precheck({ ...q, permission: { ...q.permission, permission: { ...approve, maxValue: 1n } } }, true, 1_900_000_000), "permission not in the role");
+});
+
+// ---------------------------------------------------------------- padding and fixed clock (phase 3)
+
+function paddedMocks() {
+  const m = mocks();
+  const batches = [];
+  m.prover.prove = async ({ virtualTx }) => {
+    const felts = virtualTx.calldata.map(BigInt);
+    // Tail: [nd, (seed, root, chain) * nd, L, layout * L]
+    const parse = (n) => {
+      if (felts[felts.length - 1 - n] !== BigInt(n) || !felts.slice(felts.length - n).every((x) => x <= 1n)) return null;
+      const layout = felts.slice(felts.length - n).map((x) => x === 1n);
+      const nd = layout.filter(Boolean).length;
+      const dStart = felts.length - n - 1 - 3 * nd;
+      return felts[dStart - 1] === BigInt(nd) ? { layout, nd, dStart } : null;
+    };
+    let found = null;
+    for (let n = Math.min(64, felts.length - 6); n >= 1 && !found; n--) found = parse(n);
+    const { layout, nd, dStart } = found;
+    const dummies = Array.from({ length: nd }, (_, k) => ({ seed: felts[dStart + 3 * k], root: felts[dStart + 3 * k + 1], chainId: felts[dStart + 3 * k + 2] }));
+    const nonces = [];
+    for (let i = 5; i < dStart; i++) if (felts[i] === 8453n && felts[i + 5] === BigInt(USDC)) nonces.push(Number(felts[i + 1]));
+    let r = 0;
+    let d = 0;
+    const entries = layout.map((isDummy) => {
+      if (isDummy) {
+        const e = g.dummyEntry(dummies[d++]);
+        return [e.root, e.path, e.chainId, ...g.u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote];
+      }
+      const nonce = BigInt(nonces[r++]);
+      return [ROOT, nonce, 8453n, nonce, 0n, 1n, 1n];
+    });
+    batches.push({ layout, nonces });
+    return { proof: "p", proofFacts: [1n], messages: [{ payload: [0x1n, g.BATCH_TAG, BigInt(layout.length), ...entries.flat()] }] };
+  };
+  m.starknet.currentRoot = async () => ROOT;
+  return { ...m, batches };
+}
+
+test("padding: every batch has batchSize entries, dummies at random places, results map back", async () => {
+  const m = paddedMocks();
+  const dummies = [];
+  const bundler = new Bundler({ ...m, gate: GATE, windowMs: 20, batchSize: 8, onDummies: (d) => dummies.push(...d), now: () => 1_900_000_000 });
+  const results = await Promise.all([1, 2, 3].map((k) => bundler.submit(request(BigInt(k), tx(k)))));
+  assert.equal(m.batches.length, 1);
+  assert.equal(m.batches[0].layout.length, 8);
+  assert.equal(m.batches[0].layout.filter(Boolean).length, 5);
+  assert.deepEqual(results.map((x) => x.payloadHash), [1n, 2n, 3n]);
+  assert.equal(dummies.length, 5);
+  assert.ok(dummies.every((e) => e.chainId === 8453n && e.root === ROOT));
+});
+
+test("padding: layouts are uniformly random", () => {
+  const counts = Array(4).fill(0);
+  for (let i = 0; i < 4000; i++) counts[randomLayout(4, 1).indexOf(true)]++;
+  assert.ok(counts.every((c) => c > 850 && c < 1150), String(counts));
+});
+
+test("fixed clock: requests wait for the tick; an idle tick publishes dummies only", async () => {
+  const m = paddedMocks();
+  const bundler = new Bundler({ ...m, gate: GATE, intervalMs: 1_000_000, batchSize: 4, publishIdle: true, now: () => 1_900_000_000 });
+  const pending = bundler.submit(request(1n, tx(1)));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(m.batches.length, 0);
+  await bundler.tick();
+  assert.equal((await pending).payloadHash, 1n);
+  await bundler.tick();
+  assert.equal(m.batches.length, 2);
+  assert.deepEqual(m.batches[1].layout, [true, true, true, true]);
 });

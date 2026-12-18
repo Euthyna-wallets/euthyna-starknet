@@ -369,3 +369,19 @@ fn test_js_shielded_encoders_match_cairo() {
         0x2b114a50fb34d1f3406edb8849c962d53e0ad2f1ef6eb5022f5eeed751892b7
     );
 }
+
+#[test]
+fn test_js_dummy_entry_matches_cairo() {
+    // client/gate.mjs dummyEntry({ seed: "pad-1", root: 5, chainId: 8453 })
+    let e = euthyna_starknet::shared_gate::dummy_entry(
+        @euthyna_starknet::shared_gate::DummyRequest { seed: 'pad-1', root: 5, chain_id: 8453 },
+    );
+    assert_eq!(e.path_id, 0x7b66537c14cc50c2425897ab3e5c747156a7b671d48114bc20743ce95631fa7);
+    assert_eq!(e.payload_hash, 0xa5962188069d15a331a26338463b3e901b80cfca09147200c9219eca9b00cc67);
+    assert_eq!(
+        e.budget_nullifier, 0x358c124148c8368a5fe7a7f91304c3587c89194f857befa53f2ff43152e7f6e,
+    );
+    assert_eq!(
+        e.new_budget_note, 0x42a2a5666f9070f5ea054cec36ffbdb795740069af45e33f5939be282319a59,
+    );
+}

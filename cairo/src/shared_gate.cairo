@@ -29,6 +29,16 @@ pub const ENTRY_LEN: usize = 7;
 pub const ROLE_SIG_TAG: felt252 = 'EUTHYNA_ROLE_SIG_V2';
 pub const ROLE_NOTE_TAG: felt252 = 'EUTHYNA_ROLE_NOTE_V1';
 pub const ROLE_NF_TAG: felt252 = 'EUTHYNA_ROLE_NF_V1';
+/// Roles without a budget still publish a nullifier and a note (from these tags), so an entry does
+/// not tell whether its role has a budget.
+pub const NO_BUDGET_NF_TAG: felt252 = 'EUTHYNA_NO_BUDGET_NF_V1';
+pub const NO_BUDGET_NOTE_TAG: felt252 = 'EUTHYNA_NO_BUDGET_NOTE_V1';
+/// Dummy entries (padding): a path no wallet can have (no `wallet_path` preimage), a random-looking
+/// hash, nullifier and note, all from a seed the bundler keeps.
+pub const DUMMY_PATH_TAG: felt252 = 'EUTHYNA_DUMMY_PATH_V1';
+pub const DUMMY_HASH_TAG: felt252 = 'EUTHYNA_DUMMY_HASH_V1';
+pub const DUMMY_NF_TAG: felt252 = 'EUTHYNA_DUMMY_NF_V1';
+pub const DUMMY_NOTE_TAG: felt252 = 'EUTHYNA_DUMMY_NOTE_V1';
 
 pub mod errors {
     pub const NOT_A_VAULT: felt252 = 'NOT_A_VAULT';
@@ -43,6 +53,7 @@ pub mod errors {
     pub const BAD_INNER: felt252 = 'BAD_INNER';
     pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
     pub const BAD_OWNER_TAG: felt252 = 'BAD_OWNER_TAG';
+    pub const BAD_LAYOUT: felt252 = 'BAD_LAYOUT';
 }
 
 /// What opens a role leaf (known to the role, its vault's owners and the prover).
@@ -70,6 +81,33 @@ pub struct RoleRequest {
     pub state_blocks: Span<u256>,
     pub r: felt252,
     pub s: felt252,
+}
+
+/// A padding entry. `root`: a recent root (as a real request would open); `chain_id`: the chain
+/// it pretends to pay on.
+#[derive(Serde, Copy, Drop, PartialEq, Debug)]
+pub struct DummyRequest {
+    pub seed: felt252,
+    pub root: felt252,
+    pub chain_id: u64,
+}
+
+/// The entry a dummy request publishes (only its seed tells it apart).
+pub fn dummy_entry(dummy: @DummyRequest) -> BatchEntry {
+    let h = |tag: felt252| core::poseidon::poseidon_hash_span(array![tag, *dummy.seed].span());
+    let low: u256 = h(DUMMY_HASH_TAG).into();
+    let high: u256 = core::poseidon::poseidon_hash_span(
+        array![DUMMY_HASH_TAG, *dummy.seed, 1].span(),
+    )
+        .into();
+    BatchEntry {
+        root: *dummy.root,
+        path_id: h(DUMMY_PATH_TAG),
+        chain_id: *dummy.chain_id,
+        payload_hash: u256 { low: low.low, high: high.low },
+        budget_nullifier: h(DUMMY_NF_TAG),
+        new_budget_note: h(DUMMY_NOTE_TAG),
+    }
 }
 
 /// One published authorization: nothing in it names a vault or a role.
@@ -199,8 +237,9 @@ pub mod SharedGate {
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
     };
     use super::{
-        BatchEntry, RoleRequest, batch_message_body, errors, role_note_commitment,
-        role_note_nullifier, role_request_hash,
+        BatchEntry, DummyRequest, NO_BUDGET_NF_TAG, NO_BUDGET_NOTE_TAG, RoleRequest,
+        batch_message_body, dummy_entry, errors, role_note_commitment, role_note_nullifier,
+        role_request_hash,
     };
 
     #[storage]
@@ -372,14 +411,13 @@ pub mod SharedGate {
                 // A role updated or revoked since an old root no longer passes once that root is
                 // too old.
                 assert(self.known_root(*entry.root), errors::STALE_ROOT);
-                if *entry.budget_nullifier != 0 {
-                    assert(
-                        !self.budget_nullifiers.read(*entry.budget_nullifier),
-                        errors::BUDGET_NOTE_SPENT,
-                    );
-                    self.budget_nullifiers.write(*entry.budget_nullifier, true);
-                    self.budget_notes.write(*entry.new_budget_note, true);
-                }
+                // Every entry spends a nullifier (budget, no budget or dummy alike).
+                assert(
+                    !self.budget_nullifiers.read(*entry.budget_nullifier),
+                    errors::BUDGET_NOTE_SPENT,
+                );
+                self.budget_nullifiers.write(*entry.budget_nullifier, true);
+                self.budget_notes.write(*entry.new_budget_note, true);
                 // The hub refuses a hash already requested for that wallet (no replay).
                 hub
                     .request_shared_signature(
@@ -398,7 +436,9 @@ pub mod SharedGate {
             VALIDATED
         }
 
-        /// `calls = [Call { to: gate, selector: "authorize_batch", calldata: Span<RoleRequest> }]`
+        /// `calls = [Call { to: gate, selector: "authorize_batch", calldata: (Span<RoleRequest>,
+        /// Span<DummyRequest>, layout: Span<bool>) }]`; `layout[i]`: entry `i` is the next dummy
+        /// (true) or the next request (false), so dummies sit anywhere in the batch.
         fn __execute__(ref self: ContractState, calls: Array<Call>) {
             assert_virtual_account_call();
             assert(calls.len() == 1, errors::BAD_REQUEST);
@@ -409,14 +449,18 @@ pub mod SharedGate {
             let mut calldata = *call.calldata;
             let requests = Serde::<Span<RoleRequest>>::deserialize(ref calldata)
                 .expect(errors::BAD_REQUEST);
-            assert(calldata.is_empty() && !requests.is_empty(), errors::BAD_REQUEST);
+            let dummies = Serde::<Span<DummyRequest>>::deserialize(ref calldata)
+                .expect(errors::BAD_REQUEST);
+            let layout = Serde::<Span<bool>>::deserialize(ref calldata).expect(errors::BAD_REQUEST);
+            assert(calldata.is_empty() && !layout.is_empty(), errors::BAD_REQUEST);
+            assert(layout.len() == requests.len() + dummies.len(), errors::BAD_LAYOUT);
 
             let chain_id = get_tx_info().chain_id;
             let now = get_block_timestamp();
             // Budget notes created / spent earlier in this batch.
             let mut new_notes: Felt252Dict<bool> = Default::default();
             let mut spent: Felt252Dict<bool> = Default::default();
-            let mut entries: Array<BatchEntry> = array![];
+            let mut real: Array<BatchEntry> = array![];
             for request in requests {
                 let role = request.role;
                 // Who: a leaf of a recent root, opened in the proof only.
@@ -447,7 +491,26 @@ pub mod SharedGate {
                 self.check_conditions(*request.policy.conditions, *request.state_blocks, now);
                 // How much: the role's private budget note.
                 let (nullifier, new_note) = if *request.policy.budget.period == 0 {
-                    (0, 0)
+                    let nullifier = core::poseidon::poseidon_hash_span(
+                        array![
+                            NO_BUDGET_NF_TAG, this.into(), *role.role_secret,
+                            *request.witness.new_salt
+                        ]
+                            .span(),
+                    );
+                    assert(
+                        !self.budget_nullifiers.read(nullifier) && !spent.get(nullifier),
+                        errors::BUDGET_NOTE_SPENT,
+                    );
+                    spent.insert(nullifier, true);
+                    let note = core::poseidon::poseidon_hash_span(
+                        array![
+                            NO_BUDGET_NOTE_TAG, this.into(), *role.role_secret,
+                            *request.witness.new_salt
+                        ]
+                            .span(),
+                    );
+                    (nullifier, note)
                 } else {
                     let witness = request.witness;
                     let current = role_note_commitment(
@@ -481,7 +544,7 @@ pub mod SharedGate {
                 };
                 // Where: the role's wallet on this chain; the vault stays inside the hash.
                 let chain: felt252 = (*request.tx.chain_id).into();
-                entries
+                real
                     .append(
                         BatchEntry {
                             root,
@@ -494,6 +557,28 @@ pub mod SharedGate {
                             new_budget_note: new_note,
                         },
                     );
+            }
+            // Interleave the dummies as the layout says.
+            let mut entries: Array<BatchEntry> = array![];
+            let mut next_real = 0;
+            let mut next_dummy = 0;
+            for is_dummy in layout {
+                if *is_dummy {
+                    let dummy = dummies[next_dummy];
+                    assert(self.known_root(*dummy.root), errors::STALE_ROOT);
+                    let entry = dummy_entry(dummy);
+                    assert(
+                        !self.budget_nullifiers.read(entry.budget_nullifier)
+                            && !spent.get(entry.budget_nullifier),
+                        errors::BUDGET_NOTE_SPENT,
+                    );
+                    spent.insert(entry.budget_nullifier, true);
+                    entries.append(entry);
+                    next_dummy += 1;
+                } else {
+                    entries.append(*real[next_real]);
+                    next_real += 1;
+                }
             }
             let payload = message_payload(this, batch_message_body(entries.span()).span());
             send_message_to_l1_syscall(to_address: 0, payload: payload.span()).unwrap_syscall();

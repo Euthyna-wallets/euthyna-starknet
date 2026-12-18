@@ -213,3 +213,10 @@ test("Zodiac-style permissions: leaf and tree match Cairo (cairo/tests/test_cond
   }
   assert.equal(node, tree.root);
 });
+
+test("padding: dummy entries match Cairo (test_js_dummy_entry_matches_cairo)", () => {
+  const e = g.dummyEntry({ seed: 0x7061642d31n, root: 5n, chainId: 8453 });
+  assert.equal(e.path, 0x7b66537c14cc50c2425897ab3e5c747156a7b671d48114bc20743ce95631fa7n);
+  assert.equal(e.payloadHash, 0xa5962188069d15a331a26338463b3e901b80cfca09147200c9219eca9b00cc67n);
+  assert.equal(e.budgetNullifier, 0x358c124148c8368a5fe7a7f91304c3587c89194f857befa53f2ff43152e7f6en);
+});

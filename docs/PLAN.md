@@ -94,13 +94,25 @@ revocation takes effect within `proof_validity_blocks` (450 on Sepolia, about 13
 
 ### 3. Usage and relayer, without the pool (M)
 
-- Wallets funded by solvers (NEAR Intents), never by another wallet of the organisation.
-- One wallet per counterparty; no transfer between the organisation's own wallets.
-- Batches published at fixed times, padded with dummy entries; random delay before broadcast.
-- Split amounts; the same transaction parameters for every organisation; gas always paid by the
-  relayer (`EuthynaExecutor` on EVM).
+- [x] Wallets funded by solvers (NEAR Intents 1Click: `privacy.mjs` `fundingQuote`, `fundingPlan`
+      splits and spreads the funding), never by another wallet of the organisation.
+- [x] One wallet per counterparty; no transfer between the organisation's own wallets
+      (`WalletBook`).
+- [x] Batches published on a fixed clock (`Bundler` `intervalMs`, idle batches of dummies only),
+      padded to a fixed size with dummy entries at random places (`dummy_entry` in the gate: same
+      shape as a payment, signed on NEAR like one, never broadcast); random delay before broadcast
+      (`Relayer` `broadcastDelayMs`).
+- [x] Roles without a budget publish a nullifier and a note too: an entry does not tell whether its
+      role has a budget.
+- [x] Split amounts (`splitAmount`: round parts); the same transaction parameters for every
+      organisation (`uniformEvmTx`, enforced by the relayer with `requireUniform`).
+- [ ] Gas always paid by the relayer on the destination chain (`EuthynaExecutor` on EVM): needs a
+      contract per EVM chain; today each wallet holds its own gas, funded by solvers.
 
-Done when the attack script also fails on funding, timing and amounts.
+Done when the attack script also fails on funding, timing and amounts: `client/attack.mjs`, run on
+simulated activity by `test/attack.test.mjs` (timing, funding graph, amounts, parameters: each
+links the wallets without the rules and finds nothing with them). Against live data: after the
+Sepolia redeployment.
 
 ### 4. Hidden multisig (L)
 

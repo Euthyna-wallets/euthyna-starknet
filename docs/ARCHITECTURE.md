@@ -174,6 +174,18 @@ sequenceDiagram
 
 `RoleGate` (one gate per vault, public agent records) remains as the earlier, non-private variant.
 
+### Batches that hide timing and volume (phase 3)
+
+A batch can be padded to a fixed size with dummy entries (`DummyRequest { seed, root, chain }`,
+placed by a `layout` the proof does not publish). A dummy publishes `dummy_entry(seed)`: a recent
+root, a path no wallet can have (`H(DUMMY_PATH_TAG, seed)`, not a `wallet_path`), a 256-bit hash,
+a nullifier and a note, the same shape as a payment. The relayer has NEAR sign them too and never
+broadcasts them. Roles without a budget also publish a nullifier and a note. The bundler closes
+batches on a fixed clock (idle periods publish dummies only) and the relayer waits a random delay
+before broadcasting. `client/privacy.mjs` adds the destination-chain rules (uniform transaction
+parameters, split amounts, solver funding, one wallet per counterparty) and `client/attack.mjs` the
+attacks they defeat.
+
 ### Zodiac-style permissions
 
 Besides allowed targets and ERC-20 transfer rules, a role's policy can hold permissions

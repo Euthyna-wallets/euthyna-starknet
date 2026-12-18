@@ -6,11 +6,11 @@ use euthyna_starknet::gate_policy::{BudgetRule, Erc20Limit, GatePolicy, gate_pol
 use euthyna_starknet::role_gate::{BudgetNote, BudgetWitness};
 use euthyna_starknet::role_tree::{ROLE_TREE_DEPTH, role_inner, role_leaf, wallet_path};
 use euthyna_starknet::shared_gate::{
-    BatchEntry, ISharedGateDispatcher, ISharedGateDispatcherTrait, ISharedGateSafeDispatcher,
-    ISharedGateSafeDispatcherTrait, IVirtualBatchAccountDispatcher,
+    BatchEntry, DummyRequest, ISharedGateDispatcher, ISharedGateDispatcherTrait,
+    ISharedGateSafeDispatcher, ISharedGateSafeDispatcherTrait, IVirtualBatchAccountDispatcher,
     IVirtualBatchAccountDispatcherTrait, IVirtualBatchAccountSafeDispatcher,
-    IVirtualBatchAccountSafeDispatcherTrait, RoleOpening, RoleRequest, role_note_commitment,
-    role_note_nullifier, role_request_hash,
+    IVirtualBatchAccountSafeDispatcherTrait, RoleOpening, RoleRequest, dummy_entry,
+    role_note_commitment, role_note_nullifier, role_request_hash,
 };
 use euthyna_starknet::vault::{
     Action, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait, OWNER_STARKNET, Owner,
@@ -265,8 +265,20 @@ fn request(
 }
 
 fn batch_calls(s: Setup, requests: Array<RoleRequest>) -> Array<Call> {
+    let mut layout = array![];
+    for _ in 0..requests.len() {
+        layout.append(false);
+    }
+    batch_calls_with(s, requests, array![], layout)
+}
+
+fn batch_calls_with(
+    s: Setup, requests: Array<RoleRequest>, dummies: Array<DummyRequest>, layout: Array<bool>,
+) -> Array<Call> {
     let mut calldata = array![];
     requests.span().serialize(ref calldata);
+    dummies.span().serialize(ref calldata);
+    layout.span().serialize(ref calldata);
     array![Call { to: s.gate, selector: selector!("authorize_batch"), calldata: calldata.span() }]
 }
 
@@ -284,10 +296,13 @@ fn zero_fees(gate: ContractAddress) {
 fn prove_full(
     s: Setup, requests: Array<RoleRequest>,
 ) -> (felt252, Span<felt252>, Span<BatchEntry>) {
+    prove_calls(s, batch_calls(s, requests))
+}
+
+fn prove_calls(s: Setup, calls: Array<Call>) -> (felt252, Span<felt252>, Span<BatchEntry>) {
     let mut spy = spy_messages_to_l1();
     zero_fees(s.gate);
-    IVirtualBatchAccountDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests));
+    IVirtualBatchAccountDispatcher { contract_address: s.gate }.__execute__(calls);
     let messages = spy.get_messages().messages;
     assert_eq!(messages.len(), 1);
     let (_, message) = messages.at(0);
@@ -323,11 +338,15 @@ fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) 
     (msg, entries)
 }
 
-#[feature("safe_dispatcher")]
 fn virtual_error(s: Setup, requests: Array<RoleRequest>) -> felt252 {
+    virtual_calls_error(s, batch_calls(s, requests))
+}
+
+#[feature("safe_dispatcher")]
+fn virtual_calls_error(s: Setup, calls: Array<Call>) -> felt252 {
     zero_fees(s.gate);
     let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests))
+        .__execute__(calls)
         .unwrap_err();
     *err.at(0)
 }
@@ -806,4 +825,63 @@ fn test_a_role_calls_a_function_under_conditions_within_its_budget() {
     other.data = transfer(2, supplier(), 1).data;
     let refused = array![permission_request(s, role, other, after, 'n2')];
     assert_eq!(virtual_error(s, refused), 'FUNCTION_NOT_ALLOWED');
+}
+
+// ---------------------------------------------------------------- padding (phase 3)
+
+#[test]
+fn test_dummies_pad_a_batch_and_look_like_payments() {
+    let s = setup();
+    let (requests, hashes) = three_requests(s);
+    let mut two = array![];
+    let mut it = requests.into_iter();
+    two.append(it.next().unwrap());
+    two.append(it.next().unwrap());
+    let root = gate_d(s).get_root();
+    let dummies = array![
+        DummyRequest { seed: 'pad-1', root, chain_id: BASE },
+        DummyRequest { seed: 'pad-2', root, chain_id: BASE },
+    ];
+    // dummy, real, dummy, real
+    let (msg, _, entries) = prove_calls(
+        s, batch_calls_with(s, two, dummies.clone(), array![true, false, true, false]),
+    );
+    assert_eq!(entries.len(), 4);
+    assert_eq!(*entries[0], dummy_entry(dummies[0]));
+    assert_eq!(*entries[2], dummy_entry(dummies[1]));
+    assert_eq!(*entries[1].payload_hash, *hashes[0]);
+    assert_eq!(*entries[3].payload_hash, *hashes[1]);
+    for entry in entries {
+        // Same shape as a payment: a nullifier, a note, a full 256-bit hash.
+        assert!(*entry.budget_nullifier != 0 && *entry.new_budget_note != 0);
+        assert!((*entry.payload_hash).high > 0x1000000000000000000000000);
+    }
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let hub = IVaultHubDispatcher { contract_address: s.hub };
+    assert!(hub.is_requested(*entries[0].path_id, 0, *entries[0].payload_hash));
+}
+
+#[test]
+fn test_a_bad_layout_stale_dummy_or_reused_seed_fails() {
+    let s = setup();
+    let root = gate_d(s).get_root();
+    let d = DummyRequest { seed: 'pad', root, chain_id: BASE };
+    assert_eq!(
+        virtual_calls_error(s, batch_calls_with(s, array![], array![d], array![true, true])),
+        'BAD_LAYOUT',
+    );
+    let stale = DummyRequest { seed: 'pad', root: 'not-a-root', chain_id: BASE };
+    assert_eq!(
+        virtual_calls_error(s, batch_calls_with(s, array![], array![stale], array![true])),
+        'STALE_ROOT',
+    );
+    assert_eq!(
+        virtual_calls_error(s, batch_calls_with(s, array![], array![d, d], array![true, true])),
+        'BUDGET_NOTE_SPENT',
+    );
+    // A batch of dummies only is valid (an idle period still publishes).
+    let (msg, _, entries) = prove_calls(s, batch_calls_with(s, array![], array![d], array![true]));
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
 }
