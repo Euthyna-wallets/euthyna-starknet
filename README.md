@@ -70,6 +70,10 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   subject holding the approval digest) approved `ProposeRecovery` inside the proof (22 s, RSA-2048
   checked in Cairo), then `ApplyPending` installed the new owner. The publication (27 felts) holds
   neither the address nor the DKIM key.
+- Property proof for an auditor, live (`client/scripts/disclosure_live.mjs`): the shielded vault
+  proved "threshold >= 2, at most 2 owners, admin delay >= 1 h, nothing pending" for an auditor's
+  challenge (proof 22 s) and attested it (`0x75637741…4396`); the auditor, given the vault id,
+  found the statement with `attested_at`.
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 
