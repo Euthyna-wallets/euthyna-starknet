@@ -70,11 +70,11 @@ test("split amounts are uneven and sum up", () => {
 });
 
 test("vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
-  const evm = { SignForeign: { pathId: s("evm/treasury"), domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
+  const evm = { SignForeign: { walletSecret: s("evm/treasury"), domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
   const solMessage = Buffer.from("a Solana message longer than thirty-one bytes!");
   const expected = [
     [evm, 0x16efbff6d63a10ce1db883782191b842c727c52ef3bed9804071b6314a969d8n],
-    [{ SignForeign: { pathId: s("sol/ops"), domain: 1n, chain: "solana", payload: solMessage } }, 0x11ef96a2f38abc42406c38d44a4239a50e51d86d0458b98df2f71d45be16e0cn],
+    [{ SignForeign: { walletSecret: s("sol/ops"), domain: 1n, chain: "solana", payload: solMessage } }, 0x11ef96a2f38abc42406c38d44a4239a50e51d86d0458b98df2f71d45be16e0cn],
     [{ Call: [{ to: 0x1234n, selector: 0x99n, calldata: [1n, 2n] }] }, 0x5461e1c4435b7bc620c847bf1ecd762d5ca3f4c176580aa8b4e86568a3abdcdn],
     [{ AddOwner: v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An) }, 0x29e6615894e73e47f3e71bcceae931ab3712c745d9593f7e33819359613a3d7n],
     [{ SetThreshold: 2 }, 0x5f4f7d2cce4ac473d815ab03b707b1bb79cb4fdf0ef1b10eb30cb9fc05ab361n],
@@ -99,8 +99,8 @@ test("Ethereum owner approval recovers to the owner (personal_sign)", async () =
   assert.equal((calldata[5] << 128n) | calldata[4], r);
 });
 
-test("vault wallet path matches the NEAR signer arm format", () => {
-  assert.equal(v.walletPath(0x5661756c74n, 0x70617468n), `euthyna/${"0".repeat(54)}5661756c74/${"0".repeat(56)}70617468`);
+test("wallet derivation path matches the NEAR signer arm format", () => {
+  assert.equal(v.derivationPath(0x70617468n), `euthyna/${"0".repeat(56)}70617468`);
   assert.equal(v.base58Encode(Buffer.from([0, 0, 1])), "112");
 });
 
@@ -127,16 +127,35 @@ test("passkey assertion: id, layout and P-256 signature (Cairo checks the same v
   assert.notEqual(pk.passkeyId(x, y), 0n);
 });
 
-test("wallets: one random path per chain, one curve per path (cairo/tests/test_client_vectors.cairo)", () => {
-  // Same values in Cairo: `chain_path` of the hub, and the path ids the client derives.
-  assert.equal(v.chainPath(s("evm/ops"), 8453), 0x7c5dcc1bc4c18c06fbdccb109f0276fd43cf948724d9daa35c8b18a29ea0901n);
-  assert.equal(v.walletPathId({ seed: 0x5eedn, chain: "bitcoin", index: 2 }), 0x45270309eac87b492515f78cfcdd5650f42a83b36dfdc6c9e002e62d47f21e0n);
-  assert.equal(v.rolePathId({ seed: 0x5eedn, index: 1 }), 0x6a4e635b34762013a26c14f2ce437a59c418ae058309bc10e762cb8332683d8n);
-  // Distinct per chain and per index; nothing readable in the id.
+test("wallets, role leaves and the role tree match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
+  assert.equal(v.walletPath({ vault: 0x1234n, walletSecret: s("evm/ops"), domain: 0n, chain: 8453 }), 0x7c9ca654b7269ce845d0c9e9a4e4529fb3afe3b2b6baf599a520a20a9cdea08n);
+  assert.equal(v.walletSecret({ seed: 0x5eedn, chain: "bitcoin", index: 2 }), 0x4234223623382fb3b5e1ee1e6d7332d6e1edae2d9122c0eff4c92139bedb0e1n);
+  const inner = g.roleInner({ publicKey: 0x11n, policyCommitment: 0x22n, walletSecret: 0x33n, roleSecret: 0x44n, epoch: 1n });
+  assert.equal(inner, 0x6828e9ef2680f78f0ea369e6507e525332e97f7719efa2538804abc66cd1d18n);
+  assert.equal(g.roleLeaf(0x1234n, inner), 0x23f130cc1302c541059dc7834a287140f1a95c300c813bd37ba77f7486f4042n);
+  const tree = new g.RoleTree();
+  tree.set(0, 0xaan); tree.set(1, 0xbbn); tree.set(2, 0xccn);
+  assert.equal(tree.root, 0x2242a72837655c8d400ba0188b5003a4b3974ccbfd82741bf3ecba242fb2f4cn);
+  assert.equal(g.merkleRoot(0xccn, 2, tree.siblings(2)), tree.root);
+  tree.set(1, 0n);
+  assert.equal(tree.root, 0x6b683f12f26a0e38eeefd34b2766c58772e63a11ec53ab1971dc01c6e9bc15n);
+  assert.equal(g.RoleTree.fromEvents([{ index: 0, leaf: 0xaan }, { index: 1, leaf: 0xbbn }, { index: 2, leaf: 0xccn }, { index: 1, leaf: 0n }]).root, tree.root);
+});
+
+test("wallets: one path per wallet, curve and chain; nothing readable in it", () => {
   const seed = v.randomWalletSeed();
-  const ids = ["bitcoin", "solana", 8453, 42161].flatMap((chain) => [0, 1].map((index) => v.walletPathId({ seed, chain, index })));
-  assert.equal(new Set(ids).size, ids.length);
-  assert.notEqual(v.walletPathId({ seed, chain: 8453 }), v.walletPathId({ seed: seed + 1n, chain: 8453 }));
+  const vault = 0x1234n;
+  const paths = ["bitcoin", "solana", 8453, 42161].flatMap((chain) =>
+    [0, 1].map((index) => v.walletPath({ vault, walletSecret: v.walletSecret({ seed, chain, index }), chain })),
+  );
+  assert.equal(new Set(paths).size, paths.length);
+  // The same secret on another chain or curve, or in another vault, is another wallet.
+  const secret = v.walletSecret({ seed, chain: 8453 });
+  const base = v.walletPath({ vault, walletSecret: secret, domain: 0n, chain: 8453 });
+  assert.notEqual(base, v.walletPath({ vault, walletSecret: secret, domain: 0n, chain: "bitcoin" }));
+  assert.notEqual(base, v.walletPath({ vault, walletSecret: secret, domain: 1n, chain: 8453 }));
+  assert.notEqual(base, v.walletPath({ vault: 0x9999n, walletSecret: secret, domain: 0n, chain: 8453 }));
+  assert.equal(v.derivationPath(0xabn), `euthyna/${"0".repeat(62)}ab`);
   // Chains: EVM ids as numbers, the others as short strings; a request without chain is refused.
   assert.equal(v.chainTag(8453), 8453n);
   assert.equal(v.chainTag("0x2105"), 8453n);
@@ -144,6 +163,5 @@ test("wallets: one random path per chain, one curve per path (cairo/tests/test_c
   assert.throws(() => v.chainTag(undefined), /names its chain/);
   assert.equal(v.domainOf("solana-devnet"), v.DOMAIN_ED25519);
   assert.equal(v.domainOf("bitcoin"), v.DOMAIN_SECP256K1);
-  assert.equal(v.domainOf(8453), v.DOMAIN_SECP256K1);
-  assert.throws(() => v.actionHash({ SignForeign: { pathId: 1n, domain: 0n, payload: "00".repeat(32) } }), /names its chain/);
+  assert.throws(() => v.actionHash({ SignForeign: { walletSecret: 1n, domain: 0n, payload: "00".repeat(32) } }), /names its chain/);
 });

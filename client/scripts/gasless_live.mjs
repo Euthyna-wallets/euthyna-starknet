@@ -38,7 +38,8 @@ const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 const save = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
 // The vault's Base Sepolia wallet: a random path id, bound to that chain only.
 const CHAIN = 84532;
-const WALLET = v.walletPathId({ seed: walletSeed(state, save), chain: CHAIN });
+const WALLET = v.walletSecret({ seed: walletSeed(state, save), chain: CHAIN });
+const walletOf = (vault) => v.walletPath({ vault, walletSecret: WALLET, domain: 0n, chain: CHAIN });
 const deployer = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-deployer.json"), "utf8"));
 
 // Owners' keys: an Ethereum key (stands for MetaMask) and a P-256 key (stands for a passkey).
@@ -72,7 +73,7 @@ const [cmd, arg] = process.argv.slice(2);
 const p = cmd === "predict" || !state.v2?.vault ? predict() : { ...predict(), hub: state.v2.hub, vault: state.v2.vault };
 
 if (cmd === "predict") {
-  const wallets = { evm: (await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: SIGNER, vault: p.vault, pathId: WALLET })).address };
+  const wallets = { evm: (await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: SIGNER, path: walletOf(p.vault) })).address };
   console.log(JSON.stringify({ ...p, signer: SIGNER, ethOwner: ethOwner.address, passkeyId: num.toHex(pk.passkeyId(keys.passkey.x, keys.passkey.y)), wallet: wallets.evm }, null, 1));
   state.v2 = { ...p, signer: SIGNER, wallet: wallets.evm };
   save();
@@ -98,9 +99,9 @@ const jsonTx = (tx) => ({ ...tx, value: tx.value.toString(), gas: tx.gas.toStrin
 if (cmd === "fund") {
   // Old vault (owner: the deployer's Starknet account) pays the new vault's Base wallet.
   const { relayer, adapters } = await relayerFor(state.hub, "signer-v2.euthyna-sn-relay-470256.testnet");
-  const from = (await adapters.near.wallet(BigInt(state.vault), WALLET)).address;
+  const from = (await adapters.near.wallet(walletOf(state.vault))).address;
   const tx = await baseTx(from, state.v2.wallet, BigInt(arg));
-  const action = { SignForeign: { pathId: WALLET, domain: 0n, chain: CHAIN, payload: v.hex32(evmTxHash(tx)).slice(2) } };
+  const action = { SignForeign: { walletSecret: WALLET, domain: 0n, chain: CHAIN, payload: v.hex32(evmTxHash(tx)).slice(2) } };
   const { id } = await relayer.propose({ vault: BigInt(state.vault), action });
   const out = await relayer.execute({ vault: BigInt(state.vault), id, action, foreign: { evmTx: tx } });
   console.log("Base tx", out.broadcast, "from", from, "to", state.v2.wallet);
@@ -138,7 +139,7 @@ if (cmd === "run") {
   const wallet = state.v2.wallet;
   // Self-transfer by default (keeps the test funds); TO / VALUE to pay someone else.
   const tx = await baseTx(wallet, process.env.TO ?? wallet, BigInt(process.env.VALUE ?? 1000));
-  const action = { SignForeign: { pathId: WALLET, domain: 0n, chain: CHAIN, payload: v.hex32(evmTxHash(tx)).slice(2) } };
+  const action = { SignForeign: { walletSecret: WALLET, domain: 0n, chain: CHAIN, payload: v.hex32(evmTxHash(tx)).slice(2) } };
   // 1. Ethereum owner signs the proposal digest (personal_sign), the relayer submits it.
   const proposeDigest = BigInt(await adapters.starknet.call(p.vault, "propose_digest", [v.actionHash(action)]));
   const ethSig = v.ethSignatureFelts(await v.ethApproval({ account: ethOwner, digest: proposeDigest }));

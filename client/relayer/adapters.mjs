@@ -71,7 +71,7 @@ export async function makeAdapters(env) {
       if (out.status.SuccessValue === undefined) throw new Error(`NEAR sign failed: ${JSON.stringify(out.status).slice(0, 300)}`);
       return JSON.parse(Buffer.from(out.status.SuccessValue, "base64").toString());
     },
-    wallet: (vault, pathId, domain = 0n) => vaultWallet({ provider: nearRpc, mpc, signer: env.NEAR_SIGNER, vault, pathId, domain }),
+    wallet: (path, domain = 0n) => vaultWallet({ provider: nearRpc, mpc, signer: env.NEAR_SIGNER, path, domain }),
   };
 
   const evm = {

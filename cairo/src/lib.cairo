@@ -15,6 +15,7 @@
 //! - `shared_gate`: one gate for every vault's roles, proven and published in batches by a
 //!   bundler (the relayer).
 //! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
+//! - `role_tree`: roles as Merkle leaves, and wallet paths that name no vault.
 pub mod eth_tx;
 pub mod fact_registry;
 pub mod gate_policy;
@@ -22,6 +23,7 @@ pub mod policy;
 pub mod pool_types;
 pub mod private_role_account;
 pub mod role_gate;
+pub mod role_tree;
 pub mod shared_gate;
 pub mod testing;
 pub mod vault;

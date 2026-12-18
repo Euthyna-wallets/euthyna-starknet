@@ -1,5 +1,6 @@
 // Live: bundled role payments on Sepolia (shared gate, real STARK proofs).
-//   node scripts/bundler_live.mjs deploy      (declare SharedGate + hub v3, deploy hub v3 (it deploys the gate), create a vault)
+//   node scripts/bundler_live.mjs deploy      (declare SharedGate + hub, deploy the hub (it deploys the gate), create a vault)
+// Set HUB_NAME for a new hub (salt), e.g. euthyna-hub-v4 after a contract change.
 //   node scripts/bundler_live.mjs roles <n>   (the vault registers n roles in ONE action)
 //   node scripts/bundler_live.mjs run <size>  (size requests -> one proof, one publish_batch; prints gas)
 // Prover: starknet_transaction_prover (PRIVACY-0.14.4-RC.3 commit) on PROVER_URL.
@@ -7,7 +8,7 @@ import fs from "node:fs";
 import nodeHttp from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { Account, RpcProvider, ec, hash, num, shortString } from "starknet";
+import { Account, RpcProvider, hash, num, shortString } from "starknet";
 import * as g from "../gate.mjs";
 import * as v from "../vault.mjs";
 import { Bundler } from "../relayer/bundler.mjs";
@@ -16,6 +17,7 @@ import { createPublicClient, http as viemHttp } from "viem";
 import { Relayer } from "../relayer/core.mjs";
 import { makeAdapters } from "../relayer/adapters.mjs";
 import { walletSeed } from "./seed.mjs";
+import { loadRoleTree, roleLeavesIn } from "../roles.mjs";
 
 const DIR = path.join(os.homedir(), ".starknet-credentials");
 const stateFile = path.join(DIR, "sepolia-euthyna.json");
@@ -24,9 +26,9 @@ const save = () => fs.writeFileSync(stateFile, JSON.stringify(state, (_, x) => (
 const big = (o) => JSON.parse(JSON.stringify(o), (_, x) => (typeof x === "string" && /^-?\d+n$/.test(x) ? BigInt(x.slice(0, -1)) : x));
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia";
 const PROVER = process.env.PROVER_URL ?? "http://127.0.0.1:3000";
-const HUB_SALT = BigInt(shortString.encodeShortString("euthyna-hub-v3"));
-// Roles' path: each role's wallet on a chain is chainPath(ROLE_PATH, chain).
-const ROLE_PATH = v.rolePathId({ seed: walletSeed(state, save), index: 1 });
+const HUB_SALT = BigInt(shortString.encodeShortString(process.env.HUB_NAME ?? "euthyna-hub-v4"));
+// The roles' wallet secret: their wallet on a chain is walletPath(vault, secret, secp256k1, chain).
+const ROLE_WALLET = v.walletSecret({ seed: walletSeed(state, save), chain: 84532, index: 1 });
 const ARTIFACTS = new URL("../../cairo/target/dev/", import.meta.url).pathname;
 const artifact = (name) => ({
   contract: JSON.parse(fs.readFileSync(`${ARTIFACTS}euthyna_starknet_${name}.contract_class.json`, "utf8")),
@@ -48,15 +50,14 @@ const [cmd, arg] = process.argv.slice(2);
 const b3 = state.bundler ? big(state.bundler) : {};
 
 if (cmd === "deploy") {
-  const vaultClass = state.v2.vaultClass;
-  for (const name of ["SharedGate", "VaultHub"]) {
+  for (const name of ["EuthynaVault", "SharedGate", "VaultHub"]) {
     const { contract, casm } = artifact(name);
     const res = await account.declareIfNot({ contract, casm, compiledClassHash: hash.computeCompiledClassHashBlake(casm) }, await bounds(BigInt(contract.sierra_program.length) * 150_000n));
     if (res.transaction_hash) await provider.waitForTransaction(res.transaction_hash);
     b3[`${name}Class`] = res.class_hash;
     console.log("declared", name, res.class_hash);
   }
-  const ctor = [vaultClass, b3.SharedGateClass, 450, SATELLITE.SN_SEPOLIA];
+  const ctor = [b3.EuthynaVaultClass, b3.SharedGateClass, 450, SATELLITE.SN_SEPOLIA];
   const hub = num.toHex64(hash.calculateContractAddressFromHash(HUB_SALT, b3.VaultHubClass, ctor, 0));
   if (!(await provider.getClassHashAt(hub).catch(() => null))) {
     const res = await account.deploy({ classHash: b3.VaultHubClass, constructorCalldata: ctor, salt: num.toHex(HUB_SALT), unique: false }, await bounds(150_000_000n));
@@ -65,7 +66,7 @@ if (cmd === "deploy") {
   const [gate] = await provider.callContract({ contractAddress: hub, entrypoint: "get_shared_gate", calldata: [] });
   b3.hub = hub;
   b3.gate = num.toHex64(gate);
-  console.log("hub v3", hub, "shared gate", b3.gate);
+  console.log("hub", hub, "shared gate", b3.gate);
   const { receipt } = await invoke([{ contractAddress: hub, entrypoint: "create_vault", calldata: [...v.encodeConfig({ owners: [v.owner(v.OWNER_STARKNET, key.address)], threshold: 1 }), BigInt(shortString.encodeShortString("bundler-demo"))] }]);
   b3.vault = num.toHex64(receipt.events.find((e) => BigInt(e.from_address) === BigInt(hub)).keys[1]);
   console.log("vault", b3.vault);
@@ -89,13 +90,15 @@ if (cmd === "roles") {
   const calls = [];
   for (let k = 0; k < n; k++) {
     const roleKey = `0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`;
-    const roleId = g.randomSalt();
     const policy = { expiresAt: now + 30n * 86400n, chainIds: [84532], maxValue: 100_000_000_000_000n, maxGasCost: 10n ** 15n, allowedTargets: [wallet], erc20Limits: [], erc20Recipients: [], budget: { period: 86400n, limit: 15_000_000n }, conditions: [], salt: g.randomSalt() };
-    const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
-    calls.push({ to: BigInt(b3.gate), selector: BigInt(hash.getSelectorFromName("register_role")), calldata: [roleId, BigInt(ec.starkCurve.getStarkKey(roleKey)), g.policyCommitment(policy), ROLE_PATH, g.budgetNoteCommitment({ gate: b3.gate, agentId: roleId, note })] });
-    roles.push({ roleId, roleKey, policy, note, target: wallet });
+    const role = g.newRole({ gate: b3.gate, vault: b3.vault, roleKey, policy, walletSecret: ROLE_WALLET });
+    calls.push({ to: BigInt(b3.gate), selector: BigInt(hash.getSelectorFromName("register_role")), calldata: [role.inner, role.firstNoteCommitment] });
+    roles.push({ ...role, target: wallet });
   }
   const { transaction_hash, receipt } = await vaultDo({ Call: calls }, 400_000_000n);
+  // Each role's leaf index, from the gate's RoleLeaf events (in insertion order).
+  const leaves = roleLeavesIn(receipt, b3.gate);
+  for (const role of roles) role.index = leaves.find((l) => l.leaf === role.leaf).index;
   console.log(`vault registered ${n} roles in one action: ${transaction_hash}, fee ${Number(BigInt(receipt.actual_fee.amount)) / 1e18} STRK`);
   b3.roles = [...(b3.roles ?? []), ...roles];
   state.bundler = b3;
@@ -105,7 +108,7 @@ if (cmd === "roles") {
 if (cmd === "run") {
   const size = Number(arg);
   const used = new Set((b3.runs ?? []).flatMap((run) => run.roles ?? []));
-  const roles = b3.roles.filter((r) => !r.stale && !used.has(String(r.roleId))).slice(0, size);
+  const roles = b3.roles.filter((r) => !r.stale && !used.has(String(r.leaf))).slice(0, size);
   if (roles.length < size) throw new Error(`only ${roles.length} fresh roles: run "roles <n>"`);
   const chainId = await provider.getChainId();
   const prover = {
@@ -125,9 +128,9 @@ if (cmd === "run") {
     },
   };
   const starknet = {
-    async role(roleId) {
-      const r = await provider.callContract({ contractAddress: b3.gate, entrypoint: "get_role", calldata: [num.toHex(roleId)] });
-      return { vault: BigInt(r[0]), publicKey: BigInt(r[1]), policyCommitment: BigInt(r[2]), pathId: BigInt(r[3]), budgetEpoch: BigInt(r[4]), active: BigInt(r[5]) === 1n };
+    async isKnownRoot(root) {
+      const [known] = await provider.callContract({ contractAddress: b3.gate, entrypoint: "is_known_root", calldata: [num.toHex(root)] });
+      return BigInt(known) === 1n;
     },
     provingBlock: async () => (await provider.getBlockNumber()) - 5,
     blockTimestamp: async (block) => (await provider.getBlockWithTxHashes(block)).timestamp,
@@ -152,19 +155,20 @@ if (cmd === "run") {
   if (sign) {
     adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: SIGNER, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
     base = createPublicClient({ transport: viemHttp("https://sepolia.base.org") });
-    const wallet = (await adapters.near.wallet(BigInt(b3.vault), v.chainPath(ROLE_PATH, 84532))).address;
+    const wallet = (await adapters.near.wallet(v.walletPath({ vault: b3.vault, walletSecret: ROLE_WALLET, domain: 0n, chain: 84532 }))).address;
     const [nonce, block, tip] = await Promise.all([base.getTransactionCount({ address: wallet }), base.getBlock(), base.request({ method: "eth_maxPriorityFeePerGas" }).then(BigInt)]);
     walletNonce = nonce;
     fees = { maxFeePerGas: block.baseFeePerGas * 2n + tip, maxPriorityFeePerGas: tip };
     console.log("vault wallet", wallet, "nonce", nonce);
   }
+  const tree = await loadRoleTree(provider, b3.gate);
   const txs = [];
   const requests = roles.map((role, k) => {
     const tx = { chainId: 84532, nonce: sign ? walletNonce + k : 1000 + k + Number(Date.now() % 100000) * 100, to: role.target, value: 1000n, data: "0x", gas: 21000n, ...fees };
     txs.push(tx);
     const newSalt = g.randomSalt();
     role.newSalt = newSalt;
-    return g.roleRequest({ chainId, gate: b3.gate, roleId: role.roleId, tx, policy: role.policy, note: role.note, newSalt, roleKey: role.roleKey });
+    return g.roleRequest({ chainId, gate: b3.gate, role, index: role.index, tree, tx, note: role.note, newSalt });
   });
   const t0 = Date.now();
   // Agents submit one after another (public RPC rate limits on the role lookups).
@@ -182,7 +186,7 @@ if (cmd === "run") {
   console.log(`hub SignRequested events: ${requested}; first hash ${num.toHex(entries[0].payloadHash)}`);
   if (sign) {
     const relayer = new Relayer({ ...adapters, hub: b3.hub, log: (m) => console.log("  relayer:", m) });
-    txs.forEach((tx) => relayer.expect({ vault: BigInt(b3.vault), pathId: v.chainPath(ROLE_PATH, tx.chainId), foreign: { evmTx: tx } }));
+    txs.forEach((tx) => relayer.expect({ path: v.walletPath({ vault: b3.vault, walletSecret: ROLE_WALLET, domain: 0n, chain: tx.chainId }), foreign: { evmTx: tx } }));
     relayer.cursor = r.block_number;
     const t1 = Date.now();
     for (let i = 0; i < 40 && relayer.pending.size; i++) {
@@ -200,11 +204,11 @@ if (cmd === "run") {
   // Each role rebuilds its new budget note at the proved block time and checks it is the published one.
   roles.forEach((role, k) => {
     const next = g.nextBudgetNote({ note: role.note, period: role.policy.budget.period, limit: role.policy.budget.limit, amount: 0n, now: entries[k].provedAt, newSalt: role.newSalt });
-    if (g.budgetNoteCommitment({ gate: b3.gate, agentId: role.roleId, note: next }) !== entries[k].newBudgetNote) throw new Error("budget note mismatch");
+    if (g.roleNoteCommitment({ gate: b3.gate, roleSecret: role.roleSecret, epoch: role.epoch, note: next }) !== entries[k].newBudgetNote) throw new Error("budget note mismatch");
     role.note = next;
     delete role.newSalt;
   });
-  b3.runs = [...(b3.runs ?? []), { roles: roles.map((r) => String(r.roleId)), size, l2: r.execution_resources.l2_gas, data: r.execution_resources.l1_data_gas, fee, provingMs: stat.provingMs, tx: stat.transactionHash }];
+  b3.runs = [...(b3.runs ?? []), { roles: roles.map((r) => String(r.leaf)), size, l2: r.execution_resources.l2_gas, data: r.execution_resources.l1_data_gas, fee, provingMs: stat.provingMs, tx: stat.transactionHash }];
   state.bundler = b3;
   save();
 }
