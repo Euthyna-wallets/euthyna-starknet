@@ -15,8 +15,12 @@ const policy = {
 };
 const transferData = (to, amount) => `0xa9059cbb${BigInt(to).toString(16).padStart(64, "0")}${amount.toString(16).padStart(64, "0")}`;
 const tx = (nonce, to = SUPPLIER, amount = 5_000_000n) => ({ chainId: 8453, nonce, to: USDC, value: 0n, data: transferData(to, amount), gas: 60000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1_000_000n });
-const role = { vault: 0xa11cen, publicKey: 1n, policyCommitment: g.policyCommitment(policy), pathId: 2n, budgetEpoch: 0n, active: true };
-const request = (roleId, t) => ({ roleId, tx: t, policy, note: { windowStart: 0n, spent: 0n, salt: roleId }, newSalt: roleId + 100n, stateBlocks: [], r: 1n, s: 2n, payloadHash: g.ethSigningHash(t) });
+const VAULT = 0xa11cen;
+const role = g.newRole({ gate: GATE, vault: VAULT, roleKey: "0x1234", policy, walletSecret: 0x5ecn, roleSecret: 0x7n });
+const tree = new g.RoleTree();
+tree.set(0, role.leaf);
+const ROOT = tree.root;
+const request = (salt, t) => g.roleRequest({ chainId: 0x534e5f5345504f4c4941n, gate: GATE, role, index: 0, tree, tx: t, note: { windowStart: 0n, spent: 0n, salt }, newSalt: salt + 100n });
 
 function mocks({ failNonce } = {}) {
   const proofs = [];
@@ -31,12 +35,12 @@ function mocks({ failNonce } = {}) {
       // nonce is the 3rd felt of each request (roleId, chainId, nonce, ...): find by scanning.
       for (let i = 5; i < felts.length - 1; i++) if (felts[i] === 8453n && felts[i + 5] === BigInt(USDC)) nonces.push(Number(felts[i + 1]));
       if (failNonce !== undefined && nonces.includes(failNonce)) throw new Error("prover: RECIPIENT_NOT_ALLOWED");
-      const payload = [0x1n, g.BATCH_TAG, BigInt(n), ...nonces.flatMap((nonce) => [BigInt(nonce), role.vault, role.pathId, 8453n, role.policyCommitment, 0n, BigInt(nonce), 0n, 0n, 0n])];
+      const payload = [0x1n, g.BATCH_TAG, BigInt(n), ...nonces.flatMap((nonce) => [ROOT, BigInt(nonce), 8453n, BigInt(nonce), 0n, 0n, 0n])];
       return { proof: "p", proofFacts: [1n], messages: [{ payload }] };
     },
   };
   const starknet = {
-    role: async () => role,
+    isKnownRoot: async (root) => BigInt(root) === ROOT,
     provingBlock: async () => 100,
     blockTimestamp: async () => 1_900_000_000,
     async publish(calldata) {
@@ -48,12 +52,15 @@ function mocks({ failNonce } = {}) {
 }
 
 test("pre-check mirrors the gate rules", () => {
-  assert.equal(precheck(request(1n, tx(1)), role, 1_900_000_000), null);
-  assert.equal(precheck(request(1n, tx(1, "0x6666666666666666666666666666666666666666")), role, 1_900_000_000), "recipient not allowed");
-  assert.equal(precheck(request(1n, tx(1, SUPPLIER, 11_000_000n)), role, 1_900_000_000), "amount over limit");
-  assert.equal(precheck(request(1n, { ...tx(1), chainId: 1 }), role, 1_900_000_000), "chain not allowed");
-  assert.equal(precheck(request(1n, tx(1)), { ...role, policyCommitment: 1n }, 1_900_000_000), "policy does not match the role");
-  assert.equal(precheck(request(1n, tx(1)), role, 2_100_000_000), "role expired");
+  assert.equal(precheck(request(1n, tx(1)), true, 1_900_000_000), null);
+  assert.equal(precheck(request(1n, tx(1, "0x6666666666666666666666666666666666666666")), true, 1_900_000_000), "recipient not allowed");
+  assert.equal(precheck(request(1n, tx(1, SUPPLIER, 11_000_000n)), true, 1_900_000_000), "amount over limit");
+  assert.equal(precheck(request(1n, { ...tx(1), chainId: 1 }), true, 1_900_000_000), "chain not allowed");
+  assert.equal(precheck(request(1n, tx(1)), true, 2_100_000_000), "role expired");
+  // A root the gate does not know (role revoked or updated long ago), or a policy that is not the
+  // leaf's: refused before proving.
+  assert.equal(precheck(request(1n, tx(1)), false, 1_900_000_000), "unknown role");
+  assert.equal(precheck({ ...request(1n, tx(1)), policy: { ...policy, salt: 8n } }, true, 1_900_000_000), "unknown role");
 });
 
 test("requests within the window share one proof and one publication", async () => {
@@ -98,9 +105,9 @@ test("batch calldata layout: one call to authorize_batch with every request", ()
   assert.equal(calldata[2], g.AUTHORIZE_BATCH_SELECTOR);
   assert.equal(calldata[3], BigInt(calldata.length - 4));
   assert.equal(calldata[4], 2n);
-  const entries = g.decodeBatchMessage([1n, g.BATCH_TAG, 1n, 9n, 8n, 7n, 8453n, 6n, 5n, 4n, 3n, 2n, 1n]);
-  assert.deepEqual(entries[0], { roleId: 9n, vault: 8n, pathId: 7n, chainId: 8453n, policyCommitment: 6n, budgetEpoch: 5n, payloadHash: (3n << 128n) | 4n, budgetNullifier: 2n, newBudgetNote: 1n });
-  assert.deepEqual(g.publishBatchCalldata(entries), [1n, 9n, 8n, 7n, 8453n, 6n, 5n, 4n, 3n, 2n, 1n]);
+  const entries = g.decodeBatchMessage([1n, g.BATCH_TAG, 1n, 9n, 7n, 8453n, 4n, 3n, 2n, 1n]);
+  assert.deepEqual(entries[0], { root: 9n, path: 7n, chainId: 8453n, payloadHash: (3n << 128n) | 4n, budgetNullifier: 2n, newBudgetNote: 1n });
+  assert.deepEqual(g.publishBatchCalldata(entries), [1n, 9n, 7n, 8453n, 4n, 3n, 2n, 1n]);
   assert.throws(() => g.decodeBatchMessage([1n, g.BATCH_TAG, 2n, 9n, 8n, 7n]), /malformed/);
 });
 
@@ -111,4 +118,19 @@ test("a publication failure fails the batch without re-proving halves", async ()
   const results = await Promise.allSettled([1, 2, 3].map((k) => bundler.submit(request(BigInt(k), tx(k)))));
   assert.ok(results.every((r) => r.status === "rejected"));
   assert.deepEqual(m.proofs, [3]);
+});
+
+test("pre-check: a request opening a permission is checked against it", () => {
+  const approve = { chainId: 8453, target: USDC, selector: 0x095ea7b3, maxValue: 0n, conditions: [{ parent: 0, op: g.OP.EQ, param: 0, value: BigInt(SUPPLIER) }] };
+  const tree = g.permissionTree([approve]);
+  const zodiacPolicy = { ...policy, permissionsRoot: tree.root, permissionsDepth: tree.depth };
+  const r = g.newRole({ gate: GATE, vault: VAULT, roleKey: "0x99", policy: zodiacPolicy, walletSecret: 1n, roleSecret: 2n });
+  const t = new g.RoleTree();
+  t.set(0, r.leaf);
+  const data = `0x095ea7b3${BigInt(SUPPLIER).toString(16).padStart(64, "0")}${(1n).toString(16).padStart(64, "0")}`;
+  const call = { ...tx(1), data };
+  const q = g.roleRequest({ chainId: 1n, gate: GATE, role: r, index: 0, tree: t, tx: call, note: { windowStart: 0n, spent: 0n, salt: 1n }, newSalt: 2n, permission: tree.witness(0) });
+  assert.equal(precheck(q, true, 1_900_000_000), null);
+  assert.equal(precheck({ ...q, tx: { ...call, data: `0xa9059cbb${data.slice(10)}` } }, true, 1_900_000_000), "function not allowed");
+  assert.equal(precheck({ ...q, permission: { ...q.permission, permission: { ...approve, maxValue: 1n } } }, true, 1_900_000_000), "permission not in the role");
 });

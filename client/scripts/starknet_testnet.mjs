@@ -165,10 +165,10 @@ if (cmd === "deploy") {
 
 if (cmd === "loop") {
   const chain = sampleTx.chainId;
-  const pathId = v.walletPathId({ seed: walletSeed(state, save), chain });
+  const walletSecret = v.walletSecret({ seed: walletSeed(state, save), chain });
   const nonceTx = { ...sampleTx, nonce: Number(Date.now() % 1_000_000) };
   const requestHash = BigInt(keccak256(serializeTransaction({ type: "eip1559", accessList: [], ...nonceTx })));
-  const { transaction_hash } = await vaultDo({ SignForeign: { pathId, domain: 0n, chain, payload: v.hex32(requestHash).slice(2) } });
+  const { transaction_hash } = await vaultDo({ SignForeign: { walletSecret, domain: 0n, chain, payload: v.hex32(requestHash).slice(2) } });
   console.log("Starknet vault execute", transaction_hash);
 
   // Any NEAR account can relay: the signer arm itself has no key left (locked).
@@ -182,14 +182,14 @@ if (cmd === "loop") {
   console.log(`NEAR sign ${out.transaction.hash} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
   const sig = JSON.parse(Buffer.from(out.status.SuccessValue, "base64").toString());
   const signer = await recoverAddress({ hash: v.hex32(requestHash), signature: { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id } });
-  const { address: wallet } = await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, vault: state.vault, pathId });
+  const { address: wallet } = await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, path: v.walletPath({ vault: state.vault, walletSecret, domain: 0n, chain }) });
   console.log("signer", signer, "vault wallet", wallet, signer.toLowerCase() === wallet.toLowerCase() ? "MATCH" : "MISMATCH");
 }
 
 if (cmd === "loop-sol") {
-  const pathId = v.walletPathId({ seed: walletSeed(state, save), chain: "solana-devnet" });
+  const walletSecret = v.walletSecret({ seed: walletSeed(state, save), chain: "solana-devnet" });
   const message = Buffer.from(`euthyna vault ${state.vault} solana message ${Date.now()}`);
-  const { transaction_hash } = await vaultDo({ SignForeign: { pathId, domain: 1n, chain: "solana-devnet", payload: message } });
+  const { transaction_hash } = await vaultDo({ SignForeign: { walletSecret, domain: 1n, chain: "solana-devnet", payload: message } });
   console.log("Starknet vault execute", transaction_hash);
   const creds = JSON.parse(fs.readFileSync(path.join(HOME, ".near-credentials", "testnet", `${nearRelayer}.json`), "utf8"));
   const near = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
@@ -200,7 +200,7 @@ if (cmd === "loop-sol") {
   if (out.status.SuccessValue === undefined) throw new Error(JSON.stringify(out.status).slice(0, 500));
   console.log(`NEAR sign ${out.transaction.hash} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
   const sig = JSON.parse(Buffer.from(out.status.SuccessValue, "base64").toString());
-  const { address: solana } = await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, vault: state.vault, pathId, domain: v.DOMAIN_ED25519 });
+  const { address: solana } = await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, path: v.walletPath({ vault: state.vault, walletSecret, domain: 1n, chain: "solana-devnet" }), domain: v.DOMAIN_ED25519 });
   const { base58Decode } = await import("../mpc.mjs");
   const crypto = await import("node:crypto");
   const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), base58Decode(solana)]), format: "der", type: "spki" });
@@ -209,15 +209,15 @@ if (cmd === "loop-sol") {
 }
 
 // The vault registers an AI agent on its gate (hidden policy: only its commitment goes on chain),
-// with a role path (its wallet on a chain: chainPath(path, chain)). Then checks on chain what is
-// public.
+// with a wallet secret (legacy per-vault gate: its record is public). Then checks on chain what
+// is public.
 if (cmd === "agent") {
   const g = await import("../gate.mjs");
   const { policy } = await import("./vectors.mjs");
   const { ec } = await import("starknet");
   const agentKey = `0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`;
   const agentId = g.randomSalt();
-  const pathId = v.rolePathId({ seed: walletSeed(state, save), index: 0 });
+  const pathId = v.walletSecret({ seed: walletSeed(state, save), chain: sampleTx.chainId, index: 1 });
   const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
   const commitment = g.policyCommitment(policy);
   const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), commitment, pathId, g.budgetNoteCommitment({ gate: BigInt(state.gate), agentId, note })];

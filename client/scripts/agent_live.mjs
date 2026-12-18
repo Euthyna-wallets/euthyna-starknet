@@ -24,15 +24,16 @@ const save = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), {
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia";
 const PROVER = process.env.PROVER_URL ?? "http://localhost:3000";
 const BASE_RPC = "https://sepolia.base.org";
-// The agent's role path: its wallet on a chain is chainPath(ROLE_PATH, chain).
-const ROLE_PATH = v.rolePathId({ seed: walletSeed(state, save), index: 0 });
+// The agent's wallet secret (legacy per-vault gate: the secret is public in its record).
 const CHAIN = 84532;
+const ROLE_WALLET = v.walletSecret({ seed: walletSeed(state, save), chain: CHAIN, index: 0 });
+const walletPathOf = (chain) => v.walletPath({ vault: state.vault, walletSecret: ROLE_WALLET, domain: 0n, chain });
 const base = createPublicClient({ transport: http(BASE_RPC) });
 const jsonBig = (o) => JSON.parse(JSON.stringify(o, (_, v) => (typeof v === "bigint" ? `${v}n` : v)), (_, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
 
 const adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: "signer-v2.euthyna-sn-relay-470256.testnet", EVM_RPC_84532: BASE_RPC, STARKNET_RPC: RPC, INVOKE_GAS: process.env.INVOKE_GAS ?? "120000000" });
 const relayer = new Relayer({ ...adapters, hub: state.hub, log: (m) => console.log("  relayer:", m) });
-const wallet = (await adapters.near.wallet(BigInt(state.vault), v.chainPath(ROLE_PATH, CHAIN))).address;
+const wallet = (await adapters.near.wallet(walletPathOf(CHAIN))).address;
 
 const [cmd] = process.argv.slice(2);
 
@@ -55,7 +56,7 @@ if (cmd === "register") {
     salt: g.randomSalt(),
   };
   const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
-  const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), g.policyCommitment(policy), ROLE_PATH, g.budgetNoteCommitment({ gate: state.gate, agentId, note })];
+  const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), g.policyCommitment(policy), ROLE_WALLET, g.budgetNoteCommitment({ gate: state.gate, agentId, note })];
   const action = { Call: [{ to: BigInt(state.gate), selector: BigInt(hash.getSelectorFromName("register_agent")), calldata }] };
   const { id } = await relayer.propose({ vault: BigInt(state.vault), action });
   const { transactionHash } = await relayer.execute({ vault: BigInt(state.vault), id, action });
@@ -105,7 +106,7 @@ if (cmd === "pay") {
   const { proof, proof_facts: proofFacts } = proved.result;
   console.log(`1. proof generated in ${((Date.now() - t0) / 1000).toFixed(1)} s (${(JSON.stringify(proof).length / 1024).toFixed(0)} KB)`);
   // 4. The relayer waits for the hub's request for this exact transaction.
-  relayer.expect({ vault: BigInt(state.vault), pathId: v.chainPath(ROLE_PATH, tx.chainId), foreign: { evmTx: tx } });
+  relayer.expect({ path: walletPathOf(tx.chainId), foreign: { evmTx: tx } });
   relayer.cursor = await provider.events({ address: state.hub, keys: [[]], fromBlock: 10 ** 12 }).then((r) => r.lastBlock);
   // 5. Publish on Starknet with the proof: only the hash, a nullifier and a note are public.
   const { Account, RpcProvider } = await import("starknet");

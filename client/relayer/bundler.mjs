@@ -9,7 +9,7 @@
 // split in two and each half retried, so one bad request never blocks the others.
 // Adapters: prover.prove({ block, virtualTx }) -> { proof, proofFacts, messages },
 //           starknet.publish(calldata, { proof, proofFacts }) -> { transactionHash, receipt },
-//           starknet.role(roleId) -> { vault, publicKey, policyCommitment, pathId, budgetEpoch, active },
+//           starknet.isKnownRoot(root) -> bool (the shared gate's current or recent roots),
 //           starknet.provingBlock() -> block number to prove against,
 //           starknet.blockTimestamp(block) -> its timestamp (budget windows roll at it).
 import { num } from "starknet";
@@ -17,16 +17,34 @@ import * as g from "../gate.mjs";
 
 const ERC20_TRANSFER = "a9059cbb";
 
-/** Off-chain mirror of the gate's per-request checks that do not need chain state. */
-export function precheck(request, role, now) {
-  const { tx, policy } = request;
-  if (!role?.active) return "unknown role";
-  if (g.policyCommitment(policy) !== BigInt(role.policyCommitment)) return "policy does not match the role";
+/** Off-chain mirror of the gate's per-request checks. `rootKnown`: whether the gate knows the root
+ *  the request's leaf opens to (a role revoked, updated or never inserted opens to none). */
+export function precheck(request, rootKnown, now) {
+  const { tx, policy, opening } = request;
+  const inner = g.roleInner({ ...opening, policyCommitment: g.policyCommitment(policy) });
+  const root = g.merkleRoot(g.roleLeaf(opening.vault, inner), opening.index, opening.siblings);
+  if (root !== BigInt(request.root) || !rootKnown) return "unknown role";
   if (BigInt(now) > BigInt(policy.expiresAt)) return "role expired";
   if (!policy.chainIds.map(Number).includes(Number(tx.chainId))) return "chain not allowed";
   if (BigInt(tx.value) > BigInt(policy.maxValue)) return "value over limit";
   if (BigInt(tx.gas) * BigInt(tx.maxFeePerGas) > BigInt(policy.maxGasCost)) return "gas over limit";
   const to = BigInt(tx.to);
+  if (request.permission) {
+    // The permission it opens: in the role's tree, for this chain, target and function (the
+    // conditions are evaluated by the proof).
+    const { permission, index, siblings } = request.permission;
+    let node = g.permissionLeaf(permission);
+    let position = BigInt(index);
+    for (const sibling of siblings) {
+      node = position % 2n === 0n ? g.hashPair(node, sibling) : g.hashPair(sibling, node);
+      position /= 2n;
+    }
+    if (siblings.length !== Number(policy.permissionsDepth ?? 0) || node !== BigInt(policy.permissionsRoot ?? 0)) return "permission not in the role";
+    if (Number(permission.chainId) !== Number(tx.chainId) || BigInt(permission.target) !== to) return "function not allowed";
+    if (BigInt(tx.value) > BigInt(permission.maxValue ?? 0)) return "value over limit";
+    if (!permission.anyFunction && !String(tx.data ?? "0x").replace(/^0x/, "").startsWith(Number(permission.selector).toString(16).padStart(8, "0"))) return "function not allowed";
+    return null;
+  }
   if (policy.allowedTargets.some((t) => BigInt(t) === to)) return null;
   const limit = policy.erc20Limits.find((l) => BigInt(l.token) === to);
   if (!limit) return "target not allowed";
@@ -48,8 +66,7 @@ export class Bundler {
   }
 
   async submit(request) {
-    const role = await this.starknet.role(request.roleId);
-    const refused = precheck(request, role, this.now());
+    const refused = precheck(request, await this.starknet.isKnownRoot(request.root), this.now());
     if (refused) throw new Error(`refused: ${refused}`);
     return new Promise((resolve, reject) => {
       this.queue.push({ request, resolve, reject });

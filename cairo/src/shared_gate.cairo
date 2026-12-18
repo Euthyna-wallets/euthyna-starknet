@@ -1,74 +1,83 @@
 //! Shared role gate: hidden rules for every vault's roles (AI agents, employees), proven in
-//! batches by a bundler.
+//! batches by a bundler, published without naming any vault or role.
 //!
 //! Like an ERC-4337 bundler, the Euthyna relayer collects role requests from many vaults, checks
 //! them, proves them together in ONE virtual execution (`authorize_batch`) and publishes them in
 //! ONE transaction (`publish_batch`): the proof and its publication are paid once per batch.
 //!
-//! - Each role belongs to the vault that registered it; only that vault manages it.
-//! - Each request is checked as in `RoleGate`: agent signature, hidden policy against its
-//!   commitment, transaction rules, Ethereum-state conditions, private rolling budget. A budget
-//!   note created earlier in the same batch can be spent later in it (several payments of one
-//!   role).
-//! - The batch emits one L2->L1 message listing, per request: role, vault, wallet, chain, policy
-//!   commitment, budget epoch, transaction hash, budget nullifier, new budget note. Policies and
-//!   budget states never appear.
-//! - Each role signs with one wallet per chain, `chain_path(role path, chain)` (see `vault_hub`).
-//! - `publish_batch` checks the proof carries that message, that every role still has the proven
-//!   policy and epoch, consumes the budget notes in order, then asks the hub to sign each hash with
-//!   the role's vault wallet.
+//! - Roles are leaves of a Merkle tree (`role_tree`). A vault inserts, updates and revokes its own
+//!   leaves; the gate computes each leaf from the caller, so a leaf always names the vault that
+//!   inserted it.
+//! - A request proves it opens a leaf of a recent root (index and leaf stay hidden), is signed by
+//!   the role's key, meets the hidden policy (transaction rules, Ethereum-state conditions) and
+//!   spends a private budget note.
+//! - The batch emits one L2->L1 message listing, per request: root, wallet path, chain,
+//!   transaction hash, budget nullifier, new budget note. No vault, no role, no policy, no budget.
+//! - `publish_batch` checks the proof carries that message and each root is recent, consumes the
+//!   budget notes in order, then asks the hub to sign each hash with its wallet path.
+//!
+//! Revocation (and any update) takes effect once the roots before it are too old: within
+//! `proof_validity_blocks` blocks.
 use starknet::ContractAddress;
 use starknet::account::Call;
 use crate::eth_tx::Eip1559Tx;
 use crate::gate_policy::GatePolicy;
 use crate::role_gate::BudgetWitness;
 
-pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V2';
-pub const ENTRY_LEN: usize = 10;
+pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V3';
+pub const ENTRY_LEN: usize = 7;
+pub const ROLE_SIG_TAG: felt252 = 'EUTHYNA_ROLE_SIG_V2';
+pub const ROLE_NOTE_TAG: felt252 = 'EUTHYNA_ROLE_NOTE_V1';
+pub const ROLE_NF_TAG: felt252 = 'EUTHYNA_ROLE_NF_V1';
 
 pub mod errors {
     pub const NOT_A_VAULT: felt252 = 'NOT_A_VAULT';
     pub const NOT_ROLE_VAULT: felt252 = 'NOT_ROLE_VAULT';
-    pub const ROLE_EXISTS: felt252 = 'ROLE_EXISTS';
-    pub const UNKNOWN_ROLE: felt252 = 'UNKNOWN_ROLE';
     pub const BAD_REQUEST: felt252 = 'BAD_REQUEST';
     pub const EMPTY_BATCH: felt252 = 'EMPTY_BATCH';
-    pub const STALE_ROLE: felt252 = 'STALE_ROLE';
+    pub const STALE_ROOT: felt252 = 'STALE_ROOT';
+    pub const UNKNOWN_BUDGET_NOTE: felt252 = 'UNKNOWN_BUDGET_NOTE';
     pub const BUDGET_NOTE_SPENT: felt252 = 'BUDGET_NOTE_SPENT';
+    pub const BUDGET_NOTE_EXISTS: felt252 = 'BUDGET_NOTE_EXISTS';
+    pub const BAD_SIGNATURE: felt252 = 'BAD_SIGNATURE';
+    pub const BAD_INNER: felt252 = 'BAD_INNER';
+    pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
+    pub const BAD_OWNER_TAG: felt252 = 'BAD_OWNER_TAG';
 }
 
-#[derive(Serde, Copy, Drop, PartialEq, Debug, starknet::Store)]
-pub struct Role {
-    pub vault: ContractAddress,
+/// What opens a role leaf (known to the role, its vault's owners and the prover).
+#[derive(Serde, Copy, Drop, PartialEq, Debug)]
+pub struct RoleOpening {
+    /// A vault contract's address, or a shielded vault's id.
+    pub vault: felt252,
     pub public_key: felt252,
-    pub policy_commitment: felt252,
-    /// Vault wallet the role may use (MPC derivation "euthyna/<vault>/<path_id>").
-    pub path_id: felt252,
-    pub budget_epoch: felt252,
-    pub active: bool,
+    pub wallet_secret: felt252,
+    pub role_secret: felt252,
+    pub epoch: felt252,
+    pub index: u64,
+    pub siblings: Span<felt252>,
 }
 
 /// One role request, as the bundler receives it (never published).
 #[derive(Serde, Drop)]
 pub struct RoleRequest {
-    pub role_id: felt252,
+    pub role: RoleOpening,
     pub tx: Eip1559Tx,
     pub policy: GatePolicy,
+    /// The permission this transaction uses, when it is not covered by the simple rules (0 or 1).
+    pub permission: Span<crate::conditions::PermissionWitness>,
     pub witness: BudgetWitness,
     pub state_blocks: Span<u256>,
     pub r: felt252,
     pub s: felt252,
 }
 
-/// One published authorization.
+/// One published authorization: nothing in it names a vault or a role.
 #[derive(Serde, Copy, Drop, PartialEq, Debug)]
 pub struct BatchEntry {
-    pub role_id: felt252,
-    pub vault: ContractAddress,
+    pub root: felt252,
     pub path_id: felt252,
     pub chain_id: u64,
-    pub policy_commitment: felt252,
-    pub budget_epoch: felt252,
     pub payload_hash: u256,
     pub budget_nullifier: felt252,
     pub new_budget_note: felt252,
@@ -77,22 +86,32 @@ pub struct BatchEntry {
 #[starknet::interface]
 pub trait ISharedGate<T> {
     fn get_hub(self: @T) -> ContractAddress;
-    fn get_role(self: @T, role_id: felt252) -> Role;
+    fn get_root(self: @T) -> felt252;
+    fn is_known_root(self: @T, root: felt252) -> bool;
+    fn get_next_index(self: @T) -> u64;
+    /// Node of the role tree (level 0: leaves), zero subtree roots where nothing was inserted.
+    fn get_node(self: @T, level: u32, index: u64) -> felt252;
+    fn get_leaf_vault(self: @T, index: u64) -> ContractAddress;
     fn is_budget_note(self: @T, commitment: felt252) -> bool;
     fn is_budget_nullifier(self: @T, nullifier: felt252) -> bool;
-    /// Called by a vault (an approved `Action::Call`): the role belongs to that vault.
-    fn register_role(
-        ref self: T,
-        role_id: felt252,
-        public_key: felt252,
-        policy_commitment: felt252,
-        path_id: felt252,
-        initial_budget_note: felt252,
+    /// Called by a vault (an approved `Action::Call`): inserts `role_leaf(caller, inner)` and the
+    /// role's first budget note. Returns the leaf index.
+    fn register_role(ref self: T, inner: felt252, budget_note: felt252) -> u64;
+    /// The leaf's vault replaces it (new key, policy, wallet or epoch). `budget_note`: the first
+    /// note of a new epoch (0: none).
+    fn update_role(ref self: T, index: u64, inner: felt252, budget_note: felt252);
+    fn revoke_role(ref self: T, index: u64);
+    /// Shielded vaults only: inserts a leaf the proof computed from the vault's hidden id.
+    /// `owner_tag`: a hash only that vault can reproduce, required to change the leaf later.
+    fn insert_shielded_role(
+        ref self: T, leaf: felt252, budget_note: felt252, owner_tag: felt252,
+    ) -> u64;
+    /// Shielded vaults only: replaces (or revokes, leaf 0) a leaf whose owner tag the proof
+    /// reproduced.
+    fn set_shielded_role(
+        ref self: T, index: u64, owner_tag: felt252, leaf: felt252, budget_note: felt252,
     );
-    fn set_role_policy(ref self: T, role_id: felt252, policy_commitment: felt252);
-    fn set_role_key(ref self: T, role_id: felt252, public_key: felt252);
-    fn reset_budget(ref self: T, role_id: felt252, budget_note: felt252);
-    fn revoke_role(ref self: T, role_id: felt252);
+    fn get_leaf_owner_tag(self: @T, index: u64) -> felt252;
     /// Real transaction, with the batch proof attached.
     fn publish_batch(ref self: T, entries: Span<BatchEntry>);
 }
@@ -103,15 +122,45 @@ pub trait IVirtualBatchAccount<T> {
     fn __execute__(ref self: T, calls: Array<Call>);
 }
 
+/// What the role's key signs: this gate, its role leaf and the transaction hash.
+pub fn role_request_hash(
+    chain_id: felt252, gate: ContractAddress, leaf: felt252, payload_hash: u256,
+) -> felt252 {
+    core::poseidon::poseidon_hash_span(
+        array![
+            ROLE_SIG_TAG, chain_id, gate.into(), leaf, payload_hash.low.into(),
+            payload_hash.high.into(),
+        ]
+            .span(),
+    )
+}
+
+/// A budget note of a role: only the role secret links it to the role.
+pub fn role_note_commitment(
+    gate: ContractAddress,
+    role_secret: felt252,
+    epoch: felt252,
+    note: @crate::role_gate::BudgetNote,
+) -> felt252 {
+    core::poseidon::poseidon_hash_span(
+        array![
+            ROLE_NOTE_TAG, gate.into(), role_secret, epoch, (*note.window_start).into(),
+            (*note.spent).low.into(), (*note.spent).high.into(), *note.salt,
+        ]
+            .span(),
+    )
+}
+
+pub fn role_note_nullifier(gate: ContractAddress, role_secret: felt252, salt: felt252) -> felt252 {
+    core::poseidon::poseidon_hash_span(array![ROLE_NF_TAG, gate.into(), role_secret, salt].span())
+}
+
 pub fn batch_message_body(entries: Span<BatchEntry>) -> Array<felt252> {
     let mut body = array![BATCH_TAG, entries.len().into()];
     for entry in entries {
-        body.append(*entry.role_id);
-        body.append((*entry.vault).into());
+        body.append(*entry.root);
         body.append(*entry.path_id);
         body.append((*entry.chain_id).into());
-        body.append(*entry.policy_commitment);
-        body.append(*entry.budget_epoch);
         body.append((*entry.payload_hash).low.into());
         body.append((*entry.payload_hash).high.into());
         body.append(*entry.budget_nullifier);
@@ -124,6 +173,7 @@ pub fn batch_message_body(entries: Span<BatchEntry>) -> Array<felt252> {
 pub mod SharedGate {
     use core::dict::Felt252Dict;
     use core::ecdsa::check_ecdsa_signature;
+    use core::num::traits::Zero;
     use starknet::account::Call;
     use starknet::storage::{
         Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
@@ -131,29 +181,43 @@ pub mod SharedGate {
     };
     use starknet::syscalls::send_message_to_l1_syscall;
     use starknet::{
-        ContractAddress, SyscallResultTrait, VALIDATED, get_block_timestamp, get_caller_address,
-        get_contract_address, get_tx_info,
+        ContractAddress, SyscallResultTrait, VALIDATED, get_block_number, get_block_timestamp,
+        get_caller_address, get_contract_address, get_tx_info,
     };
     use crate::eth_tx::signing_hash;
     use crate::fact_registry::{
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
-    use crate::gate_policy::{EthStateCondition, check_eth_tx, gate_policy_commitment};
-    use crate::role_gate::{
-        agent_request_hash, budget_note_commitment, budget_nullifier, next_budget_note,
+    use crate::gate_policy::{EthStateCondition, check_eth_tx_with, gate_policy_commitment};
+    use crate::role_gate::next_budget_note;
+    use crate::role_tree::{
+        ROLE_TREE_DEPTH, hash_pair, merkle_root, role_inner, role_leaf, wallet_path, zero_node,
     };
+    use crate::vault::DOMAIN_SECP256K1;
     use crate::vault_hub::{IVaultHubDispatcher, IVaultHubDispatcherTrait};
     use crate::virtual_os::{
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
     };
-    use super::{BatchEntry, Role, RoleRequest, batch_message_body, errors};
+    use super::{
+        BatchEntry, RoleRequest, batch_message_body, errors, role_note_commitment,
+        role_note_nullifier, role_request_hash,
+    };
 
     #[storage]
     struct Storage {
         hub: ContractAddress,
         fact_registry: ContractAddress,
         proof_validity_blocks: u64,
-        roles: Map<felt252, Role>,
+        /// (level, index) -> node; unset nodes are the zero subtree roots.
+        nodes: Map<(u32, u64), felt252>,
+        zeros: Map<u32, felt252>,
+        next_index: u64,
+        root: felt252,
+        /// Block at which a root stopped being current (0: never was, or is current).
+        root_retired_at: Map<felt252, u64>,
+        leaf_vault: Map<u64, ContractAddress>,
+        /// Leaves of shielded vaults: a hash of the vault's id (never published) and a salt.
+        leaf_owner_tag: Map<u64, felt252>,
         budget_notes: Map<felt252, bool>,
         budget_nullifiers: Map<felt252, bool>,
     }
@@ -161,23 +225,18 @@ pub mod SharedGate {
     #[event]
     #[derive(Drop, starknet::Event)]
     pub enum Event {
-        RoleRegistered: RoleRegistered,
-        RoleUpdated: RoleUpdated,
+        RoleLeaf: RoleLeaf,
         BatchPublished: BatchPublished,
     }
 
+    /// A leaf was inserted, replaced or revoked (leaf 0). The vault is public at this point (it is
+    /// the caller); the leaf hides the role, and requests never say which leaf they open.
     #[derive(Drop, starknet::Event)]
-    pub struct RoleRegistered {
+    pub struct RoleLeaf {
         #[key]
-        pub role_id: felt252,
-        #[key]
-        pub vault: ContractAddress,
-    }
-
-    #[derive(Drop, starknet::Event)]
-    pub struct RoleUpdated {
-        #[key]
-        pub role_id: felt252,
+        pub index: u64,
+        pub leaf: felt252,
+        pub root: felt252,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -195,6 +254,12 @@ pub mod SharedGate {
         self.hub.write(hub);
         self.proof_validity_blocks.write(proof_validity_blocks);
         self.fact_registry.write(fact_registry);
+        let mut level = 0;
+        while level != ROLE_TREE_DEPTH + 1 {
+            self.zeros.write(level, zero_node(level));
+            level += 1;
+        }
+        self.root.write(zero_node(ROLE_TREE_DEPTH));
     }
 
     #[abi(embed_v0)]
@@ -203,8 +268,24 @@ pub mod SharedGate {
             self.hub.read()
         }
 
-        fn get_role(self: @ContractState, role_id: felt252) -> Role {
-            self.roles.read(role_id)
+        fn get_root(self: @ContractState) -> felt252 {
+            self.root.read()
+        }
+
+        fn is_known_root(self: @ContractState, root: felt252) -> bool {
+            self.known_root(root)
+        }
+
+        fn get_next_index(self: @ContractState) -> u64 {
+            self.next_index.read()
+        }
+
+        fn get_node(self: @ContractState, level: u32, index: u64) -> felt252 {
+            self.node(level, index)
+        }
+
+        fn get_leaf_vault(self: @ContractState, index: u64) -> ContractAddress {
+            self.leaf_vault.read(index)
         }
 
         fn is_budget_note(self: @ContractState, commitment: felt252) -> bool {
@@ -215,66 +296,68 @@ pub mod SharedGate {
             self.budget_nullifiers.read(nullifier)
         }
 
-        fn register_role(
-            ref self: ContractState,
-            role_id: felt252,
-            public_key: felt252,
-            policy_commitment: felt252,
-            path_id: felt252,
-            initial_budget_note: felt252,
-        ) {
+        fn register_role(ref self: ContractState, inner: felt252, budget_note: felt252) -> u64 {
             let vault = get_caller_address();
             assert(
                 IVaultHubDispatcher { contract_address: self.hub.read() }.is_vault(vault),
                 errors::NOT_A_VAULT,
             );
-            assert(self.roles.read(role_id).public_key == 0, errors::ROLE_EXISTS);
-            assert(public_key != 0, errors::BAD_REQUEST);
-            self
-                .roles
-                .write(
-                    role_id,
-                    Role {
-                        vault,
-                        public_key,
-                        policy_commitment,
-                        path_id,
-                        budget_epoch: 0,
-                        active: true,
-                    },
-                );
-            self.budget_notes.write(initial_budget_note, true);
-            self.emit(RoleRegistered { role_id, vault });
+            assert(inner != 0, errors::BAD_INNER);
+            let index = self.next_index.read();
+            assert(index < self.capacity(), crate::role_tree::errors::TREE_FULL);
+            self.next_index.write(index + 1);
+            self.leaf_vault.write(index, vault);
+            self.add_note(budget_note);
+            self.set_leaf(index, role_leaf(vault.into(), inner));
+            index
         }
 
-        fn set_role_policy(ref self: ContractState, role_id: felt252, policy_commitment: felt252) {
-            let mut role = self.owned_role(role_id);
-            role.policy_commitment = policy_commitment;
-            self.roles.write(role_id, role);
-            self.emit(RoleUpdated { role_id });
+        fn update_role(ref self: ContractState, index: u64, inner: felt252, budget_note: felt252) {
+            let vault = self.owned(index);
+            assert(inner != 0, errors::BAD_INNER);
+            self.add_note(budget_note);
+            self.set_leaf(index, role_leaf(vault.into(), inner));
         }
 
-        fn set_role_key(ref self: ContractState, role_id: felt252, public_key: felt252) {
-            assert(public_key != 0, errors::BAD_REQUEST);
-            let mut role = self.owned_role(role_id);
-            role.public_key = public_key;
-            self.roles.write(role_id, role);
-            self.emit(RoleUpdated { role_id });
+        fn revoke_role(ref self: ContractState, index: u64) {
+            self.owned(index);
+            self.set_leaf(index, 0);
         }
 
-        fn reset_budget(ref self: ContractState, role_id: felt252, budget_note: felt252) {
-            let mut role = self.owned_role(role_id);
-            role.budget_epoch += 1;
-            self.roles.write(role_id, role);
-            self.budget_notes.write(budget_note, true);
-            self.emit(RoleUpdated { role_id });
+        fn insert_shielded_role(
+            ref self: ContractState, leaf: felt252, budget_note: felt252, owner_tag: felt252,
+        ) -> u64 {
+            let shielded = self.assert_shielded();
+            assert(leaf != 0, errors::BAD_INNER);
+            assert(owner_tag != 0, errors::BAD_OWNER_TAG);
+            let index = self.next_index.read();
+            assert(index < self.capacity(), crate::role_tree::errors::TREE_FULL);
+            self.next_index.write(index + 1);
+            self.leaf_vault.write(index, shielded);
+            self.leaf_owner_tag.write(index, owner_tag);
+            self.add_note(budget_note);
+            self.set_leaf(index, leaf);
+            index
         }
 
-        fn revoke_role(ref self: ContractState, role_id: felt252) {
-            let mut role = self.owned_role(role_id);
-            role.active = false;
-            self.roles.write(role_id, role);
-            self.emit(RoleUpdated { role_id });
+        fn set_shielded_role(
+            ref self: ContractState,
+            index: u64,
+            owner_tag: felt252,
+            leaf: felt252,
+            budget_note: felt252,
+        ) {
+            self.owned(index);
+            assert(
+                owner_tag != 0 && self.leaf_owner_tag.read(index) == owner_tag,
+                errors::BAD_OWNER_TAG,
+            );
+            self.add_note(budget_note);
+            self.set_leaf(index, leaf);
+        }
+
+        fn get_leaf_owner_tag(self: @ContractState, index: u64) -> felt252 {
+            self.leaf_owner_tag.read(index)
         }
 
         fn publish_batch(ref self: ContractState, entries: Span<BatchEntry>) {
@@ -286,17 +369,9 @@ pub mod SharedGate {
             );
             let hub = IVaultHubDispatcher { contract_address: self.hub.read() };
             for entry in entries {
-                // Only for the role as proven: a rotated policy, a reset budget or a revocation
-                // since the proof voids it.
-                let role = self.roles.read(*entry.role_id);
-                assert(
-                    role.active
-                        && role.vault == *entry.vault
-                        && role.path_id == *entry.path_id
-                        && role.policy_commitment == *entry.policy_commitment
-                        && role.budget_epoch == *entry.budget_epoch,
-                    errors::STALE_ROLE,
-                );
+                // A role updated or revoked since an old root no longer passes once that root is
+                // too old.
+                assert(self.known_root(*entry.root), errors::STALE_ROOT);
                 if *entry.budget_nullifier != 0 {
                     assert(
                         !self.budget_nullifiers.read(*entry.budget_nullifier),
@@ -305,10 +380,10 @@ pub mod SharedGate {
                     self.budget_nullifiers.write(*entry.budget_nullifier, true);
                     self.budget_notes.write(*entry.new_budget_note, true);
                 }
-                // The hub refuses a hash already requested for that vault wallet (no replay).
+                // The hub refuses a hash already requested for that wallet (no replay).
                 hub
                     .request_shared_signature(
-                        *entry.vault, *entry.path_id, (*entry.chain_id).into(), *entry.payload_hash,
+                        *entry.path_id, (*entry.chain_id).into(), *entry.payload_hash,
                     );
             }
             self.emit(BatchPublished { size: entries.len() });
@@ -343,34 +418,48 @@ pub mod SharedGate {
             let mut spent: Felt252Dict<bool> = Default::default();
             let mut entries: Array<BatchEntry> = array![];
             for request in requests {
-                let role = self.roles.read(*request.role_id);
-                assert(role.active, errors::UNKNOWN_ROLE);
+                let role = request.role;
+                // Who: a leaf of a recent root, opened in the proof only.
+                let inner = role_inner(
+                    *role.public_key,
+                    gate_policy_commitment(request.policy),
+                    *role.wallet_secret,
+                    *role.role_secret,
+                    *role.epoch,
+                );
+                let leaf = role_leaf(*role.vault, inner);
+                let root = merkle_root(leaf, *role.index, *role.siblings);
+                assert(self.known_root(root), errors::STALE_ROOT);
                 let payload_hash = signing_hash(request.tx);
-                let request_hash = agent_request_hash(
-                    chain_id, this, *request.role_id, payload_hash,
-                );
                 assert(
-                    check_ecdsa_signature(request_hash, role.public_key, *request.r, *request.s),
-                    errors::BAD_REQUEST,
+                    check_ecdsa_signature(
+                        role_request_hash(chain_id, this, leaf, payload_hash),
+                        *role.public_key,
+                        *request.r,
+                        *request.s,
+                    ),
+                    errors::BAD_SIGNATURE,
                 );
-                assert(
-                    gate_policy_commitment(request.policy) == role.policy_commitment,
-                    errors::BAD_REQUEST,
+                // What and when: the transaction against the hidden policy.
+                let amount = check_eth_tx_with(
+                    request.policy, request.tx, now, *request.permission,
                 );
-                let amount = check_eth_tx(request.policy, request.tx, now);
                 self.check_conditions(*request.policy.conditions, *request.state_blocks, now);
+                // How much: the role's private budget note.
                 let (nullifier, new_note) = if *request.policy.budget.period == 0 {
                     (0, 0)
                 } else {
                     let witness = request.witness;
-                    let current = budget_note_commitment(
-                        this, *request.role_id, role.budget_epoch, witness.note,
+                    let current = role_note_commitment(
+                        this, *role.role_secret, *role.epoch, witness.note,
                     );
                     assert(
                         self.budget_notes.read(current) || new_notes.get(current),
-                        crate::role_gate::errors::UNKNOWN_BUDGET_NOTE,
+                        errors::UNKNOWN_BUDGET_NOTE,
                     );
-                    let nullifier = budget_nullifier(this, *request.role_id, *witness.note.salt);
+                    let nullifier = role_note_nullifier(
+                        this, *role.role_secret, *witness.note.salt,
+                    );
                     assert(
                         !self.budget_nullifiers.read(nullifier) && !spent.get(nullifier),
                         errors::BUDGET_NOTE_SPENT,
@@ -384,21 +473,22 @@ pub mod SharedGate {
                         now,
                         *witness.new_salt,
                     );
-                    let new_note = budget_note_commitment(
-                        this, *request.role_id, role.budget_epoch, @next,
+                    let new_note = role_note_commitment(
+                        this, *role.role_secret, *role.epoch, @next,
                     );
                     new_notes.insert(new_note, true);
                     (nullifier, new_note)
                 };
+                // Where: the role's wallet on this chain; the vault stays inside the hash.
+                let chain: felt252 = (*request.tx.chain_id).into();
                 entries
                     .append(
                         BatchEntry {
-                            role_id: *request.role_id,
-                            vault: role.vault,
-                            path_id: role.path_id,
+                            root,
+                            path_id: wallet_path(
+                                *role.vault, *role.wallet_secret, DOMAIN_SECP256K1, chain,
+                            ),
                             chain_id: *request.tx.chain_id,
-                            policy_commitment: role.policy_commitment,
-                            budget_epoch: role.budget_epoch,
                             payload_hash,
                             budget_nullifier: nullifier,
                             new_budget_note: new_note,
@@ -412,11 +502,82 @@ pub mod SharedGate {
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
-        fn owned_role(self: @ContractState, role_id: felt252) -> Role {
-            let role = self.roles.read(role_id);
-            assert(role.public_key != 0, errors::UNKNOWN_ROLE);
-            assert(get_caller_address() == role.vault, errors::NOT_ROLE_VAULT);
-            role
+        fn assert_shielded(self: @ContractState) -> ContractAddress {
+            let shielded = IVaultHubDispatcher { contract_address: self.hub.read() }
+                .get_shielded_vaults();
+            assert(
+                shielded.is_non_zero() && get_caller_address() == shielded,
+                errors::NOT_SHIELDED_VAULTS,
+            );
+            shielded
+        }
+
+        fn capacity(self: @ContractState) -> u64 {
+            let mut capacity: u64 = 1;
+            let mut i = 0;
+            while i != ROLE_TREE_DEPTH {
+                capacity *= 2;
+                i += 1;
+            }
+            capacity
+        }
+
+        fn owned(self: @ContractState, index: u64) -> ContractAddress {
+            let vault = self.leaf_vault.read(index);
+            assert(vault.is_non_zero() && get_caller_address() == vault, errors::NOT_ROLE_VAULT);
+            vault
+        }
+
+        fn add_note(ref self: ContractState, note: felt252) {
+            if note == 0 {
+                return;
+            }
+            // Idempotent: another vault inserting the same commitment first cannot block this one
+            // (a note opens only with its role secret).
+            self.budget_notes.write(note, true);
+        }
+
+        fn node(self: @ContractState, level: u32, index: u64) -> felt252 {
+            let value = self.nodes.read((level, index));
+            if level == 0 || value != 0 {
+                value
+            } else {
+                self.zeros.read(level)
+            }
+        }
+
+        fn known_root(self: @ContractState, root: felt252) -> bool {
+            if root == self.root.read() {
+                return true;
+            }
+            let retired = self.root_retired_at.read(root);
+            retired != 0 && get_block_number() <= retired + self.proof_validity_blocks.read()
+        }
+
+        fn set_leaf(ref self: ContractState, index: u64, leaf: felt252) {
+            self.nodes.write((0, index), leaf);
+            let mut node = leaf;
+            let mut position = index;
+            let mut level = 0;
+            while level != ROLE_TREE_DEPTH {
+                let sibling = self.node(level, position ^ 1);
+                node =
+                    if position % 2 == 0 {
+                        hash_pair(node, sibling)
+                    } else {
+                        hash_pair(sibling, node)
+                    };
+                position /= 2;
+                level += 1;
+                self.nodes.write((level, position), node);
+            }
+            let old = self.root.read();
+            if old != node {
+                self.root_retired_at.write(old, get_block_number());
+                self.root_retired_at.write(node, 0);
+                self.root.write(node);
+            }
+            self.emit(RoleLeaf { index, leaf, root: node });
         }
 
         fn check_conditions(

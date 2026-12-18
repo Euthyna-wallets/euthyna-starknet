@@ -9,7 +9,10 @@
 //!    carries that exact message, consumes the budget note and emits
 //!    `Authorized { agent_id, path_id, payload_hash }`.
 //! 3. The hub signs `payload_hash` (the EIP-1559 signing hash) with the agent's wallet on the
-//!    transaction's chain, `chain_path(path_id, chain)`: one wallet per chain.
+//!    transaction's chain, `wallet_path(vault, path_id, secp256k1, chain)`: one wallet per chain.
+//!
+//! Legacy: this gate belongs to one vault and its records are public (agent, wallet secret). The
+//! shared gate (`shared_gate`) is the private one.
 //!
 //! Rolling budget: the agent's (window start, amount spent) lives in a private note. On chain
 //! there is only a set of note commitments and a set of nullifiers, both random-looking: nobody
@@ -44,7 +47,7 @@ pub mod errors {
 pub struct AgentRecord {
     pub public_key: felt252,
     pub policy_commitment: felt252,
-    /// Identifies the MPC derivation path the relay will sign with for this agent.
+    /// The vault wallet secret the agent signs with (see `role_tree::wallet_path`).
     pub path_id: felt252,
     /// Bumped by `reset_budget`: older budget notes become invalid.
     pub budget_epoch: felt252,

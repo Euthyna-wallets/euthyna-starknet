@@ -4,7 +4,8 @@ import { ec, hash, shortString } from "starknet";
 import { keccak256, serializeTransaction } from "viem";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
-export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V2");
+export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V3");
+export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V1");
 export const AGENT_SIG_TAG = tag("EUTHYNA_GATE_SIG_V1");
 export const BUDGET_NOTE_TAG = tag("EUTHYNA_BUDGET_NOTE_V1");
 export const BUDGET_NULLIFIER_TAG = tag("EUTHYNA_BUDGET_NF_V1");
@@ -54,8 +55,55 @@ export const encodePolicy = (p) => [
     ...u256(c.maxValue),
     BigInt(c.maxAge),
   ]),
+  BigInt(p.permissionsRoot ?? 0),
+  BigInt(p.permissionsDepth ?? 0),
+  BigInt(p.selfAddress ?? 0),
   BigInt(p.salt),
 ];
+
+// ------------------------------------------------------------------ Zodiac-style permissions
+//
+// `{ chainId, target, selector, anyFunction, maxValue, conditions: [{ parent, op, param, value }] }`
+// (`cairo/src/conditions.cairo`). A role's permissions are the leaves of a Merkle tree; its policy
+// keeps the root (`permissionsRoot`, `permissionsDepth`), a request opens only the one it uses.
+
+export const OP = { PASS: 0, AND: 1, OR: 2, NOR: 3, EQ: 10, GT: 11, LT: 12, EQ_SELF: 13, ALLOWANCE: 15, VALUE_LTE: 16 };
+
+export const encodePermission = (p) => [
+  BigInt(p.chainId), BigInt(p.target), BigInt(p.selector ?? 0), p.anyFunction ? 1n : 0n, ...u256(p.maxValue ?? 0),
+  ...span(p.conditions ?? [], (c) => [BigInt(c.parent ?? 0), BigInt(c.op), BigInt(c.param ?? 0), ...u256(c.value ?? 0)]),
+];
+
+export const permissionLeaf = (p) => poseidon([PERMISSION_TAG, ...encodePermission(p)]);
+
+/** The role's permission tree: `{ root, depth, witness(i) }` (`witness` is what a request carries). */
+export function permissionTree(permissions) {
+  const leaves = permissions.map(permissionLeaf);
+  let depth = 0;
+  while (1 << depth < Math.max(leaves.length, 1)) depth++;
+  const levels = [leaves.concat(Array((1 << depth) - leaves.length).fill(0n))];
+  for (let d = 0; d < depth; d++) {
+    const prev = levels[d];
+    const next = [];
+    for (let i = 0; i < prev.length; i += 2) next.push(hashPair(prev[i], prev[i + 1]));
+    levels.push(next);
+  }
+  return {
+    root: levels[depth][0],
+    depth,
+    witness(index) {
+      const siblings = [];
+      let position = index;
+      for (let d = 0; d < depth; d++) {
+        siblings.push(levels[d][position ^ 1]);
+        position >>= 1;
+      }
+      return { permission: permissions[index], index: BigInt(index), siblings };
+    },
+  };
+}
+
+export const encodePermissionWitness = (w) => [...encodePermission(w.permission), BigInt(w.index), ...span(w.siblings)];
 
 export const policyCommitment = (p) => poseidon([GATE_POLICY_TAG, ...encodePolicy(p)]);
 
@@ -116,22 +164,136 @@ export function authorizeCalldata({ chainId, gate, agentId, tx, policy, budget, 
 }
 
 // ------------------------------------------------------------------ shared gate (bundled roles)
+//
+// Roles are leaves of a Merkle tree (`role_tree`): `leaf = H(LEAF, vault, inner)`,
+// `inner = H(INNER, role key, policy commitment, wallet secret, role secret, epoch)`. A request
+// opens its leaf inside the proof; what is published names no vault and no role.
 
-export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V2");
-export const ENTRY_LEN = 10;
+export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V3");
+export const ENTRY_LEN = 7;
+export const ROLE_TREE_DEPTH = 20;
+export const LEAF_TAG = tag("EUTHYNA_ROLE_LEAF_V1");
+export const INNER_TAG = tag("EUTHYNA_ROLE_INNER_V1");
+export const ROLE_SIG_TAG = tag("EUTHYNA_ROLE_SIG_V2");
+export const ROLE_NOTE_TAG = tag("EUTHYNA_ROLE_NOTE_V1");
+export const ROLE_NF_TAG = tag("EUTHYNA_ROLE_NF_V1");
 export const AUTHORIZE_BATCH_SELECTOR = BigInt(hash.getSelectorFromName("authorize_batch"));
 
-/** A role request, signed by the role's key (agent or employee); sent to the bundler only. */
-export function roleRequest({ chainId, gate, roleId, tx, policy, note, newSalt, stateBlocks = [], roleKey }) {
+export const roleInner = ({ publicKey, policyCommitment: commitment, walletSecret, roleSecret, epoch = 0n }) =>
+  poseidon([INNER_TAG, BigInt(publicKey), BigInt(commitment), BigInt(walletSecret), BigInt(roleSecret), BigInt(epoch)]);
+
+export const roleLeaf = (vault, inner) => poseidon([LEAF_TAG, BigInt(vault), BigInt(inner)]);
+
+export const hashPair = (left, right) => poseidon([BigInt(left), BigInt(right)]);
+
+const ZEROS = (() => {
+  const zeros = [0n];
+  for (let i = 0; i < ROLE_TREE_DEPTH; i++) zeros.push(hashPair(zeros[i], zeros[i]));
+  return zeros;
+})();
+
+/** Mirror of the shared gate's role tree, rebuilt from its `RoleLeaf { index, leaf, root }`
+ *  events (public: the vault inserting a leaf is the caller anyway). */
+export class RoleTree {
+  constructor() {
+    this.nodes = new Map(); // `${level}:${index}` -> node
+    this.size = 0;
+  }
+
+  node(level, index) {
+    return this.nodes.get(`${level}:${index}`) ?? ZEROS[level];
+  }
+
+  /** Inserts or replaces (revoke: leaf 0) the leaf at `index`; returns the new root. */
+  set(index, leaf) {
+    let position = BigInt(index);
+    let node = BigInt(leaf);
+    this.nodes.set(`0:${position}`, node);
+    for (let level = 0; level < ROLE_TREE_DEPTH; level++) {
+      const sibling = this.node(level, position ^ 1n);
+      node = position % 2n === 0n ? hashPair(node, sibling) : hashPair(sibling, node);
+      position /= 2n;
+      this.nodes.set(`${level + 1}:${position}`, node);
+    }
+    this.size = Math.max(this.size, Number(index) + 1);
+    return node;
+  }
+
+  get root() {
+    return this.node(ROLE_TREE_DEPTH, 0n);
+  }
+
+  siblings(index) {
+    const out = [];
+    let position = BigInt(index);
+    for (let level = 0; level < ROLE_TREE_DEPTH; level++) {
+      out.push(this.node(level, position ^ 1n));
+      position /= 2n;
+    }
+    return out;
+  }
+
+  /** From `RoleLeaf` events in order (`{ index, leaf }`). */
+  static fromEvents(events) {
+    const tree = new RoleTree();
+    for (const e of events) tree.set(e.index, e.leaf);
+    return tree;
+  }
+}
+
+/** Root from a leaf, its index and its siblings (`role_tree::merkle_root`). */
+export function merkleRoot(leaf, index, siblings) {
+  if (siblings.length !== ROLE_TREE_DEPTH) throw new Error("bad Merkle path");
+  let node = BigInt(leaf);
+  let position = BigInt(index);
+  for (const sibling of siblings) {
+    node = position % 2n === 0n ? hashPair(node, sibling) : hashPair(sibling, node);
+    position /= 2n;
+  }
+  return node;
+}
+
+export const roleRequestHash = ({ chainId, gate, leaf, payloadHash }) =>
+  poseidon([ROLE_SIG_TAG, BigInt(chainId), BigInt(gate), BigInt(leaf), ...u256(payloadHash)]);
+
+export const roleNoteCommitment = ({ gate, roleSecret, epoch = 0n, note }) =>
+  poseidon([ROLE_NOTE_TAG, BigInt(gate), BigInt(roleSecret), BigInt(epoch), BigInt(note.windowStart), ...u256(note.spent), BigInt(note.salt)]);
+
+export const roleNoteNullifier = ({ gate, roleSecret, salt }) =>
+  poseidon([ROLE_NF_TAG, BigInt(gate), BigInt(roleSecret), BigInt(salt)]);
+
+/** What a vault inserts for a role (`register_role(inner, first note)`), and what the role keeps.
+ *  `roleKey`: the role's Stark private key. */
+export function newRole({ gate, vault, roleKey, policy, walletSecret, roleSecret = randomSalt(), epoch = 0n, firstNote = { windowStart: 0n, spent: 0n, salt: randomSalt() } }) {
+  const publicKey = BigInt(ec.starkCurve.getStarkKey(roleKey));
+  const inner = roleInner({ publicKey, policyCommitment: policyCommitment(policy), walletSecret, roleSecret, epoch });
+  return {
+    vault: BigInt(vault), roleKey, publicKey, policy, walletSecret: BigInt(walletSecret), roleSecret: BigInt(roleSecret), epoch: BigInt(epoch),
+    inner, leaf: roleLeaf(vault, inner), note: firstNote,
+    firstNoteCommitment: roleNoteCommitment({ gate, roleSecret, epoch, note: firstNote }),
+  };
+}
+
+/** A role request, signed by the role's key (agent or employee); sent to the bundler only.
+ *  `role`: from `newRole`, with its leaf `index`; `tree`: the current `RoleTree`. */
+export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, note, newSalt, stateBlocks = [], permission }) {
   const payloadHash = ethSigningHash(tx);
-  const sig = ec.starkCurve.sign(`0x${agentRequestHash({ chainId, gate, agentId: roleId, payloadHash }).toString(16)}`, roleKey);
-  return { roleId: BigInt(roleId), tx, policy, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s, payloadHash };
+  const leaf = roleLeaf(role.vault, roleInner({ ...role, policyCommitment: policyCommitment(role.policy) }));
+  const sig = ec.starkCurve.sign(`0x${roleRequestHash({ chainId, gate, leaf, payloadHash }).toString(16)}`, role.roleKey);
+  const path = siblings ?? tree.siblings(index);
+  return {
+    opening: { vault: role.vault, publicKey: role.publicKey, walletSecret: role.walletSecret, roleSecret: role.roleSecret, epoch: role.epoch, index: BigInt(index), siblings: path },
+    leaf, root: merkleRoot(leaf, index, path),
+    tx, policy: role.policy, permission, note, newSalt: BigInt(newSalt ?? 0n), stateBlocks, r: sig.r, s: sig.s, payloadHash,
+  };
 }
 
 const encodeRoleRequest = (q) => [
-  q.roleId,
+  q.opening.vault, q.opening.publicKey, q.opening.walletSecret, q.opening.roleSecret, q.opening.epoch, q.opening.index,
+  ...span(q.opening.siblings),
   ...encodeTx(q.tx),
   ...encodePolicy(q.policy),
+  ...span(q.permission ? [q.permission] : [], encodePermissionWitness),
   BigInt(q.note?.windowStart ?? 0n), ...u256(q.note?.spent ?? 0n), BigInt(q.note?.salt ?? 0n), BigInt(q.newSalt ?? 0n),
   ...span(q.stateBlocks, (b) => u256(b)),
   BigInt(q.r),
@@ -144,8 +306,8 @@ export function authorizeBatchExecuteCalldata(gate, requests) {
   return [1n, BigInt(gate), AUTHORIZE_BATCH_SELECTOR, BigInt(calldata.length), ...calldata];
 }
 
-/** Entries of a batch L2->L1 message payload [class_hash, TAG, n, ENTRY_LEN felts per entry].
- *  `pathId` is the role's path; the wallet that signs is `chainPath(pathId, chainId)`. */
+/** Entries of a batch L2->L1 message payload [class_hash, TAG, n, ENTRY_LEN felts per entry]:
+ *  root, wallet path, chain, hash, budget nullifier, new budget note. */
 export function decodeBatchMessage(payload) {
   const felts = payload.map(BigInt);
   if (felts[1] !== BATCH_TAG) throw new Error("not a batch message");
@@ -153,8 +315,8 @@ export function decodeBatchMessage(payload) {
   if (felts.length !== 3 + ENTRY_LEN * n) throw new Error("malformed batch message");
   const entries = [];
   for (let i = 0; i < n; i++) {
-    const [roleId, vault, pathId, chainId, policyCommitment, budgetEpoch, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
-    entries.push({ roleId, vault, pathId, chainId, policyCommitment, budgetEpoch, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
+    const [root, path, chainId, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
+    entries.push({ root, path, chainId, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
   }
   return entries;
 }
@@ -162,5 +324,5 @@ export function decodeBatchMessage(payload) {
 /** Calldata of `publish_batch(Span<BatchEntry>)`. */
 export const publishBatchCalldata = (entries) => [
   BigInt(entries.length),
-  ...entries.flatMap((e) => [e.roleId, e.vault, e.pathId, BigInt(e.chainId), e.policyCommitment, e.budgetEpoch, ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
+  ...entries.flatMap((e) => [e.root, e.path, BigInt(e.chainId), ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
 ];

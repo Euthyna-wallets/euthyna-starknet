@@ -21,7 +21,7 @@ export function parseAction(json) {
   const big = (x) => BigInt(x);
   switch (name) {
     case "SignForeign":
-      return { SignForeign: { pathId: big(value.pathId), domain: big(value.domain), chain: v.chainTag(value.chain), payload: String(value.payload).replace(/^0x/, "") } };
+      return { SignForeign: { walletSecret: big(value.walletSecret), domain: big(value.domain), chain: v.chainTag(value.chain), payload: String(value.payload).replace(/^0x/, "") } };
     case "Call":
       return { Call: value.map((c) => ({ to: big(c.to), selector: big(c.selector), calldata: c.calldata.map(big) })) };
     case "ApproveHash":
@@ -43,13 +43,21 @@ export const parseEvmTx = (json) =>
 
 export const evmTxHash = (tx) => BigInt(keccak256(serializeTransaction({ type: "eip1559", accessList: [], ...tx })));
 
-export const requestKey = ({ vault, pathId, domain, payloadHash }) =>
-  [vault, pathId, domain, payloadHash].map((x) => BigInt(x).toString(16)).join(":");
+/** A signature request: one wallet path, one curve, one hash (the hub refuses it twice). */
+export const requestKey = ({ path, domain, payloadHash }) =>
+  [path, domain, payloadHash].map((x) => BigInt(x).toString(16)).join(":");
+
+/** `SignRequested` event: keys = [selector, path], data = [domain, hash.low, hash.high]. */
+export const parseSignRequested = (event) => ({
+  path: BigInt(event.keys[1]),
+  domain: BigInt(event.data[0]),
+  payloadHash: (BigInt(event.data[2]) << 128n) | BigInt(event.data[1]),
+});
 
 export class Relayer {
   /**
    * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock } , rpcUrl }
-   * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallet(vault, pathId, domain) -> { address } }
+   * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallet(path, domain) -> { address } }
    * @param evm { broadcast(chainId, rawTx) -> txHash | null } (null: no RPC for that chain)
    */
   constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {} }) {
@@ -85,8 +93,9 @@ export class Relayer {
   async execute({ vault, id, action, foreign }) {
     let expected = null;
     if (action.SignForeign) {
-      const { pathId, domain, payload } = action.SignForeign;
-      expected = { vault, pathId, domain, payloadHash: v.requestPayloadHash(domain, payload) };
+      const { walletSecret, domain, chain, payload } = action.SignForeign;
+      const path = v.walletPath({ vault, walletSecret, domain, chain });
+      expected = { path, domain, payloadHash: v.requestPayloadHash(domain, payload) };
       this.checkForeign(expected, foreign);
     }
     const { transactionHash } = await this.starknet.invoke([
@@ -107,12 +116,12 @@ export class Relayer {
     }
   }
 
-  /** Agent requests (role gate `publish`): the agent registers what it wants signed, the watcher
-   *  fulfills it when the hub emits the matching `SignRequested`. `pathId` is the wallet the hub
-   *  signs with: for a role, `chainPath(role path, chain)`. */
-  expect({ vault, pathId, domain = 0n, foreign }) {
+  /** Role requests (gate `publish`): the role registers what it wants signed, the watcher
+   *  fulfills it when the hub emits the matching `SignRequested`. `path` is the role's wallet on
+   *  the transaction's chain (`walletPath`). */
+  expect({ path, domain = 0n, foreign }) {
     const payloadHash = BigInt(domain) === 0n ? evmTxHash(foreign.evmTx) : v.requestPayloadHash(1, foreign.solanaMessage);
-    const request = { vault, pathId, domain, payloadHash };
+    const request = { path: BigInt(path), domain: BigInt(domain), payloadHash };
     const key = requestKey(request);
     this.pending.set(key, { ...request, foreign });
     return { key, payloadHash };
@@ -122,9 +131,7 @@ export class Relayer {
   async poll() {
     const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED)]], fromBlock: this.cursor });
     for (const event of events) {
-      const [pathId, domain, low, high] = event.data.map(BigInt);
-      const request = { vault: BigInt(event.keys[1]), pathId, domain, payloadHash: (high << 128n) | low };
-      const key = requestKey(request);
+      const key = requestKey(parseSignRequested(event));
       const pending = this.pending.get(key);
       if (!pending || this.done.has(key)) continue;
       try {
@@ -145,12 +152,12 @@ export class Relayer {
       match: (e) =>
         BigInt(e.from_address) === this.hub &&
         BigInt(e.keys[0]) === SIGN_REQUESTED &&
-        requestKey({ vault: e.keys[1], pathId: e.data[0], domain: e.data[1], payloadHash: (BigInt(e.data[3]) << 128n) | BigInt(e.data[2]) }) === key,
+        requestKey(parseSignRequested(e)) === key,
     });
     const isEvm = BigInt(request.domain) === v.DOMAIN_SECP256K1;
     const message = isEvm ? null : Buffer.from(request.foreign.solanaMessage).toString("hex");
     const sig = await this.near.sign(payload, message);
-    const { address: wallet } = await this.near.wallet(request.vault, request.pathId, request.domain);
+    const { address: wallet } = await this.near.wallet(request.path, request.domain);
     let result;
     if (isEvm) {
       const signature = { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id };

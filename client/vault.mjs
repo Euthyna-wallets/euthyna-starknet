@@ -13,9 +13,8 @@ const ACTION_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_ACTION_V1
 const APPROVAL_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_APPROVAL_V1"));
 const RECOVERY_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_RECOVERY_V1"));
 const OWNERS_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_OWNERS_V1"));
-const CHAIN_PATH_TAG = BigInt(shortString.encodeShortString("EUTHYNA_CHAIN_PATH_V1"));
-const WALLET_PATH_TAG = BigInt(shortString.encodeShortString("EUTHYNA_WALLET_PATH_V1"));
-const ROLE_PATH_TAG = BigInt(shortString.encodeShortString("EUTHYNA_ROLE_PATH_V1"));
+const WALLET_TAG = BigInt(shortString.encodeShortString("EUTHYNA_WALLET_V1"));
+const WALLET_SECRET_TAG = BigInt(shortString.encodeShortString("EUTHYNA_WALLET_SECRET_V1"));
 const ACTION_INDEX = {
   SignForeign: 0n, Call: 1n, ApproveHash: 2n, AddOwner: 3n, RemoveOwner: 4n, SetThreshold: 5n, SetAdminDelay: 6n,
   AddGuardian: 7n, RemoveGuardian: 8n, SetGuardianThreshold: 9n, SetRecoveryDelay: 10n, CancelRecovery: 11n,
@@ -44,7 +43,7 @@ const encodeCalls = (calls) => [
   ...calls.flatMap((c) => [BigInt(c.to), BigInt(c.selector), BigInt(c.calldata.length), ...c.calldata.map(BigInt)]),
 ];
 
-/** `action`: `{ SignForeign: { pathId, domain, chain, payload } }`, `{ Call: calls }`,
+/** `action`: `{ SignForeign: { walletSecret, domain, chain, payload } }`, `{ Call: calls }`,
  *  `{ ApproveHash: { account, hash } }`, `{ AddOwner: owner }`, `{ RemoveOwner: owner }`,
  *  `{ SetThreshold: n }`, `{ SetAdminDelay: seconds }`. */
 export function encodeAction(action) {
@@ -53,7 +52,7 @@ export function encodeAction(action) {
   if (index === undefined) throw new Error(`unknown action ${name}`);
   switch (name) {
     case "SignForeign":
-      return [index, BigInt(value.pathId), BigInt(value.domain), chainTag(value.chain), ...encodeByteArray(value.payload)];
+      return [index, BigInt(value.walletSecret), BigInt(value.domain), chainTag(value.chain), ...encodeByteArray(value.payload)];
     case "Call":
       return [index, ...encodeCalls(value)];
     case "ApproveHash":
@@ -122,12 +121,13 @@ export function requestPayloadHash(domain, payload) {
   return BigInt(keccak256(toHex(bytes)));
 }
 
-// ---------------------------------------------------------------- wallets: one per chain
+// ---------------------------------------------------------------- wallets
 //
-// Every wallet signs on one chain only (the hub binds a path to its first curve and chain), and its
-// path id is a random-looking felt: path ids are public (hub events, NEAR `sign` calls), so a label
-// such as "evm/treasury" would publish the wallet's purpose, and one path on two chains would link
-// the two addresses.
+// A wallet is `walletPath(vault, walletSecret, curve, chain)` (`role_tree::wallet_path`), and the
+// NEAR signer derives its key from `euthyna/<path>` alone. The path is public (hub events, NEAR
+// `sign` calls) but names no vault, and one wallet never serves two chains or two curves.
+// Secrets are derived per chain from the organisation's seed: an owners' `SignForeign` publishes
+// its secret, so one secret on several chains would link those wallets.
 
 /** Chain tag of a request: an EVM chain id (number / bigint) or a chain name, as a short string
  *  ("bitcoin", "bitcoin-testnet", "solana", "solana-devnet"...). */
@@ -141,23 +141,21 @@ export function chainTag(chain) {
 /** Curve of a chain: ed25519 for Solana, secp256k1 for EVM chains and Bitcoin. */
 export const domainOf = (chain) => (typeof chain === "string" && chain.startsWith("solana") ? DOMAIN_ED25519 : DOMAIN_SECP256K1);
 
-/** The wallet a role signs with on an EVM chain (`vault_hub::chain_path`). */
-export const chainPath = (pathId, chain) => poseidon([CHAIN_PATH_TAG, pathId, chainTag(chain)]);
-
 /** Random 248-bit seed: the organisation's wallets are derived from it. Kept by the owners, never
  *  published. */
-export const randomWalletSeed = () => BigInt(`0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`);
+export const randomSecret = () => BigInt(`0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`);
+export const randomWalletSeed = randomSecret;
 
-/** Path id of the organisation's `index`-th wallet on `chain`. */
-export const walletPathId = ({ seed, chain, index = 0 }) =>
-  poseidon([WALLET_PATH_TAG, BigInt(seed), chainTag(chain), BigInt(index)]);
+/** Secret of the organisation's `index`-th wallet on `chain`. */
+export const walletSecret = ({ seed, chain, index = 0 }) =>
+  poseidon([WALLET_SECRET_TAG, BigInt(seed), chainTag(chain), BigInt(index)]);
 
-/** Path id of a role (its wallets are `chainPath(rolePath, chain)`). */
-export const rolePathId = ({ seed, index = 0 }) => poseidon([ROLE_PATH_TAG, BigInt(seed), BigInt(index)]);
+/** The wallet's path: what the hub emits and the NEAR signer derives from. */
+export const walletPath = ({ vault, walletSecret: secret, domain, chain }) =>
+  poseidon([WALLET_TAG, BigInt(vault), BigInt(secret), BigInt(domain ?? domainOf(chain)), chainTag(chain)]);
 
-/** Wallet derivation path, as `near/euthyna-signer` builds it. */
-export const walletPath = (vault, pathId) =>
-  `euthyna/${BigInt(vault).toString(16).padStart(64, "0")}/${BigInt(pathId).toString(16).padStart(64, "0")}`;
+/** NEAR MPC derivation path of a wallet path, as `near/euthyna-signer` builds it. */
+export const derivationPath = (path) => `euthyna/${BigInt(path).toString(16).padStart(64, "0")}`;
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function base58Encode(bytes) {
@@ -174,11 +172,11 @@ export function base58Encode(bytes) {
   return out;
 }
 
-/** One vault wallet: the key of `pathId` on one curve. secp256k1: `address` is the EVM address
+/** One wallet: the key of a wallet path on its curve. secp256k1: `address` is the EVM address
  *  (`publicKey` gives the Bitcoin one); ed25519: `address` is the Solana address (the key itself).
  *  `mpcDomains` maps the vault's curve ids to the MPC network's domain ids. */
-export async function vaultWallet({ provider, mpc, signer, vault, pathId, domain = DOMAIN_SECP256K1, mpcDomains = { 0: 0, 1: 1 } }) {
-  const path = walletPath(vault, pathId);
+export async function vaultWallet({ provider, mpc, signer, path: wallet, domain = DOMAIN_SECP256K1, mpcDomains = { 0: 0, 1: 1 } }) {
+  const path = derivationPath(wallet);
   const curve = BigInt(domain);
   if (curve !== DOMAIN_SECP256K1 && curve !== DOMAIN_ED25519) throw new Error(`unknown curve ${domain}`);
   const key = await provider.callFunction({
