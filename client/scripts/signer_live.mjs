@@ -15,7 +15,7 @@ import { vaultWallet } from "../vault.mjs";
 const [cmd, accountId, ...rest] = process.argv.slice(2);
 const MPC = "v1.signer-prod.testnet";
 const DIR = path.join(os.homedir(), ".near-credentials", "testnet");
-const provider = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
+const provider = new JsonRpcProvider({ url: "https://test.rpc.fastnear.com" });
 const load = (id) => {
   const creds = JSON.parse(fs.readFileSync(path.join(DIR, `${id}.json`), "utf8"));
   return new Account(id, provider, new KeyPairSigner(KeyPair.fromString(creds.private_key)));

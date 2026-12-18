@@ -64,7 +64,7 @@ export async function makeAdapters(env) {
     },
   };
 
-  const nearRpc = new JsonRpcProvider({ url: env.NEAR_RPC ?? "https://rpc.testnet.near.org" });
+  const nearRpc = new JsonRpcProvider({ url: env.NEAR_RPC ?? "https://test.rpc.fastnear.com" });
   const creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".near-credentials", "testnet", `${env.NEAR_ACCOUNT}.json`), "utf8"));
   const nearAccount = new NearAccount(env.NEAR_ACCOUNT, nearRpc, new KeyPairSigner(KeyPair.fromString(creds.private_key)));
   const mpc = env.NEAR_MPC ?? "v1.signer-prod.testnet";

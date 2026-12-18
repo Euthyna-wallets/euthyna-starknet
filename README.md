@@ -36,6 +36,30 @@ a new signer arm, hence new addresses).
 | Client offline | `cd client && npm test` | Node 22 | 65 / 65 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints (NEAR, Starknet, 1Click, DNS) | 6 / 6 |
 
+Live run on Sepolia, 2026-12-18 (phases 2 to 5 contracts, this machine: i7-1360P, prover built
+from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` v0.10):
+
+- Classes: `EuthynaVault` `0x3a52afe4…fca5`, `SharedGate` `0x5ff4bd26…9cdf`, `ShieldedVaults`
+  `0x60ceccd8…fccc`, `VaultHub` `0x6a28f1d6…f6f` (declaring the four: ~175 STRK at 20 Gfri / L2 gas).
+- Hub `0x03fc1342ca720b73b78a73433a5fc71e18b8f39ac52bf04c35a329dd24ca50ce`, shared gate `0x0443147dca717cb258e5fa3f7da973a4b7087fe87a32ee5335cf0512e79435e6`,
+  shielded vaults `0x07c1c9b4fe26f6348ca798d11590e5eff2f57dbc6742506dc5cf46fd00b74f86`.
+- NEAR signer arm v6 `signer-v6.euthyna-sn-346360.testnet` (derivation `euthyna/<path>`), locked: no access key.
+- Role payments: proofs in **14 to 22 s** (221 s on 2 vCPU before), one `publish_batch` each:
+  1 payment `0x3f8c1255…b25d` (78.1 M L2 gas, 1.57 STRK); with Base Sepolia transfers signed by the
+  arm: `0x5200329b…3d37` → Base `0xef6262ea…b4cd`; a batch of 2 padded with 2 dummies
+  `0x562759a5…f8b` (83.6 M L2 gas, 1.68 STRK) → Base `0x3afce72a…9638`, `0xee453488…83e0`; after
+  locking the arm, 3 payments → Base `0x5c1d4328…5236`, `0x91ed861b…c8ad9`, `0x4fe15ec7…3e12`.
+- Shielded vault (two Ethereum owners, threshold 2): created `0x5327cff7…3bac`; each action synced
+  its state from the chain (sealed blob), proved in 14 to 15 s, published (`0x2b6dbd9d…e11`,
+  `0x5d43ae51…688`), signed by the arm and mined on Base Sepolia (`0x2cc8d9f9…2660`,
+  `0x22c0f9f1…ab3e`).
+- Attack on the live data (`client/scripts/attack_live.mjs`): 27 private values (role keys,
+  leaves, policy commitments, secrets, shielded owners, id and seed) searched in the calldata,
+  proof facts and events of every publication: none found. Role registrations show the vault and
+  the leaf, by design.
+- Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
+  tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
+
 Live runs on public test networks (2026-12-05):
 
 - NEAR testnet MPC attested a Starknet Sepolia event (`verify_foreign_transaction`, 12.9 s).

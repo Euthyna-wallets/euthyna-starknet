@@ -55,7 +55,7 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 - [ ] One proven `publish` on Starknet mainnet (0.14.4, same as Sepolia): the virtual OS program is
       accepted there.
 - [ ] The proofs hide their inputs (zero knowledge), not only prove them.
-- [ ] Proving time on a larger machine (221 s on 2 vCPU today).
+- [x] Proving time: 14 to 22 s per batch on a 16-thread i7 (221 s on 2 vCPU before).
 - [ ] NEAR Intents: can a deposit and a withdrawal be linked from `intents.near`'s public data?
       Found (live, 2026-12-18): 1Click quotes are `"confidentiality": "public"` by default;
       `"basic"` / `"advanced"` confidential intents exist and need a 1Click account (401
@@ -70,7 +70,8 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 - [x] Client: random wallet secrets per chain (`walletSecret(seed, chain, index)`), never labels;
       `vaultWallet` returns one wallet on one curve; a request without chain is refused.
 - [ ] NEAR vault (Euthyna repo): new vaults get a Bitcoin key of their own.
-- [ ] Redeploy on Sepolia (hub, shared gate, signer arm v6) and rerun the live scripts.
+- [x] Redeploy on Sepolia (hub, shared gate, shielded vaults, signer arm v6) and rerun the live
+      scripts (README, 2026-12-18).
 
 Done when: no key and no path serves two chains, so no computation gives an address on another
 chain from one address. The public link through the vault (in events and NEAR paths) is removed
@@ -89,7 +90,8 @@ in phase 2.
       publication's calldata and every event of a publication hold no vault, role key, leaf,
       policy commitment or secret. And a vault that copies another vault's wallet secret gets its
       own wallet (`test_a_vault_cannot_reach_another_vaults_wallet`).
-- [ ] The same attack against live data (Sepolia + NEAR testnet + Base Sepolia), after redeployment.
+- [x] The same attack against live data (`client/scripts/attack_live.mjs`): nothing private in any
+      publication.
 
 Known limits: owners' own signatures (`SignForeign`) of a public `EuthynaVault` stay linked to it
 (a shielded vault fixes that, phase 4);
@@ -131,7 +133,8 @@ Sepolia redeployment.
       and synced from the chain alone (`syncVault`: checked against the commitment, latest unspent).
       Owners' box keys come from a signature (Ethereum) or a passkey PRF: nothing new to keep.
 - [ ] The console uses it (onboarding, journal).
-- [ ] Live run on Sepolia (`client/scripts/shielded_live.mjs`).
+- [x] Live run on Sepolia (`client/scripts/shielded_live.mjs`): two owners, sealed state synced
+      from the chain, Base Sepolia transfers mined.
 
 Done when nobody can tell from public data how many owners a vault has, who they are, or who approved
 what: checked by `test_two_owners_sign_and_nothing_public_names_the_vault`. Owners' signatures of a

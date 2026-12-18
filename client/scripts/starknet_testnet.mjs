@@ -173,7 +173,7 @@ if (cmd === "loop") {
 
   // Any NEAR account can relay: the signer arm itself has no key left (locked).
   const creds = JSON.parse(fs.readFileSync(path.join(HOME, ".near-credentials", "testnet", `${nearRelayer}.json`), "utf8"));
-  const near = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
+  const near = new JsonRpcProvider({ url: "https://test.rpc.fastnear.com" });
   const relayer = new NearAccount(nearRelayer, near, new KeyPairSigner(KeyPair.fromString(creds.private_key)));
   const { payload } = await buildSignPayload({ rpcUrl: RPC, txHash: transaction_hash, match: v.isSignRequestedFrom(state.hub) });
   const t0 = Date.now();
@@ -192,7 +192,7 @@ if (cmd === "loop-sol") {
   const { transaction_hash } = await vaultDo({ SignForeign: { walletSecret, domain: 1n, chain: "solana-devnet", payload: message } });
   console.log("Starknet vault execute", transaction_hash);
   const creds = JSON.parse(fs.readFileSync(path.join(HOME, ".near-credentials", "testnet", `${nearRelayer}.json`), "utf8"));
-  const near = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
+  const near = new JsonRpcProvider({ url: "https://test.rpc.fastnear.com" });
   const relayer = new NearAccount(nearRelayer, near, new KeyPairSigner(KeyPair.fromString(creds.private_key)));
   const { payload } = await buildSignPayload({ rpcUrl: RPC, txHash: transaction_hash, match: v.isSignRequestedFrom(state.hub) });
   const t0 = Date.now();
