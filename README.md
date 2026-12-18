@@ -33,7 +33,7 @@ a new signer arm, hence new addresses).
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 14 / 14 |
-| Client offline | `cd client && npm test` | Node 22 | 63 / 63 |
+| Client offline | `cd client && npm test` | Node 22 | 65 / 65 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints (NEAR, Starknet, 1Click, DNS) | 6 / 6 |
 
 Live runs on public test networks (2026-12-05):

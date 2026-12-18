@@ -1,5 +1,6 @@
 // Euthyna vault client: action encoding (same Serde as `cairo/src/vault.cairo`), proposal hashes,
 // Ethereum owner approvals (`personal_sign`), and the vault's wallet addresses on other chains.
+import { bytesToBigInt, bytesToHex, hexToBytes, randomBytes } from "./bytes.mjs";
 import { hash, shortString } from "starknet";
 import { keccak256, toHex } from "viem";
 import { base58Decode } from "./mpc.mjs";
@@ -21,16 +22,16 @@ const ACTION_INDEX = {
 };
 
 const poseidon = (felts) => BigInt(hash.computePoseidonHashOnElements(felts.map((x) => BigInt(x))));
-const bytesOf = (value) => (typeof value === "string" ? Buffer.from(value.replace(/^0x/, ""), "hex") : Buffer.from(value));
+const bytesOf = (value) => (typeof value === "string" ? hexToBytes(value) : Uint8Array.from(value));
 
 /** Cairo `ByteArray` Serde: [full words (31 bytes)..., pending word, pending length]. */
 export function encodeByteArray(bytes) {
   const buf = bytesOf(bytes);
   const full = Math.floor(buf.length / 31);
   const out = [BigInt(full)];
-  for (let i = 0; i < full; i++) out.push(BigInt(`0x${buf.subarray(i * 31, i * 31 + 31).toString("hex")}`));
+  for (let i = 0; i < full; i++) out.push(bytesToBigInt(buf.subarray(i * 31, i * 31 + 31)));
   const rest = buf.subarray(full * 31);
-  out.push(rest.length ? BigInt(`0x${rest.toString("hex")}`) : 0n, BigInt(rest.length));
+  out.push(rest.length ? bytesToBigInt(rest) : 0n, BigInt(rest.length));
   return out;
 }
 
@@ -116,7 +117,7 @@ export function requestPayloadHash(domain, payload) {
   const bytes = bytesOf(payload);
   if (BigInt(domain) === DOMAIN_SECP256K1) {
     if (bytes.length !== 32) throw new Error("secp256k1 payload must be 32 bytes");
-    return BigInt(`0x${bytes.toString("hex")}`);
+    return bytesToBigInt(bytes);
   }
   return BigInt(keccak256(toHex(bytes)));
 }
@@ -143,7 +144,7 @@ export const domainOf = (chain) => (typeof chain === "string" && chain.startsWit
 
 /** Random 248-bit seed: the organisation's wallets are derived from it. Kept by the owners, never
  *  published. */
-export const randomSecret = () => BigInt(`0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`);
+export const randomSecret = () => bytesToBigInt(randomBytes(31));
 export const randomWalletSeed = randomSecret;
 
 /** Secret of the organisation's `index`-th wallet on `chain`. */
@@ -159,7 +160,7 @@ export const derivationPath = (path) => `euthyna/${BigInt(path).toString(16).pad
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function base58Encode(bytes) {
-  let value = BigInt(`0x${Buffer.from(bytes).toString("hex") || "0"}`);
+  let value = bytesToBigInt(Uint8Array.from(bytes));
   let out = "";
   while (value > 0n) {
     out = B58[Number(value % 58n)] + out;
@@ -187,7 +188,7 @@ export async function vaultWallet({ provider, mpc, signer, path: wallet, domain 
     return { path, domain: curve, publicKey: address, address };
   }
   const raw = base58Decode(key.replace("secp256k1:", ""));
-  return { path, domain: curve, publicKey: `0x04${raw.toString("hex")}`, address: `0x${keccak256(`0x${raw.toString("hex")}`).slice(-40)}` };
+  return { path, domain: curve, publicKey: `0x04${bytesToHex(raw)}`, address: `0x${keccak256(`0x${bytesToHex(raw)}`).slice(-40)}` };
 }
 
 export const isSignRequestedFrom = (hub) => (event) =>

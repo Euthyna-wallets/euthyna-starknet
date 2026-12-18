@@ -10,6 +10,7 @@
 // Keys: an owner's box key is X25519; `boxKeyFromSeed` derives it from 32 secret bytes (e.g. an
 // Ethereum signature of `BOX_KEY_MESSAGE`, or a passkey PRF output), so no new secret to keep.
 import { stateCommitment, stateNullifier } from "./shielded.mjs";
+import { base64UrlToBytes, bigIntToBytes, bytesToBigInt, hexToBytes } from "./bytes.mjs";
 
 const subtle = globalThis.crypto.subtle;
 const enc = new TextEncoder();
@@ -19,7 +20,7 @@ export const SLOTS = 16;
 export const BODY = 2048;
 const SLOT_LEN = 32 + 12 + 48;
 export const BOX_KEY_MESSAGE = "Euthyna: my key to read my vaults' state (v1). Sign only on app.euthyna.io.";
-const PKCS8_X25519 = Uint8Array.from(Buffer.from("302e020100300506032b656e04220420", "hex"));
+const PKCS8_X25519 = hexToBytes("302e020100300506032b656e04220420");
 
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const concat = (...parts) => {
@@ -38,7 +39,7 @@ export async function boxKeyFromSeed(seed) {
   const scalar = new Uint8Array(await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: enc.encode("euthyna-box-key"), info: new Uint8Array() }, material, 256));
   const privateKey = await subtle.importKey("pkcs8", concat(PKCS8_X25519, scalar), { name: "X25519" }, true, ["deriveBits"]);
   const jwk = await subtle.exportKey("jwk", privateKey);
-  return { publicKey: Uint8Array.from(Buffer.from(jwk.x, "base64url")), privateKey };
+  return { publicKey: base64UrlToBytes(jwk.x), privateKey };
 }
 
 export const randomBoxKey = () => boxKeyFromSeed(random(32));
@@ -59,7 +60,7 @@ const fromJson = (s) => JSON.parse(s, (_, v) => (typeof v === "string" && /^-?\d
 /** bytes -> felts: [byte length, 31-byte chunks...]. */
 export function bytesToFelts(bytes) {
   const felts = [BigInt(bytes.length)];
-  for (let i = 0; i < bytes.length; i += 31) felts.push(BigInt(`0x${Buffer.from(bytes.subarray(i, i + 31)).toString("hex") || "0"}`));
+  for (let i = 0; i < bytes.length; i += 31) felts.push(bytesToBigInt(bytes.subarray(i, i + 31)));
   return felts;
 }
 
@@ -68,7 +69,7 @@ export function feltsToBytes(felts) {
   const out = new Uint8Array(n);
   for (let k = 1, o = 0; o < n; k++, o += 31) {
     const len = Math.min(31, n - o);
-    out.set(Buffer.from(BigInt(felts[k]).toString(16).padStart(len * 2, "0"), "hex"), o);
+    out.set(bigIntToBytes(felts[k], len), o);
   }
   return out;
 }

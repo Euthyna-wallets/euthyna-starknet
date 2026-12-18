@@ -63,8 +63,8 @@ test("a Bitcoin wallet signs its own transaction: P2WPKH address, DER low-S, wit
     assert.ok(buf.includes(der));
     // DER: 30 len 02 lr r 02 ls s 01
     const lr = der[3];
-    const r = BigInt(`0x${der.subarray(4, 4 + lr).toString("hex")}`);
-    const s = BigInt(`0x${der.subarray(6 + lr, der.length - 1).toString("hex")}`);
+    const r = BigInt(`0x${Buffer.from(der.subarray(4, 4 + lr)).toString("hex")}`);
+    const s = BigInt(`0x${Buffer.from(der.subarray(6 + lr, der.length - 1)).toString("hex")}`);
     assert.ok(s <= 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n / 2n);
     const compact = Buffer.from(r.toString(16).padStart(64, "0") + s.toString(16).padStart(64, "0"), "hex");
     assert.ok(secp256k1.verify(compact, Buffer.from(hashes[k].toString(16).padStart(64, "0"), "hex"), rp.compressPubkey(account.publicKey), { prehash: false }));

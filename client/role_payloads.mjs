@@ -9,8 +9,10 @@
 //   { delegation: { chainId, address, nonce } }   (EIP-7702 authorization: a trading session)
 //   { bitcoin: { network, version, inputs: [{ txid (hex, serialized order), vout, amount, sequence }],
 //                outputs: [{ amount, script (hex) }], locktime, pubkeyHash (hex, 20 bytes) } }
-import { createHash } from "node:crypto";
+import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
+import { ripemd160 } from "@noble/hashes/legacy.js";
 import { bech32 } from "@scure/base";
+import { bytesToBigInt, bytesToHex, concatBytes, hexToBytes } from "./bytes.mjs";
 import { shortString } from "starknet";
 import { concat, encodeAbiParameters, hashDomain, hashMessage, keccak256, toHex } from "viem";
 import { hashAuthorization } from "viem/utils";
@@ -43,10 +45,10 @@ export function encodePayload(p) {
 export const typedDigest = (domainSeparator, encoded) =>
   BigInt(keccak256(concat(["0x1901", `0x${BigInt(domainSeparator).toString(16).padStart(64, "0")}`, keccak256(hex(encoded))])));
 
-const sha256 = (buf) => createHash("sha256").update(buf).digest();
+const sha256 = (buf) => nobleSha256(buf);
 const sha256d = (buf) => sha256(sha256(buf));
 const le = (v, n) => {
-  const b = Buffer.alloc(n);
+  const b = new Uint8Array(n);
   let x = BigInt(v);
   for (let i = 0; i < n; i++) {
     b[i] = Number(x & 0xffn);
@@ -54,17 +56,18 @@ const le = (v, n) => {
   }
   return b;
 };
-const varint = (n) => (n < 0xfd ? Buffer.from([n]) : Buffer.concat([Buffer.from([0xfd]), le(n, 2)]));
-const bytes = (h) => Buffer.from(String(h).replace(/^0x/, ""), "hex");
+const varint = (n) => (n < 0xfd ? Uint8Array.of(n) : concatBytes(Uint8Array.of(0xfd), le(n, 2)));
+const bytes = (h) => (h instanceof Uint8Array ? h : hexToBytes(h));
+const cat = (parts) => concatBytes(...parts);
 
 /** BIP143 signature hashes (SIGHASH_ALL) of every input, all spending P2WPKH `pubkeyHash`. */
 export function bip143Sighashes({ version = 2, inputs, outputs, locktime = 0 }, pubkeyHash) {
-  const prevouts = sha256d(Buffer.concat(inputs.flatMap((i) => [bytes(i.txid), le(i.vout, 4)])));
-  const sequences = sha256d(Buffer.concat(inputs.map((i) => le(i.sequence ?? 0xfffffffd, 4))));
-  const outs = sha256d(Buffer.concat(outputs.flatMap((o) => [le(o.amount, 8), varint(bytes(o.script).length), bytes(o.script)])));
-  const scriptCode = Buffer.concat([Buffer.from("1976a914", "hex"), bytes(pubkeyHash), Buffer.from("88ac", "hex")]);
+  const prevouts = sha256d(cat(inputs.flatMap((i) => [bytes(i.txid), le(i.vout, 4)])));
+  const sequences = sha256d(cat(inputs.map((i) => le(i.sequence ?? 0xfffffffd, 4))));
+  const outs = sha256d(cat(outputs.flatMap((o) => [le(o.amount, 8), varint(bytes(o.script).length), bytes(o.script)])));
+  const scriptCode = cat([hexToBytes("1976a914"), bytes(pubkeyHash), hexToBytes("88ac")]);
   return inputs.map((i) =>
-    BigInt(`0x${sha256d(Buffer.concat([le(version, 4), prevouts, sequences, bytes(i.txid), le(i.vout, 4), scriptCode, le(i.amount, 8), le(i.sequence ?? 0xfffffffd, 4), outs, le(locktime, 4), le(1, 4)])).toString("hex")}`),
+    bytesToBigInt(sha256d(cat([le(version, 4), prevouts, sequences, bytes(i.txid), le(i.vout, 4), scriptCode, le(i.amount, 8), le(i.sequence ?? 0xfffffffd, 4), outs, le(locktime, 4), le(1, 4)]))),
   );
 }
 
@@ -110,34 +113,34 @@ const compactU16 = (n) => {
     v >>= 7;
     if (v) b |= 0x80;
     out.push(b);
-    if (!v) return Buffer.from(out);
+    if (!v) return Uint8Array.from(out);
   }
 };
 
 /** A legacy Solana message: `keys` (hex 32 bytes), `header` [signers, readonly signed, readonly
  *  unsigned], `instructions: [{ program: key index, accounts: [key index], data: hex }]`. */
 export const solanaMessage = ({ header = [1, 0, 1], keys, blockhash = "11".repeat(32), instructions, v0 = false }) =>
-  `0x${Buffer.concat([
-    v0 ? Buffer.from([0x80]) : Buffer.alloc(0),
-    Buffer.from(header),
+  `0x${bytesToHex(cat([
+    v0 ? Uint8Array.of(0x80) : new Uint8Array(0),
+    Uint8Array.from(header),
     compactU16(keys.length), ...keys.map(bytes),
     bytes(blockhash),
     compactU16(instructions.length),
-    ...instructions.flatMap((ix) => [Buffer.from([ix.program]), compactU16(ix.accounts.length), Buffer.from(ix.accounts), compactU16(bytes(ix.data).length), bytes(ix.data)]),
-    v0 ? Buffer.from([0]) : Buffer.alloc(0),
-  ]).toString("hex")}`;
+    ...instructions.flatMap((ix) => [Uint8Array.of(ix.program), compactU16(ix.accounts.length), Uint8Array.from(ix.accounts), compactU16(bytes(ix.data).length), bytes(ix.data)]),
+    v0 ? Uint8Array.of(0) : new Uint8Array(0),
+  ]))}`;
 
 // ------------------------------------------------------------------ Bitcoin wallets and witnesses
 
 
-const hash160 = (buf) => createHash("ripemd160").update(sha256(buf)).digest();
+const hash160 = (buf) => ripemd160(sha256(buf));
 
 /** `0x04...` (65 bytes) or `0x02/03...` (33 bytes) -> 33-byte compressed key. */
 export function compressPubkey(publicKey) {
   const raw = bytes(publicKey);
   if (raw.length === 33) return raw;
   if (raw.length !== 65 || raw[0] !== 4) throw new Error("bad public key");
-  return Buffer.concat([Buffer.from([raw[64] % 2 ? 3 : 2]), raw.subarray(1, 33)]);
+  return cat([Uint8Array.of(raw[64] % 2 ? 3 : 2), raw.subarray(1, 33)]);
 }
 
 /** P2WPKH wallet of a public key: `{ pubkeyHash, script, address }` (bc1 / tb1). */
@@ -145,52 +148,52 @@ export function p2wpkh(publicKey, network = "bitcoin") {
   const pubkeyHash = hash160(compressPubkey(publicKey));
   const hrp = network === "bitcoin" ? "bc" : "tb";
   return {
-    pubkeyHash: pubkeyHash.toString("hex"),
-    script: `0014${pubkeyHash.toString("hex")}`,
+    pubkeyHash: bytesToHex(pubkeyHash),
+    script: `0014${bytesToHex(pubkeyHash)}`,
     address: bech32.encode(hrp, [0, ...bech32.toWords(pubkeyHash)]),
   };
 }
 
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const derInt = (x) => {
-  let b = Buffer.from(x.toString(16).padStart(64, "0"), "hex");
+  let b = hexToBytes(x.toString(16).padStart(64, "0"));
   while (b.length > 1 && b[0] === 0 && b[1] < 0x80) b = b.subarray(1);
-  if (b[0] >= 0x80) b = Buffer.concat([Buffer.from([0]), b]);
-  return Buffer.concat([Buffer.from([2, b.length]), b]);
+  if (b[0] >= 0x80) b = cat([Uint8Array.of(0), b]);
+  return cat([Uint8Array.of(2, b.length), b]);
 };
 
 /** DER signature (low S, as Bitcoin requires) + SIGHASH_ALL. */
 export function derSignature({ r, s }) {
   let S = BigInt(s);
   if (S > N / 2n) S = N - S;
-  const body = Buffer.concat([derInt(BigInt(r)), derInt(S)]);
-  return Buffer.concat([Buffer.from([0x30, body.length]), body, Buffer.from([1])]);
+  const body = cat([derInt(BigInt(r)), derInt(S)]);
+  return cat([Uint8Array.of(0x30, body.length), body, Uint8Array.of(1)]);
 }
 
 /** The signed segwit transaction (hex): every input spends `publicKey`'s P2WPKH, `signatures[i]`
  *  `{ r, s }` signs input i's BIP143 hash. */
 export function assembleBitcoinTx({ version = 2, inputs, outputs, locktime = 0 }, signatures, publicKey) {
   const pub = compressPubkey(publicKey);
-  const parts = [le(version, 4), Buffer.from([0, 1]), varint(inputs.length)];
-  for (const i of inputs) parts.push(bytes(i.txid), le(i.vout, 4), Buffer.from([0]), le(i.sequence ?? 0xfffffffd, 4));
+  const parts = [le(version, 4), Uint8Array.of(0, 1), varint(inputs.length)];
+  for (const i of inputs) parts.push(bytes(i.txid), le(i.vout, 4), Uint8Array.of(0), le(i.sequence ?? 0xfffffffd, 4));
   parts.push(varint(outputs.length));
   for (const o of outputs) parts.push(le(o.amount, 8), varint(bytes(o.script).length), bytes(o.script));
   inputs.forEach((_, k) => {
     const sig = derSignature(signatures[k]);
-    parts.push(Buffer.from([2]), varint(sig.length), sig, varint(pub.length), pub);
+    parts.push(Uint8Array.of(2), varint(sig.length), sig, varint(pub.length), pub);
   });
   parts.push(le(locktime, 4));
-  return Buffer.concat(parts).toString("hex");
+  return bytesToHex(cat(parts));
 }
 
 /** Transaction id (hex, as explorers show it) of an unsigned or signed segwit transaction. */
 export function bitcoinTxid({ version = 2, inputs, outputs, locktime = 0 }) {
   const parts = [le(version, 4), varint(inputs.length)];
-  for (const i of inputs) parts.push(bytes(i.txid), le(i.vout, 4), Buffer.from([0]), le(i.sequence ?? 0xfffffffd, 4));
+  for (const i of inputs) parts.push(bytes(i.txid), le(i.vout, 4), Uint8Array.of(0), le(i.sequence ?? 0xfffffffd, 4));
   parts.push(varint(outputs.length));
   for (const o of outputs) parts.push(le(o.amount, 8), varint(bytes(o.script).length), bytes(o.script));
   parts.push(le(locktime, 4));
-  return Buffer.from(sha256d(Buffer.concat(parts))).reverse().toString("hex");
+  return bytesToHex(Uint8Array.from(sha256d(cat(parts))).reverse());
 }
 
 // ------------------------------------------------------------------ Hyperliquid (trading sessions)

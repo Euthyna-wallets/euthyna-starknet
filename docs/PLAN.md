@@ -198,6 +198,13 @@ Done when every role the v23 console can write has a hidden equivalent.
 
 ## Console track (alongside phases 2 to 5)
 
+- [x] Browser SDK for the console: `client/browser.mjs` (roles and requests, shielded vaults,
+      sealed state and sync, payloads of every chain, disclosure, privacy rules); no Node built-in,
+      no Buffer (`test/browser.test.mjs` bundles it with esbuild and runs it with Buffer forbidden).
+- [ ] The screens below: they need the design handoff for the private vault (onboarding with a
+      shielded vault, roles editor for every payload kind, recovery by email) and a Sepolia
+      deployment to talk to.
+
 The console (`apps/console` in the Euthyna repo, look from `design-handoff/`) keeps its objects and
 routes; its data comes from this vault instead of the NEAR one. Each screen ships with the phase
 that makes it possible.

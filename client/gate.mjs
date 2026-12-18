@@ -3,6 +3,7 @@
 import { ec, hash, shortString } from "starknet";
 import { keccak256, serializeTransaction } from "viem";
 import { encodePayload, payloadTargets } from "./role_payloads.mjs";
+import { bytesToBigInt, hexToBytes, randomBytes } from "./bytes.mjs";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
 export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V4");
@@ -19,12 +20,12 @@ const span = (items, enc = (x) => [BigInt(x)]) => [BigInt(items.length), ...item
 
 /** Cairo ByteArray Serde: [full_words_len, ...bytes31 words, pending_word, pending_word_len]. */
 export function byteArray(hex) {
-  const bytes = Buffer.from(hex.replace(/^0x/, ""), "hex");
+  const bytes = hexToBytes(hex);
   const words = [];
   let i = 0;
-  for (; i + 31 <= bytes.length; i += 31) words.push(BigInt(`0x${bytes.subarray(i, i + 31).toString("hex")}`));
+  for (; i + 31 <= bytes.length; i += 31) words.push(bytesToBigInt(bytes.subarray(i, i + 31)));
   const pending = bytes.subarray(i);
-  return [BigInt(words.length), ...words, pending.length ? BigInt(`0x${pending.toString("hex")}`) : 0n, BigInt(pending.length)];
+  return [BigInt(words.length), ...words, pending.length ? bytesToBigInt(pending) : 0n, BigInt(pending.length)];
 }
 
 export const encodeTx = (tx) => [
@@ -177,7 +178,7 @@ export function nextBudgetNote({ note, period, limit, amount, now, newSalt }) {
   return next;
 }
 
-export const randomSalt = () => BigInt(`0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`);
+export const randomSalt = () => bytesToBigInt(randomBytes(31));
 
 /** Calldata of the gate's `authorize` (virtual call). */
 export function authorizeCalldata({ chainId, gate, agentId, tx, policy, budget, stateBlocks = [], agentPrivateKey }) {

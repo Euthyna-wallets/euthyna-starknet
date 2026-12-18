@@ -16,6 +16,11 @@
     "relayer": "node relayer/server.mjs"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "mailauth": "^8.2.1"
+  },
+  "exports": {
+    "./browser": "./browser.mjs",
+    "./*": "./*"
   }
 }
