@@ -18,6 +18,7 @@ import { buildSignPayload } from "../payload.mjs";
 import { SATELLITE } from "../satellite.mjs";
 import * as v from "../vault.mjs";
 import { tx as sampleTx } from "./vectors.mjs";
+import { walletSeed } from "./seed.mjs";
 
 // Sepolia only accepts Sierra 1.10.0 (Cairo 2.22) since Starknet 0.14.4; some public nodes cannot
 // compile it yet (fee estimation fails), so fees are bounded explicitly and ZAN's node is used.
@@ -163,10 +164,11 @@ if (cmd === "deploy") {
 }
 
 if (cmd === "loop") {
-  const pathId = BigInt(shortString.encodeShortString("evm/testnet"));
+  const chain = sampleTx.chainId;
+  const pathId = v.walletPathId({ seed: walletSeed(state, save), chain });
   const nonceTx = { ...sampleTx, nonce: Number(Date.now() % 1_000_000) };
   const requestHash = BigInt(keccak256(serializeTransaction({ type: "eip1559", accessList: [], ...nonceTx })));
-  const { transaction_hash } = await vaultDo({ SignForeign: { pathId, domain: 0n, payload: v.hex32(requestHash).slice(2) } });
+  const { transaction_hash } = await vaultDo({ SignForeign: { pathId, domain: 0n, chain, payload: v.hex32(requestHash).slice(2) } });
   console.log("Starknet vault execute", transaction_hash);
 
   // Any NEAR account can relay: the signer arm itself has no key left (locked).
@@ -180,14 +182,14 @@ if (cmd === "loop") {
   console.log(`NEAR sign ${out.transaction.hash} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
   const sig = JSON.parse(Buffer.from(out.status.SuccessValue, "base64").toString());
   const signer = await recoverAddress({ hash: v.hex32(requestHash), signature: { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id } });
-  const wallets = await v.vaultWallets({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, vault: state.vault, pathId });
-  console.log("signer", signer, "vault wallet", wallets.evm, signer.toLowerCase() === wallets.evm.toLowerCase() ? "MATCH" : "MISMATCH");
+  const { address: wallet } = await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, vault: state.vault, pathId });
+  console.log("signer", signer, "vault wallet", wallet, signer.toLowerCase() === wallet.toLowerCase() ? "MATCH" : "MISMATCH");
 }
 
 if (cmd === "loop-sol") {
-  const pathId = BigInt(shortString.encodeShortString("sol/testnet"));
+  const pathId = v.walletPathId({ seed: walletSeed(state, save), chain: "solana-devnet" });
   const message = Buffer.from(`euthyna vault ${state.vault} solana message ${Date.now()}`);
-  const { transaction_hash } = await vaultDo({ SignForeign: { pathId, domain: 1n, payload: message } });
+  const { transaction_hash } = await vaultDo({ SignForeign: { pathId, domain: 1n, chain: "solana-devnet", payload: message } });
   console.log("Starknet vault execute", transaction_hash);
   const creds = JSON.parse(fs.readFileSync(path.join(HOME, ".near-credentials", "testnet", `${nearRelayer}.json`), "utf8"));
   const near = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
@@ -198,23 +200,24 @@ if (cmd === "loop-sol") {
   if (out.status.SuccessValue === undefined) throw new Error(JSON.stringify(out.status).slice(0, 500));
   console.log(`NEAR sign ${out.transaction.hash} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
   const sig = JSON.parse(Buffer.from(out.status.SuccessValue, "base64").toString());
-  const wallets = await v.vaultWallets({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, vault: state.vault, pathId });
+  const { address: solana } = await v.vaultWallet({ provider: near, mpc: "v1.signer-prod.testnet", signer: nearSigner, vault: state.vault, pathId, domain: v.DOMAIN_ED25519 });
   const { base58Decode } = await import("../mpc.mjs");
   const crypto = await import("node:crypto");
-  const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), base58Decode(wallets.solana)]), format: "der", type: "spki" });
+  const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), base58Decode(solana)]), format: "der", type: "spki" });
   const ok = crypto.verify(null, message, pub, Buffer.from(sig.signature));
-  console.log("Solana wallet", wallets.solana, "ed25519 signature", ok ? "VALID" : "INVALID");
+  console.log("Solana wallet", solana, "ed25519 signature", ok ? "VALID" : "INVALID");
 }
 
 // The vault registers an AI agent on its gate (hidden policy: only its commitment goes on chain),
-// bound to the vault's EVM wallet "evm/testnet". Then checks on chain what is public.
+// with a role path (its wallet on a chain: chainPath(path, chain)). Then checks on chain what is
+// public.
 if (cmd === "agent") {
   const g = await import("../gate.mjs");
   const { policy } = await import("./vectors.mjs");
   const { ec } = await import("starknet");
   const agentKey = `0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`;
   const agentId = g.randomSalt();
-  const pathId = BigInt(shortString.encodeShortString("evm/testnet"));
+  const pathId = v.rolePathId({ seed: walletSeed(state, save), index: 0 });
   const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
   const commitment = g.policyCommitment(policy);
   const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), commitment, pathId, g.budgetNoteCommitment({ gate: BigInt(state.gate), agentId, note })];
@@ -229,7 +232,7 @@ if (cmd === "agent") {
   console.log("gate admin = vault:", BigInt(admin) === BigInt(state.vault), "| hub knows the gate for this vault:", BigInt(gateVault) === BigInt(state.vault));
   // Publishing without a proof must fail (simulated call, no fee).
   try {
-    await provider.callContract({ contractAddress: state.gate, entrypoint: "publish", calldata: [num.toHex(agentId), "0x1", "0x0", "0x0", "0x0"] });
+    await provider.callContract({ contractAddress: state.gate, entrypoint: "publish", calldata: [num.toHex(agentId), num.toHex(sampleTx.chainId), "0x1", "0x0", "0x0", "0x0"] });
     console.log("publish without proof: ACCEPTED (unexpected)");
   } catch (e) {
     console.log("publish without proof refused:", (String(e.message).match(/0x[0-9a-f]+ \('[^']+'\)/) ?? [String(e.message).slice(0, 120)])[0]);

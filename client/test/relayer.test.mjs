@@ -11,7 +11,7 @@ import * as v from "../vault.mjs";
 
 const HUB = 0x4a5bn;
 const VAULT = 0x7a017n;
-const PATH = BigInt(shortString.encodeShortString("evm/ops"));
+const PATH = v.walletPathId({ seed: 0x5eedn, chain: 84532 });
 const PROPOSED = hash.getSelectorFromName("Proposed");
 const SIGN_REQUESTED = hash.getSelectorFromName("SignRequested");
 const MPC_KEY = `0x${"42".repeat(32)}`;
@@ -46,8 +46,8 @@ function mocks() {
       const s = await viemSign({ hash: v.hex32(payload.hash), privateKey: MPC_KEY });
       return { big_r: { affine_point: `02${s.r.slice(2)}` }, s: { scalar: s.s.slice(2) }, recovery_id: Number(s.yParity) };
     },
-    async wallets() {
-      return { evm: mpcWallet, solana: "So1ana" };
+    async wallet(vault, pathId, domain) {
+      return { address: BigInt(domain) === 0n ? mpcWallet : "So1ana" };
     },
   };
   const evm = { async broadcast(chainId, raw) { broadcasts.push({ chainId, raw }); return "0xbroadcast"; } };
@@ -69,7 +69,7 @@ function mocks() {
 
 test("gasless proposal: the relayer submits the owner's signature", async () => {
   const { relayer, calls } = mocks();
-  const action = { SignForeign: { pathId: PATH, domain: 0n, payload: v.hex32(evmTxHash(tx)).slice(2) } };
+  const action = { SignForeign: { pathId: PATH, domain: 0n, chain: 84532, payload: v.hex32(evmTxHash(tx)).slice(2) } };
   const signer = v.owner(v.OWNER_ETHEREUM, "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A");
   const out = await relayer.propose({ vault: VAULT, action, signer, signature: [1n, 2n, 3n, 4n, 0n] });
   assert.equal(out.id, 7n);
@@ -80,7 +80,7 @@ test("gasless proposal: the relayer submits the owner's signature", async () => 
 test("execute SignForeign: checks the tx, signs through NEAR, assembles and broadcasts", async () => {
   const { relayer, calls, broadcasts, emit } = mocks();
   const payloadHash = evmTxHash(tx);
-  const action = { SignForeign: { pathId: PATH, domain: 0n, payload: v.hex32(payloadHash).slice(2) } };
+  const action = { SignForeign: { pathId: PATH, domain: 0n, chain: 84532, payload: v.hex32(payloadHash).slice(2) } };
   emit({ vault: VAULT, pathId: PATH, domain: 0n, payloadHash });
   const out = await relayer.execute({ vault: VAULT, id: 7n, action, foreign: { evmTx: tx } });
   assert.equal(calls[0].entrypoint, "execute");
@@ -91,7 +91,7 @@ test("execute SignForeign: checks the tx, signs through NEAR, assembles and broa
 
 test("execute refuses a transaction other than the one the owners approved", async () => {
   const { relayer, calls } = mocks();
-  const action = { SignForeign: { pathId: PATH, domain: 0n, payload: v.hex32(evmTxHash(tx)).slice(2) } };
+  const action = { SignForeign: { pathId: PATH, domain: 0n, chain: 84532, payload: v.hex32(evmTxHash(tx)).slice(2) } };
   await assert.rejects(relayer.execute({ vault: VAULT, id: 7n, action, foreign: { evmTx: { ...tx, value: 999_999n } } }), /does not match/);
   assert.equal(calls.length, 0, "nothing sent to Starknet");
 });
@@ -133,7 +133,7 @@ test("HTTP API: propose, execute and request status", async () => {
     });
   const jsonTx = { ...tx, value: tx.value.toString(), gas: "21000", maxFeePerGas: "2000000000", maxPriorityFeePerGas: "1000000000" };
   const payloadHash = evmTxHash(tx);
-  const action = { SignForeign: { pathId: `0x${PATH.toString(16)}`, domain: "0", payload: v.hex32(payloadHash) } };
+  const action = { SignForeign: { pathId: `0x${PATH.toString(16)}`, domain: "0", chain: "84532", payload: v.hex32(payloadHash) } };
   const proposed = await post("/v1/propose", { vault: `0x${VAULT.toString(16)}`, action });
   assert.equal(proposed.code, 200);
   assert.equal(BigInt(proposed.body.id), 7n);
@@ -145,4 +145,10 @@ test("HTTP API: propose, execute and request status", async () => {
   assert.equal(bad.code, 400);
   server.close();
   assert.deepEqual(parseAction({ SetThreshold: "2" }), { SetThreshold: 2n });
+});
+
+test("parseAction reads the chain of a SignForeign, and requires it", () => {
+  const action = parseAction({ SignForeign: { pathId: "0x1", domain: "1", chain: "solana", payload: "0xab" } });
+  assert.equal(action.SignForeign.chain, BigInt(shortString.encodeShortString("solana")));
+  assert.throws(() => parseAction({ SignForeign: { pathId: "0x1", domain: "0", payload: "0xab" } }), /names its chain/);
 });

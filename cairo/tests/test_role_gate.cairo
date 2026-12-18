@@ -252,7 +252,7 @@ fn prove_and_publish(s: Setup, calls: Array<Call>, tx: @Eip1559Tx) -> felt252 {
     let (msg, nullifier, new_note) = run_virtual(s.gate, calls);
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
     IRoleGateDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, signing_hash(tx), nullifier, new_note);
+        .publish(AGENT_ID, *tx.chain_id, signing_hash(tx), nullifier, new_note);
     new_note
 }
 
@@ -281,7 +281,8 @@ fn test_authorized_flow_publishes_only_the_hash() {
     let mut events = spy_events();
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
     let payload_hash = signing_hash(@tx);
-    IRoleGateDispatcher { contract_address: s.gate }.publish(AGENT_ID, payload_hash, 0, 0);
+    IRoleGateDispatcher { contract_address: s.gate }
+        .publish(AGENT_ID, tx.chain_id, payload_hash, 0, 0);
 
     assert_eq!(payload_hash, 0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7);
     events
@@ -395,7 +396,7 @@ fn test_virtual_entry_refuses_fee_paying_transaction() {
 fn test_publish_without_proof_is_refused() {
     let s = setup();
     let result = IRoleGateSafeDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, 0x1234, 0, 0);
+        .publish(AGENT_ID, 11155111, 0x1234, 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'EMPTY_PROOF_FACTS');
 }
 
@@ -408,7 +409,7 @@ fn test_publish_other_hash_than_proven_is_refused() {
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
     let other = usdc_transfer(supplier(), 9 * USDC);
     let result = IRoleGateSafeDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, signing_hash(@other), 0, 0);
+        .publish(AGENT_ID, other.chain_id, signing_hash(@other), 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'INVALID_PROOF_MSG');
 }
 
@@ -422,7 +423,7 @@ fn test_expired_proof_is_refused() {
         s.gate, proof_facts_for(msg, BLOCK - PROOF_VALIDITY_BLOCKS - 1), CheatSpan::TargetCalls(1),
     );
     let result = IRoleGateSafeDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, signing_hash(@tx), 0, 0);
+        .publish(AGENT_ID, tx.chain_id, signing_hash(@tx), 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'PROOF_EXPIRED');
 }
 
@@ -436,7 +437,7 @@ fn test_policy_rotation_invalidates_pending_proofs() {
     IRoleGateDispatcher { contract_address: s.gate }.set_agent_policy(AGENT_ID, 'new-commitment');
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
     let result = IRoleGateSafeDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, signing_hash(@tx), 0, 0);
+        .publish(AGENT_ID, tx.chain_id, signing_hash(@tx), 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'INVALID_PROOF_MSG');
 }
 
@@ -450,7 +451,7 @@ fn test_revoked_agent_cannot_publish() {
     IRoleGateDispatcher { contract_address: s.gate }.revoke_agent(AGENT_ID);
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
     let result = IRoleGateSafeDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, signing_hash(@tx), 0, 0);
+        .publish(AGENT_ID, tx.chain_id, signing_hash(@tx), 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'UNKNOWN_AGENT');
 }
 
@@ -461,9 +462,10 @@ fn test_replay_is_refused() {
     let tx = usdc_transfer(supplier(), 5 * USDC);
     let (msg, _, _) = run_virtual(s.gate, request_calls(s, s.key, @tx, @policy()));
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(2));
-    IRoleGateDispatcher { contract_address: s.gate }.publish(AGENT_ID, signing_hash(@tx), 0, 0);
+    IRoleGateDispatcher { contract_address: s.gate }
+        .publish(AGENT_ID, tx.chain_id, signing_hash(@tx), 0, 0);
     let result = IRoleGateSafeDispatcher { contract_address: s.gate }
-        .publish(AGENT_ID, signing_hash(@tx), 0, 0);
+        .publish(AGENT_ID, tx.chain_id, signing_hash(@tx), 0, 0);
     assert_eq!(*result.unwrap_err().at(0), 'ALREADY_PUBLISHED');
 }
 
@@ -569,9 +571,9 @@ fn test_parallel_requests_cannot_double_spend_the_budget() {
     );
     let gate = IRoleGateSafeDispatcher { contract_address: s.gate };
     cheat_proof_facts(s.gate, proof_facts_for(msg1, BLOCK - 5), CheatSpan::TargetCalls(1));
-    gate.publish(AGENT_ID, signing_hash(@tx1), nf1, n1).unwrap();
+    gate.publish(AGENT_ID, tx1.chain_id, signing_hash(@tx1), nf1, n1).unwrap();
     cheat_proof_facts(s.gate, proof_facts_for(msg2, BLOCK - 5), CheatSpan::TargetCalls(1));
-    let result = gate.publish(AGENT_ID, signing_hash(@tx2), nf2, n2);
+    let result = gate.publish(AGENT_ID, tx2.chain_id, signing_hash(@tx2), nf2, n2);
     assert_eq!(*result.unwrap_err().at(0), 'BUDGET_NOTE_SPENT');
 }
 
@@ -675,7 +677,8 @@ fn test_testnet_emitter_matches_gate_event_layout() {
         .emit_authorized(AGENT_ID, PATH_ID, payload_hash);
     let (msg, _, _) = run_virtual(s.gate, request_calls(s, s.key, @tx, @policy()));
     cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
-    IRoleGateDispatcher { contract_address: s.gate }.publish(AGENT_ID, payload_hash, 0, 0);
+    IRoleGateDispatcher { contract_address: s.gate }
+        .publish(AGENT_ID, tx.chain_id, payload_hash, 0, 0);
     let emitted = events.get_events().events.span();
     let (_, from_emitter) = emitted[0];
     let mut from_gate = from_emitter;
@@ -687,4 +690,17 @@ fn test_testnet_emitter_matches_gate_event_layout() {
     }
     assert_eq!(from_emitter.keys, from_gate.keys);
     assert_eq!(from_emitter.data, from_gate.data);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_publish_on_another_chain_than_proven_is_refused() {
+    let s = setup();
+    let tx = usdc_transfer(supplier(), 5 * USDC);
+    let (msg, _, _) = run_virtual(s.gate, request_calls(s, s.key, @tx, @policy()));
+    cheat_proof_facts(s.gate, proof_facts_for(msg, BLOCK - 5), CheatSpan::TargetCalls(1));
+    let err = IRoleGateSafeDispatcher { contract_address: s.gate }
+        .publish(AGENT_ID, 84532, signing_hash(@tx), 0, 0)
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_PROOF_MSG');
 }

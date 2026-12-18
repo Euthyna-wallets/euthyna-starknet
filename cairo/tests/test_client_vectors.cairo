@@ -114,9 +114,9 @@ fn test_js_vault_encoders_match_cairo() {
     let mut payload: ByteArray = Default::default();
     payload.append_word(0x7e621e2084d8ba6d19adda0aefc5c135, 16);
     payload.append_word(0xbf7e5e69d386dd2d24dc2de9322588b7, 16);
-    let evm = Action::SignForeign(('evm/treasury', 0, payload));
+    let evm = Action::SignForeign(('evm/treasury', 0, 8453, payload));
     let sol_message: ByteArray = "a Solana message longer than thirty-one bytes!";
-    let sol = Action::SignForeign(('sol/ops', 1, sol_message.clone()));
+    let sol = Action::SignForeign(('sol/ops', 1, 'solana', sol_message.clone()));
     let call = Action::Call(
         array![
             starknet::account::Call {
@@ -128,9 +128,11 @@ fn test_js_vault_encoders_match_cairo() {
     let add = Action::AddOwner(
         Owner { kind: OWNER_ETHEREUM, id: 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A },
     );
-    assert_eq!(action_hash(@evm), 0x1b689e6b72f0bb6123d49d7052ef3a4fcdb20106c786c30df231e088d925ee);
     assert_eq!(
-        action_hash(@sol), 0x7f7446fa7dfb9eab4ffdc5101900151b367c3f3a4ef195203ba6974ba97a5b3
+        action_hash(@evm), 0x16efbff6d63a10ce1db883782191b842c727c52ef3bed9804071b6314a969d8
+    );
+    assert_eq!(
+        action_hash(@sol), 0x11ef96a2f38abc42406c38d44a4239a50e51d86d0458b98df2f71d45be16e0c,
     );
     assert_eq!(
         action_hash(@call), 0x5461e1c4435b7bc620c847bf1ecd762d5ca3f4c176580aa8b4e86568a3abdcd
@@ -149,11 +151,11 @@ fn test_js_vault_encoders_match_cairo() {
     let digest = poseidon_hash_span(
         array![APPROVAL_TAG, 'SN_SEPOLIA', 0x1234, 1, action_hash(@evm)].span(),
     );
-    assert_eq!(digest, 0x47177980c2f2251c0524efb6939dd7ccba1726e9a115399a5d36ae71ab9aab0);
+    assert_eq!(digest, 0x5cad1a25179688f23de519dee62bf84fbe5633c495ec2ea553a157c8b06a0e8);
     // viem hashMessage({ raw: digest })
     assert_eq!(
         eth_personal_sign_hash(digest.into()),
-        0x04cee836370de62eeadd81747459df3ac0f6535f0b619aa5a53b4c1cadaac191,
+        0xcf887172d59c4176d6c2516f59602d2b26c1cf9b65a60e1912e6dfeba73d05b6,
     );
     assert_eq!(
         euthyna_starknet::vault_hub::payload_hash(1, @sol_message),
@@ -208,5 +210,23 @@ fn test_js_owners_hash_matches_cairo() {
     assert_eq!(
         euthyna_starknet::vault::owners_hash(array![carol].span(), 1),
         0xe39169f0e46e8b0661213cb4d8e437e7d15d0f64b2cfb193901868ca3e4d7e,
+    );
+}
+
+/// Values from `node client/scripts/vault_vectors.mjs`: the wallet paths the client derives, and
+/// the hub's per-chain wallet of a role.
+#[test]
+fn test_js_wallet_paths_match_cairo() {
+    assert_eq!(
+        euthyna_starknet::vault_hub::chain_path('evm/ops', 8453),
+        0x7c5dcc1bc4c18c06fbdccb109f0276fd43cf948724d9daa35c8b18a29ea0901,
+    );
+    assert_eq!(
+        poseidon_hash_span(array!['EUTHYNA_WALLET_PATH_V1', 0x5eed, 'bitcoin', 2].span()),
+        0x45270309eac87b492515f78cfcdd5650f42a83b36dfdc6c9e002e62d47f21e0,
+    );
+    assert_eq!(
+        poseidon_hash_span(array!['EUTHYNA_ROLE_PATH_V1', 0x5eed, 1].span()),
+        0x6a4e635b34762013a26c14f2ce437a59c418ae058309bc10e762cb8332683d8,
     );
 }

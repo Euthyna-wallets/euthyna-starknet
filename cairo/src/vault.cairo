@@ -74,9 +74,11 @@ pub struct VaultConfig {
 
 #[derive(Serde, Drop, Clone)]
 pub enum Action {
-    /// Ask the NEAR MPC to sign `payload` with the vault wallet `path_id`
-    /// (secp256k1: 32-byte hash for EVM / Bitcoin; ed25519: Solana message bytes).
-    SignForeign: (felt252, u64, ByteArray),
+    /// Ask the NEAR MPC to sign `payload` with the vault wallet `path_id` on `chain`:
+    /// `(path_id, domain, chain, payload)` (secp256k1: 32-byte hash for EVM / Bitcoin; ed25519:
+    /// Solana message bytes). `chain`: an EVM chain id or a short string ('bitcoin', 'solana'...);
+    /// the hub binds the path to its first curve and chain, so one wallet never serves two chains.
+    SignForeign: (felt252, u64, felt252, ByteArray),
     /// Starknet calls made by the vault (its own tokens, administration of its gate, ...).
     Call: Span<Call>,
     /// Owner approval of a hash for an account the vault owns (e.g. a STRK20 private transaction
@@ -720,9 +722,9 @@ pub mod EuthynaVault {
 
         fn perform(ref self: ContractState, action: Action) {
             match action {
-                Action::SignForeign((path_id, domain, payload)) => {
+                Action::SignForeign((path_id, domain, chain, payload)) => {
                     IVaultHubDispatcher { contract_address: self.hub.read() }
-                        .request_signature(path_id, domain, payload);
+                        .request_signature(path_id, domain, chain, payload);
                 },
                 Action::Call(calls) => {
                     for call in calls {

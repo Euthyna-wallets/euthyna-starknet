@@ -117,7 +117,8 @@ export function authorizeCalldata({ chainId, gate, agentId, tx, policy, budget, 
 
 // ------------------------------------------------------------------ shared gate (bundled roles)
 
-export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V1");
+export const BATCH_TAG = tag("EUTHYNA_GATE_BATCH_V2");
+export const ENTRY_LEN = 10;
 export const AUTHORIZE_BATCH_SELECTOR = BigInt(hash.getSelectorFromName("authorize_batch"));
 
 /** A role request, signed by the role's key (agent or employee); sent to the bundler only. */
@@ -143,15 +144,17 @@ export function authorizeBatchExecuteCalldata(gate, requests) {
   return [1n, BigInt(gate), AUTHORIZE_BATCH_SELECTOR, BigInt(calldata.length), ...calldata];
 }
 
-/** Entries of a batch L2->L1 message payload [class_hash, TAG, n, 9 felts per entry]. */
+/** Entries of a batch L2->L1 message payload [class_hash, TAG, n, ENTRY_LEN felts per entry].
+ *  `pathId` is the role's path; the wallet that signs is `chainPath(pathId, chainId)`. */
 export function decodeBatchMessage(payload) {
   const felts = payload.map(BigInt);
   if (felts[1] !== BATCH_TAG) throw new Error("not a batch message");
   const n = Number(felts[2]);
+  if (felts.length !== 3 + ENTRY_LEN * n) throw new Error("malformed batch message");
   const entries = [];
   for (let i = 0; i < n; i++) {
-    const [roleId, vault, pathId, policyCommitment, budgetEpoch, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + 9 * i, 12 + 9 * i);
-    entries.push({ roleId, vault, pathId, policyCommitment, budgetEpoch, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
+    const [roleId, vault, pathId, chainId, policyCommitment, budgetEpoch, low, high, budgetNullifier, newBudgetNote] = felts.slice(3 + ENTRY_LEN * i, 3 + ENTRY_LEN * (i + 1));
+    entries.push({ roleId, vault, pathId, chainId, policyCommitment, budgetEpoch, payloadHash: (high << 128n) | low, budgetNullifier, newBudgetNote });
   }
   return entries;
 }
@@ -159,5 +162,5 @@ export function decodeBatchMessage(payload) {
 /** Calldata of `publish_batch(Span<BatchEntry>)`. */
 export const publishBatchCalldata = (entries) => [
   BigInt(entries.length),
-  ...entries.flatMap((e) => [e.roleId, e.vault, e.pathId, e.policyCommitment, e.budgetEpoch, ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
+  ...entries.flatMap((e) => [e.roleId, e.vault, e.pathId, BigInt(e.chainId), e.policyCommitment, e.budgetEpoch, ...u256(e.payloadHash), e.budgetNullifier, e.newBudgetNote]),
 ];

@@ -3,12 +3,13 @@
 //! 1. Virtual (proven, off chain): the gate is the "account" of a zero-fee virtual transaction.
 //!    `__execute__` receives the agent request (Ethereum tx, hidden policy, budget witness,
 //!    Ethereum-state witness, agent signature), checks everything and emits one L2->L1 message:
-//!    [class_hash, TAG, agent, path, policy commitment, H, budget nullifier, new budget note].
+//!    [class_hash, TAG, agent, path, chain, policy commitment, H, budget nullifier, new budget
+//!    note].
 //! 2. Real (public): anyone calls `publish` with the proof attached. The gate checks the proof
 //!    carries that exact message, consumes the budget note and emits
 //!    `Authorized { agent_id, path_id, payload_hash }`.
-//! 3. The NEAR relay has the MPC network verify that event on Starknet, then sign `payload_hash`
-//!    (the EIP-1559 signing hash) on the agent's derivation path.
+//! 3. The hub signs `payload_hash` (the EIP-1559 signing hash) with the agent's wallet on the
+//!    transaction's chain, `chain_path(path_id, chain)`: one wallet per chain.
 //!
 //! Rolling budget: the agent's (window start, amount spent) lives in a private note. On chain
 //! there is only a set of note commitments and a set of nullifiers, both random-looking: nobody
@@ -18,7 +19,7 @@ use core::poseidon::poseidon_hash_span;
 use starknet::ContractAddress;
 use starknet::account::Call;
 
-pub const AUTH_TAG: felt252 = 'EUTHYNA_GATE_AUTH_V2';
+pub const AUTH_TAG: felt252 = 'EUTHYNA_GATE_AUTH_V3';
 pub const AGENT_SIG_TAG: felt252 = 'EUTHYNA_GATE_SIG_V1';
 pub const BUDGET_NOTE_TAG: felt252 = 'EUTHYNA_BUDGET_NOTE_V1';
 pub const BUDGET_NULLIFIER_TAG: felt252 = 'EUTHYNA_BUDGET_NF_V1';
@@ -91,6 +92,7 @@ pub trait IRoleGate<T> {
     fn publish(
         ref self: T,
         agent_id: felt252,
+        chain_id: u64,
         payload_hash: u256,
         budget_nullifier: felt252,
         new_budget_note: felt252,
@@ -149,13 +151,14 @@ pub fn next_budget_note(
 pub fn auth_message_body(
     agent_id: felt252,
     path_id: felt252,
+    chain_id: u64,
     policy_commitment: felt252,
     payload_hash: u256,
     budget_nullifier: felt252,
     new_budget_note: felt252,
 ) -> Array<felt252> {
     array![
-        AUTH_TAG, agent_id, path_id, policy_commitment, payload_hash.low.into(),
+        AUTH_TAG, agent_id, path_id, chain_id.into(), policy_commitment, payload_hash.low.into(),
         payload_hash.high.into(), budget_nullifier, new_budget_note,
     ]
 }
@@ -343,6 +346,7 @@ pub mod RoleGate {
         fn publish(
             ref self: ContractState,
             agent_id: felt252,
+            chain_id: u64,
             payload_hash: u256,
             budget_nullifier: felt252,
             new_budget_note: felt252,
@@ -356,6 +360,7 @@ pub mod RoleGate {
             let body = auth_message_body(
                 agent_id,
                 record.path_id,
+                chain_id,
                 record.policy_commitment,
                 payload_hash,
                 budget_nullifier,
@@ -375,7 +380,7 @@ pub mod RoleGate {
             let hub = self.hub.read();
             if hub.is_non_zero() {
                 IVaultHubDispatcher { contract_address: hub }
-                    .request_gate_signature(record.path_id, payload_hash);
+                    .request_gate_signature(record.path_id, chain_id.into(), payload_hash);
             }
         }
     }
@@ -452,6 +457,7 @@ pub mod RoleGate {
             let body = auth_message_body(
                 agent_id,
                 record.path_id,
+                tx.chain_id,
                 record.policy_commitment,
                 payload_hash,
                 nullifier,

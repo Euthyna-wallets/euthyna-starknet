@@ -21,7 +21,7 @@ export function parseAction(json) {
   const big = (x) => BigInt(x);
   switch (name) {
     case "SignForeign":
-      return { SignForeign: { pathId: big(value.pathId), domain: big(value.domain), payload: String(value.payload).replace(/^0x/, "") } };
+      return { SignForeign: { pathId: big(value.pathId), domain: big(value.domain), chain: v.chainTag(value.chain), payload: String(value.payload).replace(/^0x/, "") } };
     case "Call":
       return { Call: value.map((c) => ({ to: big(c.to), selector: big(c.selector), calldata: c.calldata.map(big) })) };
     case "ApproveHash":
@@ -49,7 +49,7 @@ export const requestKey = ({ vault, pathId, domain, payloadHash }) =>
 export class Relayer {
   /**
    * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock } , rpcUrl }
-   * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallets(vault, pathId) -> { evm, solana } }
+   * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallet(vault, pathId, domain) -> { address } }
    * @param evm { broadcast(chainId, rawTx) -> txHash | null } (null: no RPC for that chain)
    */
   constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {} }) {
@@ -108,7 +108,8 @@ export class Relayer {
   }
 
   /** Agent requests (role gate `publish`): the agent registers what it wants signed, the watcher
-   *  fulfills it when the hub emits the matching `SignRequested`. */
+   *  fulfills it when the hub emits the matching `SignRequested`. `pathId` is the wallet the hub
+   *  signs with: for a role, `chainPath(role path, chain)`. */
   expect({ vault, pathId, domain = 0n, foreign }) {
     const payloadHash = BigInt(domain) === 0n ? evmTxHash(foreign.evmTx) : v.requestPayloadHash(1, foreign.solanaMessage);
     const request = { vault, pathId, domain, payloadHash };
@@ -149,19 +150,19 @@ export class Relayer {
     const isEvm = BigInt(request.domain) === v.DOMAIN_SECP256K1;
     const message = isEvm ? null : Buffer.from(request.foreign.solanaMessage).toString("hex");
     const sig = await this.near.sign(payload, message);
-    const wallets = await this.near.wallets(request.vault, request.pathId);
+    const { address: wallet } = await this.near.wallet(request.vault, request.pathId, request.domain);
     let result;
     if (isEvm) {
       const signature = { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id };
       const signer = await recoverAddress({ hash: v.hex32(request.payloadHash), signature });
-      if (signer.toLowerCase() !== wallets.evm.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallets.evm}`);
+      if (signer.toLowerCase() !== wallet.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallet}`);
       const tx = request.foreign.evmTx;
       const raw = serializeTransaction({ type: "eip1559", accessList: [], ...tx }, signature);
       // Broadcast failures (unfunded wallet, nonce...) do not lose the signature: it is returned.
       const broadcast = await this.evm.broadcast(tx.chainId, raw).catch((e) => ({ error: String(e.details ?? e.shortMessage ?? e.message).slice(0, 200) }));
-      result = { chain: `eip155:${tx.chainId}`, wallet: wallets.evm, signedTransaction: raw, broadcast };
+      result = { chain: `eip155:${tx.chainId}`, wallet, signedTransaction: raw, broadcast };
     } else {
-      result = { chain: "solana", wallet: wallets.solana, signature: Buffer.from(sig.signature).toString("hex") };
+      result = { chain: "solana", wallet, signature: Buffer.from(sig.signature).toString("hex") };
     }
     this.done.set(key, result);
     this.pending.delete(key);

@@ -7,7 +7,12 @@ routes and read-only disclosure. The vault's wallets on other chains (EVM, Bitco
 MPC keys; a NEAR signer arm with no owner and no key signs only what the vault requested on
 Starknet.
 
-Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Plan: [docs/PLAN.md](docs/PLAN.md).
+
+Since the live runs below, a wallet signs on one chain only (the hub binds each path to its first
+curve and chain, and a role has one wallet per chain), path ids are random, and `SignForeign`,
+`publish` and batch entries carry the chain. Those runs used the previous contracts: running the
+live scripts again needs a new hub (and a new signer arm, hence new addresses).
 
 | Path | What |
 |---|---|
@@ -22,11 +27,11 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Suite | Command | Toolchain | Result |
 |---|---|---|---|
-| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 87 / 87 |
+| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 96 / 96 |
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 12 / 12 |
-| Client offline | `cd client && npm test` | Node 22 | 22 / 22 |
+| Client offline | `cd client && npm test` | Node 22 | 24 / 24 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints | 4 / 4 |
 
 Live runs on public test networks (2026-12-05):

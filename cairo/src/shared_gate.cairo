@@ -10,9 +10,10 @@
 //!   commitment, transaction rules, Ethereum-state conditions, private rolling budget. A budget
 //!   note created earlier in the same batch can be spent later in it (several payments of one
 //!   role).
-//! - The batch emits one L2->L1 message listing, per request: role, vault, wallet, policy
+//! - The batch emits one L2->L1 message listing, per request: role, vault, wallet, chain, policy
 //!   commitment, budget epoch, transaction hash, budget nullifier, new budget note. Policies and
 //!   budget states never appear.
+//! - Each role signs with one wallet per chain, `chain_path(role path, chain)` (see `vault_hub`).
 //! - `publish_batch` checks the proof carries that message, that every role still has the proven
 //!   policy and epoch, consumes the budget notes in order, then asks the hub to sign each hash with
 //!   the role's vault wallet.
@@ -22,8 +23,8 @@ use crate::eth_tx::Eip1559Tx;
 use crate::gate_policy::GatePolicy;
 use crate::role_gate::BudgetWitness;
 
-pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V1';
-pub const ENTRY_LEN: usize = 9;
+pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V2';
+pub const ENTRY_LEN: usize = 10;
 
 pub mod errors {
     pub const NOT_A_VAULT: felt252 = 'NOT_A_VAULT';
@@ -65,6 +66,7 @@ pub struct BatchEntry {
     pub role_id: felt252,
     pub vault: ContractAddress,
     pub path_id: felt252,
+    pub chain_id: u64,
     pub policy_commitment: felt252,
     pub budget_epoch: felt252,
     pub payload_hash: u256,
@@ -107,6 +109,7 @@ pub fn batch_message_body(entries: Span<BatchEntry>) -> Array<felt252> {
         body.append(*entry.role_id);
         body.append((*entry.vault).into());
         body.append(*entry.path_id);
+        body.append((*entry.chain_id).into());
         body.append(*entry.policy_commitment);
         body.append(*entry.budget_epoch);
         body.append((*entry.payload_hash).low.into());
@@ -303,7 +306,10 @@ pub mod SharedGate {
                     self.budget_notes.write(*entry.new_budget_note, true);
                 }
                 // The hub refuses a hash already requested for that vault wallet (no replay).
-                hub.request_shared_signature(*entry.vault, *entry.path_id, *entry.payload_hash);
+                hub
+                    .request_shared_signature(
+                        *entry.vault, *entry.path_id, (*entry.chain_id).into(), *entry.payload_hash,
+                    );
             }
             self.emit(BatchPublished { size: entries.len() });
         }
@@ -390,6 +396,7 @@ pub mod SharedGate {
                             role_id: *request.role_id,
                             vault: role.vault,
                             path_id: role.path_id,
+                            chain_id: *request.tx.chain_id,
                             policy_commitment: role.policy_commitment,
                             budget_epoch: role.budget_epoch,
                             payload_hash,

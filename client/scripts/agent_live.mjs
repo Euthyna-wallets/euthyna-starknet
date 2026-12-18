@@ -9,11 +9,13 @@ import fs from "node:fs";
 import nodeHttp from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { ec, hash, num, shortString } from "starknet";
+import { ec, hash, num } from "starknet";
 import { createPublicClient, http } from "viem";
 import * as g from "../gate.mjs";
 import { Relayer, evmTxHash } from "../relayer/core.mjs";
 import { makeAdapters } from "../relayer/adapters.mjs";
+import * as v from "../vault.mjs";
+import { walletSeed } from "./seed.mjs";
 
 const DIR = path.join(os.homedir(), ".starknet-credentials");
 const stateFile = path.join(DIR, "sepolia-euthyna.json");
@@ -22,13 +24,15 @@ const save = () => fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), {
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia";
 const PROVER = process.env.PROVER_URL ?? "http://localhost:3000";
 const BASE_RPC = "https://sepolia.base.org";
-const WALLET = BigInt(shortString.encodeShortString("evm/ops"));
+// The agent's role path: its wallet on a chain is chainPath(ROLE_PATH, chain).
+const ROLE_PATH = v.rolePathId({ seed: walletSeed(state, save), index: 0 });
+const CHAIN = 84532;
 const base = createPublicClient({ transport: http(BASE_RPC) });
 const jsonBig = (o) => JSON.parse(JSON.stringify(o, (_, v) => (typeof v === "bigint" ? `${v}n` : v)), (_, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
 
 const adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: "signer-v2.euthyna-sn-relay-470256.testnet", EVM_RPC_84532: BASE_RPC, STARKNET_RPC: RPC, INVOKE_GAS: process.env.INVOKE_GAS ?? "120000000" });
 const relayer = new Relayer({ ...adapters, hub: state.hub, log: (m) => console.log("  relayer:", m) });
-const wallet = (await adapters.near.wallets(BigInt(state.vault), WALLET)).evm;
+const wallet = (await adapters.near.wallet(BigInt(state.vault), v.chainPath(ROLE_PATH, CHAIN))).address;
 
 const [cmd] = process.argv.slice(2);
 
@@ -51,7 +55,7 @@ if (cmd === "register") {
     salt: g.randomSalt(),
   };
   const note = { windowStart: 0n, spent: 0n, salt: g.randomSalt() };
-  const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), g.policyCommitment(policy), WALLET, g.budgetNoteCommitment({ gate: state.gate, agentId, note })];
+  const calldata = [agentId, BigInt(ec.starkCurve.getStarkKey(agentKey)), g.policyCommitment(policy), ROLE_PATH, g.budgetNoteCommitment({ gate: state.gate, agentId, note })];
   const action = { Call: [{ to: BigInt(state.gate), selector: BigInt(hash.getSelectorFromName("register_agent")), calldata }] };
   const { id } = await relayer.propose({ vault: BigInt(state.vault), action });
   const { transactionHash } = await relayer.execute({ vault: BigInt(state.vault), id, action });
@@ -101,7 +105,7 @@ if (cmd === "pay") {
   const { proof, proof_facts: proofFacts } = proved.result;
   console.log(`1. proof generated in ${((Date.now() - t0) / 1000).toFixed(1)} s (${(JSON.stringify(proof).length / 1024).toFixed(0)} KB)`);
   // 4. The relayer waits for the hub's request for this exact transaction.
-  relayer.expect({ vault: BigInt(state.vault), pathId: WALLET, foreign: { evmTx: tx } });
+  relayer.expect({ vault: BigInt(state.vault), pathId: v.chainPath(ROLE_PATH, tx.chainId), foreign: { evmTx: tx } });
   relayer.cursor = await provider.events({ address: state.hub, keys: [[]], fromBlock: 10 ** 12 }).then((r) => r.lastBlock);
   // 5. Publish on Starknet with the proof: only the hash, a nullifier and a note are public.
   const { Account, RpcProvider } = await import("starknet");
@@ -111,7 +115,7 @@ if (cmd === "pay") {
   const price = (BigInt((await sn.getBlockWithTxHashes("latest")).l2_gas_price.price_in_fri) * 105n) / 100n;
   const MASK = (1n << 128n) - 1n;
   const { transaction_hash } = await submitter.execute(
-    { contractAddress: state.gate, entrypoint: "publish", calldata: [agentId, payloadHash & MASK, payloadHash >> 128n, nullifier, newNote].map((x) => num.toHex(x)) },
+    { contractAddress: state.gate, entrypoint: "publish", calldata: [agentId, BigInt(tx.chainId), payloadHash & MASK, payloadHash >> 128n, nullifier, newNote].map((x) => num.toHex(x)) },
     { tip: 0n, proof, proofFacts, resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: BigInt(process.env.PUBLISH_GAS ?? 200_000_000), max_price_per_unit: price }, l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 2_000_000_000n } } },
   );
   const receipt = await sn.waitForTransaction(transaction_hash);

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { JsonRpcProvider } from "near-api-js";
 import { planRoute, quote } from "../route.mjs";
-import { vaultWallets } from "../vault.mjs";
+import { DOMAIN_ED25519, DOMAIN_SECP256K1, vaultWallet } from "../vault.mjs";
 import { SATELLITE, storageSlot, blockTimestamp } from "../satellite.mjs";
 import { buildSignPayload, starknetRpc } from "../payload.mjs";
 
@@ -27,18 +27,20 @@ test("1Click routes chain A -> Starknet -> chain B (dry quotes)", { skip: !live 
   assert.ok(Number(exitToArb.amountOut) > 0);
 });
 
-test("MPC derives distinct EVM and Solana wallets per vault and path", { skip: !live }, async () => {
+test("MPC derives distinct wallets per vault, path and curve", { skip: !live }, async () => {
   const provider = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
   const args = { provider, mpc: "v1.signer-prod.testnet", signer: process.env.EUTHYNA_SIGNER ?? "euthyna-sn-relay-470256.testnet" };
-  const a = await vaultWallets({ ...args, vault: 0xa11cen, pathId: 1n });
-  const b = await vaultWallets({ ...args, vault: 0xb0bn, pathId: 1n });
-  const a2 = await vaultWallets({ ...args, vault: 0xa11cen, pathId: 2n });
-  console.log({ a, b, a2 });
-  assert.match(a.evm, /^0x[0-9a-f]{40}$/);
-  assert.match(a.solana, /^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
-  assert.equal(new Set([a.evm, b.evm, a2.evm]).size, 3);
-  assert.equal(new Set([a.solana, b.solana, a2.solana]).size, 3);
-  assert.deepEqual(await vaultWallets({ ...args, vault: 0xa11cen, pathId: 1n }), a);
+  const evm = (vault, pathId) => vaultWallet({ ...args, vault, pathId, domain: DOMAIN_SECP256K1 });
+  const a = await evm(0xa11cen, 1n);
+  const b = await evm(0xb0bn, 1n);
+  const a2 = await evm(0xa11cen, 2n);
+  const sol = await vaultWallet({ ...args, vault: 0xa11cen, pathId: 3n, domain: DOMAIN_ED25519 });
+  console.log({ a, b, a2, sol });
+  assert.match(a.address, /^0x[0-9a-f]{40}$/);
+  assert.match(a.publicKey, /^0x04[0-9a-f]{128}$/);
+  assert.match(sol.address, /^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
+  assert.equal(new Set([a.address, b.address, a2.address]).size, 3);
+  assert.deepEqual(await evm(0xa11cen, 1n), a);
 });
 
 test("Herodotus Satellite on Starknet Sepolia answers the gate's interface", { skip: !live }, async () => {

@@ -4,12 +4,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { shortString } from "starknet";
 import { Relayer } from "../relayer/core.mjs";
 import { createServer } from "../relayer/server.mjs";
 import { makeAdapters } from "../relayer/adapters.mjs";
 import { evmTxHash } from "../relayer/core.mjs";
 import * as v from "../vault.mjs";
+import { walletSeed } from "./seed.mjs";
 
 const state = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".starknet-credentials", "sepolia-euthyna.json"), "utf8"));
 const env = {
@@ -29,12 +29,12 @@ const call = async (method, p, body) => {
   return out;
 };
 
-const pathId = `0x${BigInt(shortString.encodeShortString("evm/ops")).toString(16)}`;
-const wallets = await call("GET", `/v1/wallets/${state.vault}/${pathId}`);
-console.log("vault wallet evm/ops:", wallets.evm);
+const pathId = `0x${v.walletPathId({ seed: walletSeed(state), chain: 84532 }).toString(16)}`;
+const wallet = await call("GET", `/v1/wallets/${state.vault}/${pathId}`);
+console.log("vault wallet on Base Sepolia:", wallet.address);
 const tx = { chainId: 84532, nonce: 0, to: "0x2222222222222222222222222222222222222222", value: String(1_000_000_000_000 + (Date.now() % 1_000_000)), data: "0x", gas: "21000", maxFeePerGas: "3000000000", maxPriorityFeePerGas: "1000000" };
 const parsed = { ...tx, value: BigInt(tx.value), gas: 21000n, maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000n };
-const action = { SignForeign: { pathId, domain: "0", payload: v.hex32(evmTxHash(parsed)) } };
+const action = { SignForeign: { pathId, domain: "0", chain: "84532", payload: v.hex32(evmTxHash(parsed)) } };
 const proposed = await call("POST", "/v1/propose", { vault: state.vault, action });
 console.log("proposed", proposed.id, "tx", proposed.transactionHash);
 const t0 = Date.now();
@@ -42,5 +42,5 @@ const executed = await call("POST", "/v1/execute", { vault: state.vault, id: pro
 console.log(`executed ${executed.transactionHash} -> signed by ${executed.wallet} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
 console.log("signed Base Sepolia tx:", executed.signedTransaction.slice(0, 42) + "...");
 console.log("broadcast:", JSON.stringify(executed.broadcast));
-console.log(executed.wallet.toLowerCase() === wallets.evm.toLowerCase() ? "MATCH vault wallet" : "MISMATCH");
+console.log(executed.wallet.toLowerCase() === wallet.address.toLowerCase() ? "MATCH vault wallet" : "MISMATCH");
 server.close();

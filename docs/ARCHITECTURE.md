@@ -49,7 +49,7 @@ flowchart LR
   YubiKey). They sign `approval_digest = H(tag, chain, vault, id, action_hash)`; anyone relays.
 - A proposal stores only `action_hash`: the action stays private until execution. Execution checks
   the threshold on the current owner set (a removed owner's approval no longer counts).
-- Actions: `SignForeign(path, curve, payload)` (wallet on another chain), `Call` (Starknet calls:
+- Actions: `SignForeign(path, curve, chain, payload)` (wallet on another chain), `Call` (Starknet calls:
   tokens, gate administration), `ApproveHash(account, hash)` (owner override of a private account),
   `AddOwner`, `RemoveOwner`, `SetThreshold`, `SetAdminDelay` (the last four wait `admin_delay`).
 - `VaultHub` emits `SignRequested { vault, path_id, curve, payload_hash }` only for a vault it
@@ -57,6 +57,13 @@ flowchart LR
   One request per (vault, path, curve, hash).
 - Wallets: NEAR MPC keys derived from (`euthyna-signer`, `euthyna/<vault>/<path_id>`): secp256k1 for
   EVM / Bitcoin (hash signed as is), ed25519 for Solana (message checked against its keccak256).
+- One wallet, one chain. The hub binds a path to the curve and the chain of its first request
+  (`get_path_binding`) and refuses any other (`PATH_BINDING_MISMATCH`): the same key never signs on
+  two chains, so one address never gives another (an EVM signature reveals the public key, and the
+  Bitcoin address is a hash of it). A role signs with `chain_path(role path, chain)`, one wallet per
+  EVM chain, while its budget stays shared across chains. Path ids are random-looking
+  (`walletPathId(seed, chain, index)`, `rolePathId(seed, index)` in `client/vault.mjs`): they are
+  public in hub events and NEAR `sign` calls, so a label would publish the wallet's purpose.
 - Recovery: guardians open `propose_recovery(owners_hash(new owners, threshold))` and approve it
   (guardian threshold). It executes only `recovery_delay` after that threshold (e.g. 7 days); during
   the delay the owners can cancel it (`CancelRecovery`, immediate). Recovery replaces the owner
@@ -77,7 +84,7 @@ sequenceDiagram
   O1->>V: propose(action_hash)
   O2-->>O1: personal_sign(approval_digest)
   O1->>V: approve_with_signature(id, owner2, sig)
-  O1->>V: execute(id, SignForeign(path, curve, payload))
+  O1->>V: execute(id, SignForeign(path, curve, chain, payload))
   V->>HB: request_signature
   HB-->>R: event SignRequested(vault, path, curve, H)
   O1->>R: sign(payload, message?)
@@ -101,7 +108,7 @@ sequenceDiagram
   PV->>G: __execute__ (virtual): checks rules, budget, Ethereum state
   G-->>PV: L2->L1 message [class, agent, path, policy hash, H, nullifier, new note]
   PV-->>A: proof + proof facts
-  A->>G: publish(agent, H, nullifier, new note) + proof
+  A->>G: publish(agent, chain, H, nullifier, new note) + proof
   G->>G: proof facts contain the message, consume budget note
   G->>G: event Authorized(agent, path, H)
   G-->>R: hub event SignRequested(vault, path, secp256k1, H)

@@ -15,7 +15,7 @@ import path from "node:path";
 import { Account, JsonRpcProvider, KeyPair, KeyPairSigner } from "near-api-js";
 import { createPublicClient, http, keccak256, recoverAddress, serializeTransaction } from "viem";
 import { buildSignPayload } from "./payload.mjs";
-import { hex32, isSignRequestedFrom, requestPayloadHash, vaultWallets } from "./vault.mjs";
+import { hex32, isSignRequestedFrom, requestPayloadHash, vaultWallet } from "./vault.mjs";
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, cur, i, all) => (cur.startsWith("--") ? [...acc, [cur.slice(2), all[i + 1]]] : acc), []),
@@ -58,14 +58,14 @@ const outcome = await account.callFunctionRaw({
 if (outcome.status.SuccessValue === undefined) throw new Error(`sign failed: ${JSON.stringify(outcome.status)}`);
 console.log(`NEAR sign ${outcome.transaction.hash} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
 const sig = JSON.parse(Buffer.from(outcome.status.SuccessValue, "base64").toString());
-const wallets = await vaultWallets({ provider, mpc: MPC, signer: args.signer, vault, pathId });
+const { address: wallet } = await vaultWallet({ provider, mpc: MPC, signer: args.signer, vault, pathId, domain });
 
 if (domain === 0n) {
   const r = `0x${sig.big_r.affine_point.slice(2)}`;
   const s = `0x${sig.s.scalar}`;
   const signerAddress = await recoverAddress({ hash: hex32(requested), signature: { r, s, yParity: sig.recovery_id } });
-  console.log("recovered", signerAddress, "vault wallet", wallets.evm);
-  if (signerAddress.toLowerCase() !== wallets.evm.toLowerCase()) throw new Error("signature does not match the vault wallet");
+  console.log("recovered", signerAddress, "vault wallet", wallet);
+  if (signerAddress.toLowerCase() !== wallet.toLowerCase()) throw new Error("signature does not match the vault wallet");
   const signed = serializeTransaction({ type: "eip1559", accessList: [], ...tx }, { r, s, yParity: sig.recovery_id });
   fs.writeFileSync("signed_tx.hex", signed);
   console.log("signed transaction written to signed_tx.hex");
@@ -74,5 +74,5 @@ if (domain === 0n) {
     console.log("broadcast:", await client.request({ method: "eth_sendRawTransaction", params: [signed] }));
   }
 } else {
-  console.log("ed25519 signature", JSON.stringify(sig), "Solana wallet", wallets.solana);
+  console.log("ed25519 signature", JSON.stringify(sig), "Solana wallet", wallet);
 }

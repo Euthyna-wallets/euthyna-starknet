@@ -13,6 +13,9 @@ const ACTION_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_ACTION_V1
 const APPROVAL_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_APPROVAL_V1"));
 const RECOVERY_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_RECOVERY_V1"));
 const OWNERS_TAG = BigInt(shortString.encodeShortString("EUTHYNA_VAULT_OWNERS_V1"));
+const CHAIN_PATH_TAG = BigInt(shortString.encodeShortString("EUTHYNA_CHAIN_PATH_V1"));
+const WALLET_PATH_TAG = BigInt(shortString.encodeShortString("EUTHYNA_WALLET_PATH_V1"));
+const ROLE_PATH_TAG = BigInt(shortString.encodeShortString("EUTHYNA_ROLE_PATH_V1"));
 const ACTION_INDEX = {
   SignForeign: 0n, Call: 1n, ApproveHash: 2n, AddOwner: 3n, RemoveOwner: 4n, SetThreshold: 5n, SetAdminDelay: 6n,
   AddGuardian: 7n, RemoveGuardian: 8n, SetGuardianThreshold: 9n, SetRecoveryDelay: 10n, CancelRecovery: 11n,
@@ -41,7 +44,7 @@ const encodeCalls = (calls) => [
   ...calls.flatMap((c) => [BigInt(c.to), BigInt(c.selector), BigInt(c.calldata.length), ...c.calldata.map(BigInt)]),
 ];
 
-/** `action`: `{ SignForeign: { pathId, domain, payload } }`, `{ Call: calls }`,
+/** `action`: `{ SignForeign: { pathId, domain, chain, payload } }`, `{ Call: calls }`,
  *  `{ ApproveHash: { account, hash } }`, `{ AddOwner: owner }`, `{ RemoveOwner: owner }`,
  *  `{ SetThreshold: n }`, `{ SetAdminDelay: seconds }`. */
 export function encodeAction(action) {
@@ -50,7 +53,7 @@ export function encodeAction(action) {
   if (index === undefined) throw new Error(`unknown action ${name}`);
   switch (name) {
     case "SignForeign":
-      return [index, BigInt(value.pathId), BigInt(value.domain), ...encodeByteArray(value.payload)];
+      return [index, BigInt(value.pathId), BigInt(value.domain), chainTag(value.chain), ...encodeByteArray(value.payload)];
     case "Call":
       return [index, ...encodeCalls(value)];
     case "ApproveHash":
@@ -119,6 +122,39 @@ export function requestPayloadHash(domain, payload) {
   return BigInt(keccak256(toHex(bytes)));
 }
 
+// ---------------------------------------------------------------- wallets: one per chain
+//
+// Every wallet signs on one chain only (the hub binds a path to its first curve and chain), and its
+// path id is a random-looking felt: path ids are public (hub events, NEAR `sign` calls), so a label
+// such as "evm/treasury" would publish the wallet's purpose, and one path on two chains would link
+// the two addresses.
+
+/** Chain tag of a request: an EVM chain id (number / bigint) or a chain name, as a short string
+ *  ("bitcoin", "bitcoin-testnet", "solana", "solana-devnet"...). */
+export function chainTag(chain) {
+  if (chain === undefined || chain === null || chain === "") throw new Error("a signature request names its chain");
+  if (typeof chain === "bigint" || typeof chain === "number") return BigInt(chain);
+  if (/^(0x[0-9a-f]+|[0-9]+)$/i.test(chain)) return BigInt(chain);
+  return BigInt(shortString.encodeShortString(chain));
+}
+
+/** Curve of a chain: ed25519 for Solana, secp256k1 for EVM chains and Bitcoin. */
+export const domainOf = (chain) => (typeof chain === "string" && chain.startsWith("solana") ? DOMAIN_ED25519 : DOMAIN_SECP256K1);
+
+/** The wallet a role signs with on an EVM chain (`vault_hub::chain_path`). */
+export const chainPath = (pathId, chain) => poseidon([CHAIN_PATH_TAG, pathId, chainTag(chain)]);
+
+/** Random 248-bit seed: the organisation's wallets are derived from it. Kept by the owners, never
+ *  published. */
+export const randomWalletSeed = () => BigInt(`0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`);
+
+/** Path id of the organisation's `index`-th wallet on `chain`. */
+export const walletPathId = ({ seed, chain, index = 0 }) =>
+  poseidon([WALLET_PATH_TAG, BigInt(seed), chainTag(chain), BigInt(index)]);
+
+/** Path id of a role (its wallets are `chainPath(rolePath, chain)`). */
+export const rolePathId = ({ seed, index = 0 }) => poseidon([ROLE_PATH_TAG, BigInt(seed), BigInt(index)]);
+
 /** Wallet derivation path, as `near/euthyna-signer` builds it. */
 export const walletPath = (vault, pathId) =>
   `euthyna/${BigInt(vault).toString(16).padStart(64, "0")}/${BigInt(pathId).toString(16).padStart(64, "0")}`;
@@ -138,18 +174,22 @@ export function base58Encode(bytes) {
   return out;
 }
 
-/** Vault wallets: EVM address (domain 0) and Solana address (domain 1, ed25519 key = address). */
-export async function vaultWallets({ provider, mpc, signer, vault, pathId, secp256k1Domain = 0, ed25519Domain = 1 }) {
+/** One vault wallet: the key of `pathId` on one curve. secp256k1: `address` is the EVM address
+ *  (`publicKey` gives the Bitcoin one); ed25519: `address` is the Solana address (the key itself).
+ *  `mpcDomains` maps the vault's curve ids to the MPC network's domain ids. */
+export async function vaultWallet({ provider, mpc, signer, vault, pathId, domain = DOMAIN_SECP256K1, mpcDomains = { 0: 0, 1: 1 } }) {
   const path = walletPath(vault, pathId);
-  const key = (domain_id) =>
-    provider.callFunction({ contractId: mpc, method: "derived_public_key", args: { path, predecessor: signer, domain_id } });
-  const [secp, ed] = await Promise.all([key(secp256k1Domain), key(ed25519Domain)]);
-  const raw = base58Decode(secp.replace("secp256k1:", ""));
-  return {
-    path,
-    evm: `0x${keccak256(`0x${raw.toString("hex")}`).slice(-40)}`,
-    solana: ed.replace("ed25519:", ""),
-  };
+  const curve = BigInt(domain);
+  if (curve !== DOMAIN_SECP256K1 && curve !== DOMAIN_ED25519) throw new Error(`unknown curve ${domain}`);
+  const key = await provider.callFunction({
+    contractId: mpc, method: "derived_public_key", args: { path, predecessor: signer, domain_id: mpcDomains[Number(curve)] },
+  });
+  if (curve === DOMAIN_ED25519) {
+    const address = key.replace("ed25519:", "");
+    return { path, domain: curve, publicKey: address, address };
+  }
+  const raw = base58Decode(key.replace("secp256k1:", ""));
+  return { path, domain: curve, publicKey: `0x04${raw.toString("hex")}`, address: `0x${keccak256(`0x${raw.toString("hex")}`).slice(-40)}` };
 }
 
 export const isSignRequestedFrom = (hub) => (event) =>

@@ -1,0 +1,163 @@
+# Plan: a private multisig with on-chain roles, for N wallets on every chain
+
+## Goal
+
+An organisation sets up its multisig once (owners, threshold, guardians) and gets **N wallets on any
+chain** (EVM chains, Bitcoin, Solana...), signed by NEAR MPC only when the multisig or a role allows
+it. Owners write **roles à la Zodiac Roles**: who (agents, employees) may do what (chain, contract,
+function, parameters), up to how much (budgets that refill), with co-signature and delays. Roles are
+enforced **on chain, on Starknet**, and stay **hidden**: the public sees proofs and hashes, not the
+rules, the owners, or which wallets belong together.
+
+Interface: the console at app.euthyna.io (`Euthyna-wallets/Euthyna`, `apps/console`), rebuilt on this
+vault. Its objects stay the same: Accounts (the multisig setup and its wallets), Roles, Members,
+Requests, Recovery.
+
+## Decisions (December 2026)
+
+| | Decision | Consequence |
+|---|---|---|
+| D1 | Starknet is the base of the multisig; NEAR only signs (Chain Signatures) | The NEAR vault (OmniRoles v23) becomes the previous version: its features are ported here (phase 5), its users migrated (phase 7) |
+| D2 | No StarkWare privacy pool for now | No private treasury: each wallet's balance is public, but wallets cannot be linked to each other or to the organisation. `PrivateRoleAccount` / `strk20-integration` are parked. Hidden roles and budgets do not depend on the pool |
+| D3 | The prover runs at Euthyna | Rules, transactions and the vault secret are hidden from the public, **not from Euthyna**. The prover keeps nothing (phase 6). It has no authority: an organisation can prove for itself later, with the same contracts |
+| D4 | Public: "this address is signed by Euthyna" | Accepted. NEAR `sign` calls show the path, and the address follows from it. What must not be public: which addresses belong together, and to which organisation |
+
+## Privacy target
+
+| Who | Sees |
+|---|---|
+| Public | that an address is an Euthyna one; proofs, hashes, nullifiers; the final transactions on each chain |
+| Public, must NOT see | the organisation behind an address, its other addresses, its owners, threshold, guardians, roles, budgets, who approved what |
+| Euthyna (prover, relayer) | everything, transiently (D3) |
+| NEAR MPC nodes | the path and the hash they sign |
+
+## Where we start (5 December 2026)
+
+What leaks today, from the code:
+
+- `SignRequested { vault, path_id, domain, payload_hash }` and the NEAR path `euthyna/<vault>/<path_id>`:
+  an address leads to its vault, and the vault to all its addresses.
+- `path_id`s are readable labels (`evm/ops`, `sol/testnet`): public in every NEAR `sign` call.
+- One `path_id` can serve both curves (`vaultWallets` returns an EVM and a Solana address for it) and
+  every EVM chain (a role's policy lists several `chain_ids`): one path links several chains.
+- `SharedGate.get_role` and `BatchEntry` publish role, vault and path for every payment.
+- `EuthynaVault`: owners, threshold, guardians and approvals are public; an action is public at
+  execution.
+- NEAR vault (Euthyna repo): Bitcoin is signed with the EVM wallet's key (`bitcoin.rs`), and
+  `wallet_path` ignores the chain: one EVM transaction gives the Bitcoin address.
+
+## Phases
+
+Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
+
+### 0. Checks (S)
+
+- [ ] One proven `publish` on Starknet mainnet (0.14.4, same as Sepolia): the virtual OS program is
+      accepted there.
+- [ ] The proofs hide their inputs (zero knowledge), not only prove them.
+- [ ] Proving time on a larger machine (221 s on 2 vCPU today).
+- [ ] NEAR Intents: can a deposit and a withdrawal be linked from `intents.near`'s public data?
+
+### 1. No link between chains (S)
+
+- [x] Hub: a path is bound to the curve and the chain of its first request (`get_path_binding`,
+      `PATH_BINDING_MISMATCH`); a request names its chain (`SignForeign(path, curve, chain,
+      payload)`, `publish(agent, chain, ...)`, batch entries carry the chain).
+- [x] A role has one wallet per chain, `chain_path(role path, chain)`; its budget stays shared
+      across chains.
+- [x] Client: random path ids, `walletPathId(seed, chain, index)` and `rolePathId(seed, index)`,
+      never labels; `vaultWallet` returns one wallet on one curve; a request without chain is
+      refused.
+- [ ] NEAR vault (Euthyna repo): new vaults get a Bitcoin key of their own.
+- [ ] Redeploy on Sepolia (hub, shared gate, signer arm v6) and rerun the live scripts.
+
+Done when: no key and no path serves two chains, so no computation gives an address on another
+chain from one address. The public link through the vault (in events and NEAR paths) is removed
+in phase 2.
+
+### 2. Addresses that cannot be traced to the organisation (M)
+
+- Roles become leaves of a Merkle tree (agent key, policy commitment, path secret); a revocation zeroes
+  the leaf; recent roots are accepted.
+- `path_id = poseidon(vault secret, chain, index)`, recomputed inside the proof.
+- `SignRequested(path, domain, hash)` without vault; batch entries without role or vault;
+  `get_role` without path.
+- NEAR signer arm v6: derivation `euthyna/<path>`, replay key `(path, domain, hash)`.
+- An attack script: given one address and all public data (Starknet, NEAR, target chains), find its
+  organisation or its other addresses. It must fail.
+
+Owners' own signatures (`SignForeign`) stay linked to the vault until phase 4.
+
+### 3. Usage and relayer, without the pool (M)
+
+- Wallets funded by solvers (NEAR Intents), never by another wallet of the organisation.
+- One wallet per counterparty; no transfer between the organisation's own wallets.
+- Batches published at fixed times, padded with dummy entries; random delay before broadcast.
+- Split amounts; the same transaction parameters for every organisation; gas always paid by the
+  relayer (`EuthynaExecutor` on EVM).
+
+Done when the attack script also fails on funding, timing and amounts.
+
+### 4. Hidden multisig (L)
+
+- The vault becomes a commitment in a shared contract, not a deployed contract.
+- Owners' signatures (Starknet, Ethereum, passkey) and the threshold are checked inside the proof.
+- Admin delay: a pending-change note the owners can cancel.
+- Guardians inside the commitment.
+- Vault state published encrypted for owners and guardians (a lost state is a lost vault).
+
+Done when nobody can tell from public data how many owners a vault has, who they are, or who approved
+what.
+
+### 5. Zodiac-level roles, and parity with the NEAR vault (L)
+
+- The OmniRoles condition tree (`omniroles-conditions`) in Cairo; permissions as a Merkle tree, so a
+  proof opens only the permission it uses.
+- Hidden roles for Solana (instruction parsing) and Bitcoin (sighash / PSBT).
+- Parity with v23: typed signatures (EIP-712, personal_sign, BIP-322), Hyperliquid, NEAR calls and
+  tokens, the euro IBAN (`bank-signer` answers Starknet-attested orders), sponsored gas, agent quotas.
+- Trading sessions: one proof opens a bounded session (Hyperliquid agent key, EIP-7702 session key).
+
+Done when every role the v23 console can write has a hidden equivalent.
+
+### 6. Hardened prover at Euthyna (S)
+
+- No logs, no retention: a request's witness is dropped after its proof; the vault secret is sent per
+  request, never stored.
+- Inputs encrypted in transit; documentation to self-host prover and node (Pathfinder).
+
+### 7. Recovery, disclosure, mainnet (L)
+
+- ZK Email guardians inside the proof.
+- Viewing keys per scope (all, one wallet, one period); property proofs (threshold, delay, an agent's
+  cap); payment receipts.
+- Mainnet: L1 finality above an amount; an escape path if Starknet halts; a migration plan for the
+  signer arm; NEAR vault users migrated; external audit (Cairo, NEAR arm, client).
+
+## Console track (alongside phases 2 to 5)
+
+The console (`apps/console` in the Euthyna repo, look from `design-handoff/`) keeps its objects and
+routes; its data comes from this vault instead of the NEAR one. Each screen ships with the phase
+that makes it possible.
+
+| Screen | What it does here | With |
+|---|---|---|
+| Onboarding | Create the multisig: owners (Starknet wallet, MetaMask / Ledger, passkey), threshold, admin delay, guardians. Generates the wallet seed, kept by the owners | phase 1 (today's vault), then 4 |
+| Accounts | The N wallets: "New wallet" on a chain (one random path, bound to that chain), balances, labels kept client side | phase 1 |
+| Roles | Zodiac-style editor: chains, contracts, functions, parameters, budgets that refill, co-signature, delays; compiles to a hidden policy, only its commitment goes on chain; edits are owners' proposals | phases 2, 5 |
+| Members | Agents and employees: key, role, the role's wallets per chain | phase 2 |
+| Requests | Proposals and approvals: the owner sees the decoded transaction and approves its hash (no blind signing) | phase 1, then 4 |
+| Recovery | Guardians, mailbox guardians (ZK Email), delay, owners' cancel | phases 4, 7 |
+| Journal | Activity read with the owners' keys (state published encrypted) | phase 4 |
+
+Owners' private data (seed, labels, policies in clear, budget notes) is stored encrypted to the
+owners, never in clear by the API (phase 4 puts it on chain). The prover still sees a request's
+data while proving it (D3).
+
+## Order
+
+```
+0 → 1 → 2 → 3 → 4
+         2 → 5
+              6, 7 alongside
+```

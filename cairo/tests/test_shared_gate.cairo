@@ -17,7 +17,7 @@ use euthyna_starknet::vault::{
 };
 use euthyna_starknet::vault_hub::{
     IVaultHubDispatcher, IVaultHubDispatcherTrait, IVaultHubSafeDispatcher,
-    IVaultHubSafeDispatcherTrait, VaultHub,
+    IVaultHubSafeDispatcherTrait, VaultHub, chain_path,
 };
 use euthyna_starknet::virtual_os::{ProofFacts, VIRTUAL_SNOS, VIRTUAL_SNOS0, message_hash};
 use snforge_std::signature::stark_curve::{
@@ -64,7 +64,7 @@ fn supplier() -> EthAddress {
 fn policy(salt: felt252) -> GatePolicy {
     GatePolicy {
         expires_at: NOW + 30 * DAY,
-        chain_ids: array![8453].span(),
+        chain_ids: array![8453, 42161].span(),
         max_value: 0,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
@@ -82,6 +82,10 @@ fn policy(salt: felt252) -> GatePolicy {
 }
 
 fn transfer(nonce: u64, recipient: EthAddress, amount: u256) -> Eip1559Tx {
+    transfer_on(8453, nonce, recipient, amount)
+}
+
+fn transfer_on(chain_id: u64, nonce: u64, recipient: EthAddress, amount: u256) -> Eip1559Tx {
     let to: felt252 = recipient.into();
     let to: u256 = to.into();
     let mut data: ByteArray = Default::default();
@@ -91,7 +95,7 @@ fn transfer(nonce: u64, recipient: EthAddress, amount: u256) -> Eip1559Tx {
     data.append_word(amount.high.into(), 16);
     data.append_word(amount.low.into(), 16);
     Eip1559Tx {
-        chain_id: 8453,
+        chain_id,
         nonce,
         max_priority_fee_per_gas: 1_000_000,
         max_fee_per_gas: 1_000_000_000,
@@ -223,6 +227,7 @@ fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) 
         let role_id = *body.pop_front().unwrap();
         let vault: ContractAddress = (*body.pop_front().unwrap()).try_into().unwrap();
         let path_id = *body.pop_front().unwrap();
+        let chain_id: u64 = (*body.pop_front().unwrap()).try_into().unwrap();
         let policy_commitment = *body.pop_front().unwrap();
         let budget_epoch = *body.pop_front().unwrap();
         let low: u128 = (*body.pop_front().unwrap()).try_into().unwrap();
@@ -235,6 +240,7 @@ fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) 
                     role_id,
                     vault,
                     path_id,
+                    chain_id,
                     policy_commitment,
                     budget_epoch,
                     payload_hash: u256 { low, high },
@@ -301,7 +307,7 @@ fn test_one_proof_one_publish_for_roles_of_two_vaults() {
                         s.hub,
                         VaultHub::Event::SignRequested(
                             VaultHub::SignRequested {
-                                vault, path_id: OPS, domain: 0, payload_hash
+                                vault, path_id: chain_path(OPS, 8453), domain: 0, payload_hash,
                             },
                         ),
                     ),
@@ -479,7 +485,52 @@ fn test_only_the_role_vault_manages_it() {
     // Only the shared gate can ask the hub for shared signatures.
     cheat_caller_address(s.hub, 'STRANGER'.try_into().unwrap(), CheatSpan::TargetCalls(1));
     let err = IVaultHubSafeDispatcher { contract_address: s.hub }
-        .request_shared_signature(s.vault_a, OPS, 1)
+        .request_shared_signature(s.vault_a, OPS, 8453, 1)
         .unwrap_err();
     assert_eq!(*err.at(0), 'NOT_SHARED_GATE');
+}
+
+#[test]
+fn test_a_role_has_one_wallet_per_chain() {
+    let s = setup();
+    let r1 = role('r1');
+    let base = transfer_on(8453, 1, supplier(), 5 * USDC);
+    let arbitrum = transfer_on(42161, 1, supplier(), 5 * USDC);
+    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'n1' };
+    let requests = array![
+        request(s, r1, base.clone(), first_note(r1), 'n1'),
+        // One budget across chains: the second payment spends the note of the first.
+        request(s, r1, arbitrum.clone(), after, 'n2'),
+    ];
+    let (msg, entries) = prove(s, requests);
+    assert_eq!(*entries[0].chain_id, 8453);
+    assert_eq!(*entries[1].chain_id, 42161);
+    attach_proof(s, msg);
+    ISharedGateDispatcher { contract_address: s.gate }.publish_batch(entries);
+    let hub = IVaultHubDispatcher { contract_address: s.hub };
+    let on_base = chain_path(OPS, 8453);
+    let on_arbitrum = chain_path(OPS, 42161);
+    assert_ne!(on_base, on_arbitrum);
+    assert!(hub.is_requested(s.vault_a, on_base, 0, signing_hash(@base)));
+    assert!(hub.is_requested(s.vault_a, on_arbitrum, 0, signing_hash(@arbitrum)));
+    // The role path itself is never a wallet.
+    assert!(!hub.is_requested(s.vault_a, OPS, 0, signing_hash(@base)));
+    assert_eq!(hub.get_path_binding(s.vault_a, on_arbitrum).chain, 42161);
+}
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_the_chain_of_an_entry_is_proven() {
+    let s = setup();
+    let r1 = role('r1');
+    let requests = array![request(s, r1, transfer(1, supplier(), 5 * USDC), first_note(r1), 'n1')];
+    let (msg, entries) = prove(s, requests);
+    // Same hash, other chain: another wallet would sign it. The proof does not carry it.
+    let mut moved = *entries[0];
+    moved.chain_id = 42161;
+    attach_proof(s, msg);
+    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
+        .publish_batch(array![moved].span())
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'INVALID_PROOF_MSG');
 }
