@@ -123,7 +123,11 @@ Sepolia redeployment.
 - [x] Guardians inside the commitment.
 - [x] Role leaves inserted and replaced by a shielded vault without naming it (owner tags).
 - [x] Each publication carries a blob for the owners (bound by the proof).
-- [ ] The console encrypts the state into that blob (to the owners' keys) and syncs from it.
+- [x] The state sealed into that blob for owners and guardians (`client/state_box.mjs`: X25519
+      wraps in 16 fixed slots, AES-GCM body of fixed size, so the blob hides how many keys open it),
+      and synced from the chain alone (`syncVault`: checked against the commitment, latest unspent).
+      Owners' box keys come from a signature (Ethereum) or a passkey PRF: nothing new to keep.
+- [ ] The console uses it (onboarding, journal).
 - [ ] Live run on Sepolia (`client/scripts/shielded_live.mjs`).
 
 Done when nobody can tell from public data how many owners a vault has, who they are, or who approved

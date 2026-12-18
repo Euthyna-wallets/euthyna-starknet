@@ -9,8 +9,9 @@ import fs from "node:fs";
 import nodeHttp from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { Account, RpcProvider, num } from "starknet";
-import { createPublicClient, http as viemHttp } from "viem";
+import { Account, RpcProvider, hash, num } from "starknet";
+import { createPublicClient, http as viemHttp, keccak256 } from "viem";
+import * as box from "../state_box.mjs";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import * as v from "../vault.mjs";
 import * as sh from "../shielded.mjs";
@@ -34,8 +35,10 @@ if (!b3.shielded) throw new Error("no shielded vaults: run `bundler_live.mjs dep
 const sv = big(state.shielded ?? {});
 const price = async () => (BigInt((await provider.getBlockWithTxHashes("latest")).l2_gas_price.price_in_fri) * 105n) / 100n;
 const bounds = async (l2) => ({ resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: l2, max_price_per_unit: await price() }, l1_data_gas: { max_amount: 60_000n, max_price_per_unit: 2_000_000_000n } } });
-// The encrypted state blob: a stand-in here (the console encrypts the state to the owners' keys).
-const blobOf = (st) => [sh.stateCommitment(st)];
+// The state sealed for the owners (state_box.mjs); each owner's box key comes from its signature of
+// BOX_KEY_MESSAGE, so it has nothing new to keep.
+const boxKeyOf = async (k) => box.boxKeyFromSeed(Buffer.from(keccak256(await privateKeyToAccount(k).signMessage({ message: box.BOX_KEY_MESSAGE })).slice(2), "hex"));
+const blobOf = async (st) => box.sealState({ state: st, recipients: await Promise.all(sv.keys.map(async (k) => (await boxKeyOf(k)).publicKey)) });
 
 const [cmd, arg] = process.argv.slice(2);
 
@@ -43,7 +46,8 @@ if (cmd === "create") {
   const keys = [generatePrivateKey(), generatePrivateKey()];
   const owners = keys.map((k) => v.owner(v.OWNER_ETHEREUM, privateKeyToAccount(k).address));
   const first = { idSeed: v.randomSecret(), config: { owners, threshold: 2, guardians: [], guardianThreshold: 0, adminDelay: 3600, recoveryDelay: 0 }, nonce: 0n, pendingKind: 0n, pendingHash: 0n, pendingAfter: 0n, salt: v.randomSecret() };
-  const blob = blobOf(first);
+  sv.keys = keys;
+  const blob = await blobOf(first);
   const { transaction_hash } = await account.execute({ contractAddress: b3.shielded, entrypoint: "create", calldata: [sh.stateCommitment(first), BigInt(blob.length), ...blob].map((x) => num.toHex(x)) }, await bounds(50_000_000n));
   await provider.waitForTransaction(transaction_hash);
   const walletSecret = v.walletSecret({ seed: first.idSeed, chain: CHAIN });
@@ -57,6 +61,13 @@ if (cmd === "create") {
 if (cmd === "sign") {
   const adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: SIGNER, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
   const base = createPublicClient({ transport: viemHttp("https://sepolia.base.org") });
+  // The state from the chain alone (what an owner on a new device does).
+  const { events } = await provider.getEvents({ address: b3.shielded, keys: [[num.toHex(BigInt(hash.getSelectorFromName("StatePublished")))]], from_block: { block_number: Math.max((await provider.getBlockNumber()) - 50_000, 0) }, chunk_size: 1000 });
+  const parsed = events.map((e) => ({ commitment: BigInt(e.keys[1]), blob: e.data.slice(1).map(BigInt) }));
+  const isSpent = async (nf) => BigInt((await provider.callContract({ contractAddress: b3.shielded, entrypoint: "is_spent", calldata: [num.toHex(nf)] }))[0]) === 1n;
+  const [synced] = await box.syncVault({ events: parsed, boxKey: await boxKeyOf(sv.keys[0]), isSpent });
+  if (!synced || sh.stateCommitment(synced.state) !== sh.stateCommitment(sv.state)) throw new Error("the state read from the chain is not the local one");
+  console.log("state synced from the chain, nonce", synced.state.nonce);
   const { address: from } = await adapters.near.wallet(sv.wallet);
   const [nonce, block, tip] = await Promise.all([base.getTransactionCount({ address: from }), base.getBlock(), base.request({ method: "eth_maxPriorityFeePerGas" }).then(BigInt)]);
   const tx = { chainId: CHAIN, nonce, to: from, value: BigInt(arg ?? 1000), data: "0x", gas: 21000n, maxFeePerGas: block.baseFeePerGas * 2n + tip, maxPriorityFeePerGas: tip };
@@ -72,7 +83,7 @@ if (cmd === "sign") {
   const provingBlock = (await provider.getBlockNumber()) - 5;
   const now = BigInt((await provider.getBlockWithTxHashes(provingBlock)).timestamp);
   const next = sh.nextState(sv.state, action, { newSalt, now });
-  const blob = blobOf(next);
+  const blob = await blobOf(next);
   const request = { state: sv.state, action, approvals, newSalt, blobHash: sh.blobHash(blob) };
   const virtualTx = {
     type: "INVOKE", version: "0x3", sender_address: num.toHex(b3.shielded), calldata: sh.authorizeActionsCalldata(b3.shielded, [request]).map((x) => num.toHex(x)), signature: [], nonce: "0x0",

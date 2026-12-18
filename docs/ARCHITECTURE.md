@@ -131,8 +131,13 @@ sequenceDiagram
   The attacker test `test_two_owners_sign_and_nothing_public_names_the_vault` checks the proven
   message, the calldata and the events for owners, seed, id, wallet secret, state and config.
 - **Ordering**: an action spends the state it opens; a batch can chain actions of one vault.
-- **Kept by the owners**: the state. Losing every copy loses the vault: each publication carries
-  the next state, encrypted to the owners by the client (the console's job).
+- **Kept by the owners, and on chain sealed for them**: each publication carries the next state in
+  a blob (`client/state_box.mjs`): 16 X25519 slots (owners, guardians, the rest wraps to throwaway
+  keys, shuffled) and a fixed-size AES-GCM body holding the state and the owners' private data
+  (labels, wallet secrets, policies in clear). Any owner or guardian recovers the vault from the
+  chain alone (`syncVault` keeps the latest unspent state whose commitment matches).
+- **Public per action, still**: the effect's kind (a signature, a role change, or none for config
+  changes and recovery).
 - **Seen by the prover**: everything, while proving (Euthyna runs it today).
 
 ## 1. Hidden roles, unlinkable payments (`SharedGate`)
