@@ -9,6 +9,7 @@ use euthyna_starknet::role_gate::{
     IVirtualAccountDispatcher, IVirtualAccountDispatcherTrait, agent_request_hash,
     budget_note_commitment,
 };
+use euthyna_starknet::role_tree::wallet_path;
 use euthyna_starknet::vault::{
     Action, DOMAIN_ED25519, DOMAIN_SECP256K1, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait,
     IEuthynaVaultSafeDispatcher, IEuthynaVaultSafeDispatcherTrait, OWNER_ETHEREUM, OWNER_STARKNET,
@@ -17,7 +18,7 @@ use euthyna_starknet::vault::{
 };
 use euthyna_starknet::vault_hub::{
     IVaultHubDispatcher, IVaultHubDispatcherTrait, IVaultHubSafeDispatcher,
-    IVaultHubSafeDispatcherTrait, PathBinding, VaultHub, chain_path,
+    IVaultHubSafeDispatcherTrait, VaultHub,
 };
 use euthyna_starknet::virtual_os::{ProofFacts, VIRTUAL_SNOS, VIRTUAL_SNOS0, message_hash};
 use euthyna_starknet::webauthn::{
@@ -206,6 +207,10 @@ fn hash_bytes(value: u256) -> ByteArray {
     out
 }
 
+fn evm_wallet(vault: ContractAddress) -> felt252 {
+    wallet_path(vault, EVM_WALLET, DOMAIN_SECP256K1, BASE)
+}
+
 fn sign_action(hash: u256) -> Action {
     Action::SignForeign((EVM_WALLET, DOMAIN_SECP256K1, BASE, hash_bytes(hash)))
 }
@@ -253,8 +258,8 @@ fn test_two_owners_sign_an_evm_transaction_through_the_hub() {
                     s.hub,
                     VaultHub::Event::SignRequested(
                         VaultHub::SignRequested {
-                            vault: s.vault,
-                            path_id: EVM_WALLET,
+                            // The vault's wallet on Base: a hash, no vault in the event.
+                            path_id: evm_wallet(s.vault),
                             domain: DOMAIN_SECP256K1,
                             payload_hash: tx_hash,
                         },
@@ -262,7 +267,7 @@ fn test_two_owners_sign_an_evm_transaction_through_the_hub() {
                 ),
             ],
         );
-    assert!(hub_d(s).is_requested(s.vault, EVM_WALLET, DOMAIN_SECP256K1, tx_hash));
+    assert!(hub_d(s).is_requested(evm_wallet(s.vault), DOMAIN_SECP256K1, tx_hash));
 }
 
 #[test]
@@ -281,8 +286,7 @@ fn test_solana_message_is_bound_by_its_keccak() {
                     s.hub,
                     VaultHub::Event::SignRequested(
                         VaultHub::SignRequested {
-                            vault: s.vault,
-                            path_id: 'sol/ops',
+                            path_id: wallet_path(s.vault, 'sol/ops', DOMAIN_ED25519, 'solana'),
                             domain: DOMAIN_ED25519,
                             payload_hash: euthyna_starknet::eth_tx::keccak_be(@message),
                         },
@@ -368,8 +372,8 @@ fn test_secp256k1_payload_must_be_32_bytes() {
 
 // ---------------------------------------------------------------- one wallet, one chain
 
-fn sign_on(path_id: felt252, domain: u64, chain: felt252, payload: ByteArray) -> Action {
-    Action::SignForeign((path_id, domain, chain, payload))
+fn sign_on(wallet_secret: felt252, domain: u64, chain: felt252, payload: ByteArray) -> Action {
+    Action::SignForeign((wallet_secret, domain, chain, payload))
 }
 
 fn approved(s: Setup, action: @Action) -> u64 {
@@ -379,53 +383,28 @@ fn approved(s: Setup, action: @Action) -> u64 {
 }
 
 #[test]
-fn test_a_path_is_bound_to_its_first_curve_and_chain() {
+fn test_one_secret_gives_one_wallet_per_chain_and_curve() {
+    // The same key never signs on two chains: an EVM signature reveals the public key, and the
+    // Bitcoin address is a hash of it.
     let s = setup();
-    let action = sign_action(0x11);
-    let id = approved(s, @action);
-    vault_d(s).execute(id, action);
-    assert_eq!(
-        hub_d(s).get_path_binding(s.vault, EVM_WALLET),
-        PathBinding { domain: DOMAIN_SECP256K1, chain: BASE },
-    );
-    // Same wallet, same chain: allowed.
-    let again = sign_action(0x12);
-    let id = approved(s, @again);
-    vault_d(s).execute(id, again);
-    assert!(hub_d(s).is_requested(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 0x12));
-}
-
-#[test]
-#[feature("safe_dispatcher")]
-fn test_a_wallet_cannot_sign_on_a_second_chain() {
-    let s = setup();
-    let first = sign_action(0x21);
-    let id = approved(s, @first);
-    vault_d(s).execute(id, first);
-    // The EVM key on Bitcoin would give the Bitcoin address to anyone who saw one EVM signature.
-    let bitcoin = sign_on(EVM_WALLET, DOMAIN_SECP256K1, 'bitcoin', hash_bytes(0x22));
+    let base = sign_action(0x21);
+    let id = approved(s, @base);
+    vault_d(s).execute(id, base);
+    let bitcoin = sign_on(EVM_WALLET, DOMAIN_SECP256K1, 'bitcoin', hash_bytes(0x21));
     let id = approved(s, @bitcoin);
-    let err = vault_safe(s).execute(id, bitcoin).unwrap_err();
-    assert_eq!(*err.at(0), 'PATH_BINDING_MISMATCH');
-    // Nor on another EVM chain.
-    let arbitrum = sign_on(EVM_WALLET, DOMAIN_SECP256K1, 42161, hash_bytes(0x23));
-    let id = approved(s, @arbitrum);
-    let err = vault_safe(s).execute(id, arbitrum).unwrap_err();
-    assert_eq!(*err.at(0), 'PATH_BINDING_MISMATCH');
-}
-
-#[test]
-#[feature("safe_dispatcher")]
-fn test_a_path_cannot_serve_both_curves() {
-    let s = setup();
+    vault_d(s).execute(id, bitcoin);
     let message: ByteArray = "solana transfer message bytes";
-    let solana = sign_on('wallet-1', DOMAIN_ED25519, 'solana', message);
+    let solana = sign_on(EVM_WALLET, DOMAIN_ED25519, 'solana', message);
     let id = approved(s, @solana);
     vault_d(s).execute(id, solana);
-    let evm = sign_on('wallet-1', DOMAIN_SECP256K1, 'solana', hash_bytes(0x31));
-    let id = approved(s, @evm);
-    let err = vault_safe(s).execute(id, evm).unwrap_err();
-    assert_eq!(*err.at(0), 'PATH_BINDING_MISMATCH');
+    let on_base = wallet_path(s.vault, EVM_WALLET, DOMAIN_SECP256K1, BASE);
+    let on_bitcoin = wallet_path(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 'bitcoin');
+    let on_solana = wallet_path(s.vault, EVM_WALLET, DOMAIN_ED25519, 'solana');
+    assert_ne!(on_base, on_bitcoin);
+    assert_ne!(on_base, on_solana);
+    assert_ne!(on_bitcoin, on_solana);
+    assert!(hub_d(s).is_requested(on_base, DOMAIN_SECP256K1, 0x21));
+    assert!(hub_d(s).is_requested(on_bitcoin, DOMAIN_SECP256K1, 0x21));
 }
 
 #[test]
@@ -439,17 +418,11 @@ fn test_a_request_names_its_chain() {
 }
 
 #[test]
-fn test_bindings_are_per_vault() {
-    // Paths are namespaced by vault (the NEAR path is euthyna/<vault>/<path>): another vault's
-    // binding of the same path id does not constrain this one.
+fn test_wallets_are_per_vault() {
+    // The path hashes the vault: two vaults using the same secret get two wallets.
     let s = setup();
-    let action = sign_action(0x51);
-    let id = approved(s, @action);
-    vault_d(s).execute(id, action);
-    assert_eq!(
-        hub_d(s).get_path_binding(STRANGER.try_into().unwrap(), EVM_WALLET),
-        PathBinding { domain: 0, chain: 0 },
-    );
+    let other: ContractAddress = STRANGER.try_into().unwrap();
+    assert_ne!(evm_wallet(s.vault), evm_wallet(other));
 }
 
 #[test]
@@ -712,9 +685,10 @@ fn test_agent_of_the_vault_gate_gets_a_vault_wallet_signature() {
                     s.hub,
                     VaultHub::Event::SignRequested(
                         VaultHub::SignRequested {
-                            vault: s.vault,
-                            // The role's wallet on this chain, not the role path itself.
-                            path_id: chain_path(EVM_WALLET, chain_id.into()),
+                            // The agent's wallet on this chain.
+                            path_id: wallet_path(
+                                s.vault, EVM_WALLET, DOMAIN_SECP256K1, chain_id.into(),
+                            ),
                             domain: DOMAIN_SECP256K1,
                             payload_hash,
                         },
@@ -776,7 +750,7 @@ fn test_passkey_owner_approves_with_face_id() {
             id, owner_phone, passkey_signature(phone, vault_d(s2).approval_digest(id)),
         );
     vault_d(s2).execute(id, action);
-    assert!(hub_d(s).is_requested(vault, EVM_WALLET, DOMAIN_SECP256K1, 0x77));
+    assert!(hub_d(s).is_requested(evm_wallet(vault), DOMAIN_SECP256K1, 0x77));
 }
 
 // ---------------------------------------------------------------- recovery
@@ -829,7 +803,7 @@ fn test_guardians_recover_the_vault_after_the_delay() {
     let action = sign_action(0x99);
     let pid = vault_d(s).propose(action_hash(@action));
     vault_d(s).execute(pid, action);
-    assert!(hub_d(s).is_requested(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 0x99));
+    assert!(hub_d(s).is_requested(evm_wallet(s.vault), DOMAIN_SECP256K1, 0x99));
     // Former owners lost their rights.
     cheat_caller_address(s.vault, alice(), CheatSpan::TargetCalls(1));
     assert_eq!(*vault_safe(s).propose(1).unwrap_err().at(0), 'NOT_OWNER');
@@ -947,5 +921,5 @@ fn test_ethereum_owner_proposes_without_gas_and_signature_is_single_use() {
     cheat_caller_address(s.vault, alice(), CheatSpan::TargetCalls(1));
     vault_d(s).approve(id);
     vault_d(s).execute(id, action);
-    assert!(hub_d(s).is_requested(s.vault, EVM_WALLET, DOMAIN_SECP256K1, 0x55));
+    assert!(hub_d(s).is_requested(evm_wallet(s.vault), DOMAIN_SECP256K1, 0x55));
 }

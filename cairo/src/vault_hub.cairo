@@ -1,18 +1,17 @@
 //! Euthyna vault hub: factory and registry of vaults and their role gates, and the single
 //! source of signature requests for the NEAR signer arm.
 //!
-//! The NEAR arm accepts only `SignRequested` events emitted by this hub (checked by the MPC network
-//! on Starknet). The event key is the vault: the signing key is derived from (NEAR arm,
-//! "euthyna/<vault>/<path_id>"), so a vault can only ever move its own wallets.
+//! The NEAR arm accepts only `SignRequested { path, domain, payload_hash }` events emitted by this
+//! hub (checked by the MPC network on Starknet), and signs with the key derived from (NEAR arm,
+//! "euthyna/<path>"). A path is `role_tree::wallet_path(vault, wallet secret, curve, chain)`: it
+//! names no vault, and no two chains share one.
 //!
-//! Who can request a signature for vault V:
-//! - V itself (an `Action::SignForeign` executed by its owners);
-//! - a role gate registered by V (an agent authorization proven under V's hidden policy).
-//!
-//! One wallet, one chain: a path is bound to the curve and the chain of its first request, and any
-//! later request on another curve or chain is refused. A role signs on `chain_path(role path,
-//! chain)`, a distinct wallet per chain. So no key, and no path, is ever shared by two chains: an
-//! address on one chain does not give the address on another.
+//! Who can request a signature on a wallet of vault V:
+//! - V itself (an `Action::SignForeign` executed by its owners): the hub computes the path from V,
+//!   the caller;
+//! - a role gate registered by V (legacy, per vault): the hub computes the path from V;
+//! - the shared gate, for a role proven in a batch: the proof computed the path from the role's
+//!   leaf, and only V can insert leaves naming V.
 use starknet::{ClassHash, ContractAddress};
 use crate::vault::VaultConfig;
 
@@ -27,23 +26,6 @@ pub mod errors {
     pub const ALREADY_REQUESTED: felt252 = 'ALREADY_REQUESTED';
     pub const NOT_SHARED_GATE: felt252 = 'NOT_SHARED_GATE';
     pub const BAD_CHAIN: felt252 = 'BAD_CHAIN';
-    pub const PATH_BINDING_MISMATCH: felt252 = 'PATH_BINDING_MISMATCH';
-}
-
-pub const CHAIN_PATH_TAG: felt252 = 'EUTHYNA_CHAIN_PATH_V1';
-
-/// The wallet a role uses on `chain` (an EVM chain id): one wallet per chain, from the role's path.
-pub fn chain_path(path_id: felt252, chain: felt252) -> felt252 {
-    core::poseidon::poseidon_hash_span(array![CHAIN_PATH_TAG, path_id, chain].span())
-}
-
-/// Curve and chain a path is bound to. `chain == 0`: not bound yet. Chains are EVM chain ids, or
-/// short strings for other chains ('bitcoin', 'solana', ...), chosen by whoever first signs on the
-/// path.
-#[derive(Serde, Copy, Drop, PartialEq, Debug, starknet::Store)]
-pub struct PathBinding {
-    pub domain: u64,
-    pub chain: felt252,
 }
 
 /// Max ed25519 message size forwarded to the NEAR arm (Solana packet limit).
@@ -54,26 +36,23 @@ pub trait IVaultHub<T> {
     fn get_vault_class_hash(self: @T) -> ClassHash;
     fn is_vault(self: @T, vault: ContractAddress) -> bool;
     fn gate_vault(self: @T, gate: ContractAddress) -> ContractAddress;
-    fn is_requested(
-        self: @T, vault: ContractAddress, path_id: felt252, domain: u64, payload_hash: u256,
-    ) -> bool;
-    fn get_path_binding(self: @T, vault: ContractAddress, path_id: felt252) -> PathBinding;
+    fn is_requested(self: @T, path_id: felt252, domain: u64, payload_hash: u256) -> bool;
     fn create_vault(ref self: T, config: VaultConfig, salt: felt252) -> ContractAddress;
     /// Called by a vault (through an approved `Action::Call`): attach a role gate it administers.
     fn register_gate(ref self: T, gate: ContractAddress);
-    /// Called by a vault: sign `payload` with its wallet `path_id`, on `chain`.
+    /// Called by a vault: sign `payload` with its wallet `wallet_secret` on `chain`.
     fn request_signature(
-        ref self: T, path_id: felt252, domain: u64, chain: felt252, payload: ByteArray,
+        ref self: T, wallet_secret: felt252, domain: u64, chain: felt252, payload: ByteArray,
     );
-    /// Called by a registered gate after a proven agent authorization (secp256k1, 32-byte hash):
-    /// signs with the role's wallet on that chain, `chain_path(path_id, chain)`.
-    fn request_gate_signature(ref self: T, path_id: felt252, chain: felt252, payload_hash: u256);
+    /// Called by a registered gate after a proven agent authorization (secp256k1, 32-byte hash).
+    fn request_gate_signature(
+        ref self: T, wallet_secret: felt252, chain: felt252, payload_hash: u256,
+    );
     /// The shared role gate this hub deployed (batched, bundler-proven role requests).
     fn get_shared_gate(self: @T) -> ContractAddress;
-    /// Called by the shared gate only, for a role of `vault` proven in a batch.
-    fn request_shared_signature(
-        ref self: T, vault: ContractAddress, path_id: felt252, chain: felt252, payload_hash: u256,
-    );
+    /// Called by the shared gate only: `path_id` was computed inside the proof from the role's
+    /// leaf.
+    fn request_shared_signature(ref self: T, path_id: felt252, chain: felt252, payload_hash: u256);
 }
 
 /// Hash bound in the event: the 32-byte hash itself for secp256k1, keccak256 of the message for
@@ -107,17 +86,17 @@ pub mod VaultHub {
         ClassHash, ContractAddress, SyscallResultTrait, get_caller_address, get_contract_address,
     };
     use crate::role_gate::{IRoleGateDispatcher, IRoleGateDispatcherTrait};
+    use crate::role_tree::wallet_path;
     use crate::vault::{DOMAIN_SECP256K1, VaultConfig};
-    use super::{PathBinding, chain_path, errors, payload_hash};
+    use super::{errors, payload_hash};
 
     #[storage]
     struct Storage {
         vault_class_hash: ClassHash,
         vaults: Map<ContractAddress, bool>,
         gates: Map<ContractAddress, ContractAddress>,
-        requested: Map<(ContractAddress, felt252, u64, u256), bool>,
+        requested: Map<(felt252, u64, u256), bool>,
         shared_gate: ContractAddress,
-        path_bindings: Map<(ContractAddress, felt252), PathBinding>,
     }
 
     #[event]
@@ -141,12 +120,11 @@ pub mod VaultHub {
         pub gate: ContractAddress,
     }
 
-    /// Read by the NEAR arm: keys = [selector, vault], data = [path_id, domain, hash.low,
-    /// hash.high].
+    /// Read by the NEAR arm: keys = [selector, path], data = [domain, hash.low, hash.high].
+    /// No vault: the path is a hash.
     #[derive(Drop, starknet::Event)]
     pub struct SignRequested {
         #[key]
-        pub vault: ContractAddress,
         pub path_id: felt252,
         pub domain: u64,
         pub payload_hash: u256,
@@ -186,19 +164,9 @@ pub mod VaultHub {
         }
 
         fn is_requested(
-            self: @ContractState,
-            vault: ContractAddress,
-            path_id: felt252,
-            domain: u64,
-            payload_hash: u256,
+            self: @ContractState, path_id: felt252, domain: u64, payload_hash: u256,
         ) -> bool {
-            self.requested.read((vault, path_id, domain, payload_hash))
-        }
-
-        fn get_path_binding(
-            self: @ContractState, vault: ContractAddress, path_id: felt252,
-        ) -> PathBinding {
-            self.path_bindings.read((vault, path_id))
+            self.requested.read((path_id, domain, payload_hash))
         }
 
         fn create_vault(
@@ -233,14 +201,15 @@ pub mod VaultHub {
 
         fn request_signature(
             ref self: ContractState,
-            path_id: felt252,
+            wallet_secret: felt252,
             domain: u64,
             chain: felt252,
             payload: ByteArray,
         ) {
             let vault = get_caller_address();
             assert(self.vaults.read(vault), errors::NOT_A_VAULT);
-            self.emit_request(vault, path_id, domain, chain, payload_hash(domain, @payload));
+            let hash = payload_hash(domain, @payload);
+            self.emit_request(vault, wallet_secret, domain, chain, hash);
         }
 
         fn get_shared_gate(self: @ContractState) -> ContractAddress {
@@ -248,29 +217,19 @@ pub mod VaultHub {
         }
 
         fn request_shared_signature(
-            ref self: ContractState,
-            vault: ContractAddress,
-            path_id: felt252,
-            chain: felt252,
-            payload_hash: u256,
+            ref self: ContractState, path_id: felt252, chain: felt252, payload_hash: u256,
         ) {
             assert(get_caller_address() == self.shared_gate.read(), errors::NOT_SHARED_GATE);
-            assert(self.vaults.read(vault), errors::NOT_A_VAULT);
-            self
-                .emit_request(
-                    vault, chain_path(path_id, chain), DOMAIN_SECP256K1, chain, payload_hash,
-                );
+            assert(chain != 0, errors::BAD_CHAIN);
+            self.emit_path(path_id, DOMAIN_SECP256K1, payload_hash);
         }
 
         fn request_gate_signature(
-            ref self: ContractState, path_id: felt252, chain: felt252, payload_hash: u256,
+            ref self: ContractState, wallet_secret: felt252, chain: felt252, payload_hash: u256,
         ) {
             let vault = self.gates.read(get_caller_address());
             assert(vault.is_non_zero(), errors::NOT_A_GATE);
-            self
-                .emit_request(
-                    vault, chain_path(path_id, chain), DOMAIN_SECP256K1, chain, payload_hash,
-                );
+            self.emit_request(vault, wallet_secret, DOMAIN_SECP256K1, chain, payload_hash);
         }
     }
 
@@ -279,22 +238,20 @@ pub mod VaultHub {
         fn emit_request(
             ref self: ContractState,
             vault: ContractAddress,
-            path_id: felt252,
+            wallet_secret: felt252,
             domain: u64,
             chain: felt252,
             payload_hash: u256,
         ) {
             assert(chain != 0, errors::BAD_CHAIN);
-            let binding = self.path_bindings.read((vault, path_id));
-            if binding.chain == 0 {
-                self.path_bindings.write((vault, path_id), PathBinding { domain, chain });
-            } else {
-                assert(binding == PathBinding { domain, chain }, errors::PATH_BINDING_MISMATCH);
-            }
-            let key = (vault, path_id, domain, payload_hash);
+            self.emit_path(wallet_path(vault, wallet_secret, domain, chain), domain, payload_hash);
+        }
+
+        fn emit_path(ref self: ContractState, path_id: felt252, domain: u64, payload_hash: u256) {
+            let key = (path_id, domain, payload_hash);
             assert(!self.requested.read(key), errors::ALREADY_REQUESTED);
             self.requested.write(key, true);
-            self.emit(SignRequested { vault, path_id, domain, payload_hash });
+            self.emit(SignRequested { path_id, domain, payload_hash });
         }
     }
 }

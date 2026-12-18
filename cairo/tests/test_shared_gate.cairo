@@ -1,15 +1,16 @@
-// Shared role gate: roles of several vaults proven together in one batch, published once.
+// Shared role gate: roles of several vaults proven together in one batch, published once, and
+// nothing published names a vault or a role.
 use core::num::traits::Zero;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
 use euthyna_starknet::gate_policy::{BudgetRule, Erc20Limit, GatePolicy, gate_policy_commitment};
-use euthyna_starknet::role_gate::{
-    BudgetNote, BudgetWitness, agent_request_hash, budget_note_commitment, budget_nullifier,
-};
+use euthyna_starknet::role_gate::{BudgetNote, BudgetWitness};
+use euthyna_starknet::role_tree::{ROLE_TREE_DEPTH, role_inner, role_leaf, wallet_path};
 use euthyna_starknet::shared_gate::{
     BatchEntry, ISharedGateDispatcher, ISharedGateDispatcherTrait, ISharedGateSafeDispatcher,
     ISharedGateSafeDispatcherTrait, IVirtualBatchAccountDispatcher,
     IVirtualBatchAccountDispatcherTrait, IVirtualBatchAccountSafeDispatcher,
-    IVirtualBatchAccountSafeDispatcherTrait, RoleRequest,
+    IVirtualBatchAccountSafeDispatcherTrait, RoleOpening, RoleRequest, role_note_commitment,
+    role_note_nullifier, role_request_hash,
 };
 use euthyna_starknet::vault::{
     Action, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait, OWNER_STARKNET, Owner,
@@ -17,7 +18,7 @@ use euthyna_starknet::vault::{
 };
 use euthyna_starknet::vault_hub::{
     IVaultHubDispatcher, IVaultHubDispatcherTrait, IVaultHubSafeDispatcher,
-    IVaultHubSafeDispatcherTrait, VaultHub, chain_path,
+    IVaultHubSafeDispatcherTrait, VaultHub,
 };
 use euthyna_starknet::virtual_os::{ProofFacts, VIRTUAL_SNOS, VIRTUAL_SNOS0, message_hash};
 use snforge_std::signature::stark_curve::{
@@ -25,18 +26,21 @@ use snforge_std::signature::stark_curve::{
 };
 use snforge_std::signature::{KeyPairTrait, SignerTrait};
 use snforge_std::{
-    CheatSpan, ContractClassTrait, DeclareResultTrait, EventSpyAssertionsTrait, MessageToL1SpyTrait,
-    cheat_caller_address, cheat_proof_facts, cheat_resource_bounds, declare, spy_events,
-    spy_messages_to_l1, start_cheat_block_number_global, start_cheat_block_timestamp_global,
+    CheatSpan, ContractClassTrait, DeclareResultTrait, EventSpyAssertionsTrait, EventSpyTrait,
+    MessageToL1SpyTrait, cheat_caller_address, cheat_proof_facts, cheat_resource_bounds, declare,
+    spy_events, spy_messages_to_l1, start_cheat_block_number_global,
+    start_cheat_block_timestamp_global,
 };
 use starknet::account::Call;
 use starknet::{ContractAddress, EthAddress, ResourcesBounds};
 
 const NOW: u64 = 1_800_000_000;
 const BLOCK: u64 = 1000;
+const VALIDITY: u64 = 450;
 const DAY: u64 = 86400;
 const USDC: u256 = 1_000_000;
-const OPS: felt252 = 'evm/ops';
+const BASE: u64 = 8453;
+const ARBITRUM: u64 = 42161;
 
 #[derive(Drop, Copy)]
 struct Setup {
@@ -44,13 +48,22 @@ struct Setup {
     gate: ContractAddress,
     vault_a: ContractAddress,
     vault_b: ContractAddress,
+    r1: Role,
+    r2: Role,
+    r3: Role,
 }
 
+/// A role as its vault's owners know it.
 #[derive(Drop, Copy)]
 struct Role {
-    id: felt252,
+    vault: ContractAddress,
+    owner: felt252,
     key: StarkCurveKeyPair,
-    salt: felt252,
+    wallet_secret: felt252,
+    role_secret: felt252,
+    epoch: felt252,
+    policy_salt: felt252,
+    index: u64,
 }
 
 fn usdc() -> EthAddress {
@@ -64,13 +77,13 @@ fn supplier() -> EthAddress {
 fn policy(salt: felt252) -> GatePolicy {
     GatePolicy {
         expires_at: NOW + 30 * DAY,
-        chain_ids: array![8453, 42161].span(),
+        chain_ids: array![BASE, ARBITRUM].span(),
         max_value: 0,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
         erc20_limits: array![
             Erc20Limit {
-                token: usdc(), max_amount: 10 * USDC, counts_in_budget: true, decimals: 6
+                token: usdc(), max_amount: 10 * USDC, counts_in_budget: true, decimals: 6,
             },
         ]
             .span(),
@@ -79,10 +92,6 @@ fn policy(salt: felt252) -> GatePolicy {
         conditions: array![].span(),
         salt,
     }
-}
-
-fn transfer(nonce: u64, recipient: EthAddress, amount: u256) -> Eip1559Tx {
-    transfer_on(8453, nonce, recipient, amount)
 }
 
 fn transfer_on(chain_id: u64, nonce: u64, recipient: EthAddress, amount: u256) -> Eip1559Tx {
@@ -106,8 +115,22 @@ fn transfer_on(chain_id: u64, nonce: u64, recipient: EthAddress, amount: u256) -
     }
 }
 
+fn transfer(nonce: u64, recipient: EthAddress, amount: u256) -> Eip1559Tx {
+    transfer_on(BASE, nonce, recipient, amount)
+}
+
 fn first_note(role: Role) -> BudgetNote {
-    BudgetNote { window_start: 0, spent: 0, salt: role.salt }
+    BudgetNote { window_start: 0, spent: 0, salt: role.role_secret + 7 }
+}
+
+fn inner_of(role: Role) -> felt252 {
+    role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@policy(role.policy_salt)),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    )
 }
 
 fn vault_of(hub: ContractAddress, owner: felt252, salt: felt252) -> ContractAddress {
@@ -134,27 +157,33 @@ fn vault_calls(vault: ContractAddress, owner: felt252, calls: Array<Call>) {
     IEuthynaVaultDispatcher { contract_address: vault }.execute(id, action);
 }
 
-fn register(s: Setup, vault: ContractAddress, owner: felt252, role: Role) {
-    let mut calldata = array![];
-    (
-        role.id,
-        role.key.public_key,
-        gate_policy_commitment(@policy(role.salt)),
-        OPS,
-        budget_note_commitment(s.gate, role.id, 0, @first_note(role)),
-    )
-        .serialize(ref calldata);
+fn gate_call(s: Setup, role: Role, selector: felt252, calldata: Array<felt252>) {
     vault_calls(
-        vault,
-        owner,
-        array![
-            Call { to: s.gate, selector: selector!("register_role"), calldata: calldata.span() }
-        ],
+        role.vault, role.owner, array![Call { to: s.gate, selector, calldata: calldata.span() }],
     );
 }
 
-fn role(id: felt252) -> Role {
-    Role { id, key: KeyPairTrait::from_secret_key(id), salt: id + 1 }
+fn new_role(
+    gate: ContractAddress, vault: ContractAddress, owner: felt252, seed: felt252, index: u64,
+) -> Role {
+    Role {
+        vault,
+        owner,
+        key: KeyPairTrait::from_secret_key(seed),
+        wallet_secret: seed + 1,
+        role_secret: seed + 2,
+        epoch: 0,
+        policy_salt: seed + 3,
+        index,
+    }
+}
+
+fn register(s: Setup, role: Role) {
+    let mut calldata = array![];
+    inner_of(role).serialize(ref calldata);
+    role_note_commitment(s.gate, role.role_secret, role.epoch, @first_note(role))
+        .serialize(ref calldata);
+    gate_call(s, role, selector!("register_role"), calldata);
 }
 
 fn setup() -> Setup {
@@ -165,29 +194,65 @@ fn setup() -> Setup {
     let (hub, _) = declare("VaultHub")
         .unwrap()
         .contract_class()
-        .deploy(@array![(*vault_class.class_hash).into(), (*gate_class.class_hash).into(), 450, 0])
+        .deploy(
+            @array![
+                (*vault_class.class_hash).into(), (*gate_class.class_hash).into(), VALIDITY.into(),
+                0,
+            ],
+        )
         .unwrap();
     let gate = IVaultHubDispatcher { contract_address: hub }.get_shared_gate();
     let vault_a = vault_of(hub, 'ALICE', 'a');
     let vault_b = vault_of(hub, 'BOB', 'b');
-    let s = Setup { hub, gate, vault_a, vault_b };
-    register(s, vault_a, 'ALICE', role('r1'));
-    register(s, vault_a, 'ALICE', role('r2'));
-    register(s, vault_b, 'BOB', role('r3'));
+    let r1 = new_role(gate, vault_a, 'ALICE', 'r1', 0);
+    let r2 = new_role(gate, vault_a, 'ALICE', 'r2', 1);
+    let r3 = new_role(gate, vault_b, 'BOB', 'r3', 2);
+    let s = Setup { hub, gate, vault_a, vault_b, r1, r2, r3 };
+    register(s, r1);
+    register(s, r2);
+    register(s, r3);
     s
+}
+
+fn gate_d(s: Setup) -> ISharedGateDispatcher {
+    ISharedGateDispatcher { contract_address: s.gate }
+}
+
+fn gate_safe(s: Setup) -> ISharedGateSafeDispatcher {
+    ISharedGateSafeDispatcher { contract_address: s.gate }
+}
+
+/// Merkle opening of the role's leaf in the current tree.
+fn opening(s: Setup, role: Role) -> RoleOpening {
+    let mut siblings = array![];
+    let mut position = role.index;
+    let mut level = 0;
+    while level != ROLE_TREE_DEPTH {
+        siblings.append(gate_d(s).get_node(level, position ^ 1));
+        position /= 2;
+        level += 1;
+    }
+    RoleOpening {
+        vault: role.vault,
+        public_key: role.key.public_key,
+        wallet_secret: role.wallet_secret,
+        role_secret: role.role_secret,
+        epoch: role.epoch,
+        index: role.index,
+        siblings: siblings.span(),
+    }
 }
 
 fn request(
     s: Setup, role: Role, tx: Eip1559Tx, note: BudgetNote, new_salt: felt252,
 ) -> RoleRequest {
-    let hash = agent_request_hash(
-        starknet::get_tx_info().chain_id, s.gate, role.id, signing_hash(@tx),
-    );
+    let leaf = role_leaf(role.vault, inner_of(role));
+    let hash = role_request_hash(starknet::get_tx_info().chain_id, s.gate, leaf, signing_hash(@tx));
     let (r, sig_s) = role.key.sign(hash).unwrap();
     RoleRequest {
-        role_id: role.id,
+        role: opening(s, role),
         tx,
-        policy: policy(role.salt),
+        policy: policy(role.policy_salt),
         witness: BudgetWitness { note, new_salt },
         state_blocks: array![].span(),
         r,
@@ -210,8 +275,11 @@ fn zero_fees(gate: ContractAddress) {
     cheat_caller_address(gate, Zero::zero(), CheatSpan::TargetCalls(1));
 }
 
-/// Proves the batch (virtual execution); returns the message hash and the published entries.
-fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) {
+/// Proves the batch (virtual execution); returns the message hash, the message body and the
+/// published entries.
+fn prove_full(
+    s: Setup, requests: Array<RoleRequest>,
+) -> (felt252, Span<felt252>, Span<BatchEntry>) {
     let mut spy = spy_messages_to_l1();
     zero_fees(s.gate);
     IVirtualBatchAccountDispatcher { contract_address: s.gate }
@@ -224,12 +292,9 @@ fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) 
     let mut body = payload.slice(3, payload.len() - 3);
     let mut entries = array![];
     while !body.is_empty() {
-        let role_id = *body.pop_front().unwrap();
-        let vault: ContractAddress = (*body.pop_front().unwrap()).try_into().unwrap();
+        let root = *body.pop_front().unwrap();
         let path_id = *body.pop_front().unwrap();
         let chain_id: u64 = (*body.pop_front().unwrap()).try_into().unwrap();
-        let policy_commitment = *body.pop_front().unwrap();
-        let budget_epoch = *body.pop_front().unwrap();
         let low: u128 = (*body.pop_front().unwrap()).try_into().unwrap();
         let high: u128 = (*body.pop_front().unwrap()).try_into().unwrap();
         let budget_nullifier = *body.pop_front().unwrap();
@@ -237,19 +302,30 @@ fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) 
         entries
             .append(
                 BatchEntry {
-                    role_id,
-                    vault,
+                    root,
                     path_id,
                     chain_id,
-                    policy_commitment,
-                    budget_epoch,
                     payload_hash: u256 { low, high },
                     budget_nullifier,
                     new_budget_note,
                 },
             );
     }
-    (message_hash(s.gate, payload), entries.span())
+    (message_hash(s.gate, payload), payload, entries.span())
+}
+
+fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) {
+    let (msg, _, entries) = prove_full(s, requests);
+    (msg, entries)
+}
+
+#[feature("safe_dispatcher")]
+fn virtual_error(s: Setup, requests: Array<RoleRequest>) -> felt252 {
+    zero_fees(s.gate);
+    let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
+        .__execute__(batch_calls(s, requests))
+        .unwrap_err();
+    *err.at(0)
 }
 
 fn attach_proof(s: Setup, msg: felt252) {
@@ -257,10 +333,10 @@ fn attach_proof(s: Setup, msg: felt252) {
         proof_version: 0,
         program_variant: VIRTUAL_SNOS,
         virtual_program_hash: 0,
+        starknet_os_config_hash: 0,
         starknet_os_output_version: VIRTUAL_SNOS0,
         base_block_number: BLOCK - 5,
         base_block_hash: 0,
-        starknet_os_config_hash: 0,
         message_to_l1_hashes: array![msg].span(),
     };
     let mut out = array![];
@@ -268,20 +344,34 @@ fn attach_proof(s: Setup, msg: felt252) {
     cheat_proof_facts(s.gate, out.span(), CheatSpan::TargetCalls(1));
 }
 
+fn wallet_of(role: Role, chain: u64) -> felt252 {
+    wallet_path(role.vault, role.wallet_secret, 0, chain.into())
+}
+
 fn three_requests(s: Setup) -> (Array<RoleRequest>, Array<u256>) {
-    let (r1, r2, r3) = (role('r1'), role('r2'), role('r3'));
     let txs = array![
         transfer(1, supplier(), 5 * USDC), transfer(2, supplier(), 7 * USDC),
-        transfer(3, supplier(), 9 * USDC)
+        transfer(3, supplier(), 9 * USDC),
     ];
     let hashes = array![signing_hash(txs[0]), signing_hash(txs[1]), signing_hash(txs[2])];
     let requests = array![
-        request(s, r1, txs[0].clone(), first_note(r1), 'n1'),
-        request(s, r2, txs[1].clone(), first_note(r2), 'n2'),
-        request(s, r3, txs[2].clone(), first_note(r3), 'n3'),
+        request(s, s.r1, txs[0].clone(), first_note(s.r1), 'n1'),
+        request(s, s.r2, txs[1].clone(), first_note(s.r2), 'n2'),
+        request(s, s.r3, txs[2].clone(), first_note(s.r3), 'n3'),
     ];
     (requests, hashes)
 }
+
+fn contains(haystack: Span<felt252>, needle: felt252) -> bool {
+    for item in haystack {
+        if *item == needle {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- batches
 
 #[test]
 fn test_one_proof_one_publish_for_roles_of_two_vaults() {
@@ -289,127 +379,151 @@ fn test_one_proof_one_publish_for_roles_of_two_vaults() {
     let (requests, hashes) = three_requests(s);
     let (msg, entries) = prove(s, requests);
     assert_eq!(entries.len(), 3);
-    // What is public: role, vault, wallet, commitment, epoch, hash, nullifier, new note.
-    assert_eq!(*entries[0].vault, s.vault_a);
-    assert_eq!(*entries[2].vault, s.vault_b);
-    assert_eq!(*entries[0].budget_nullifier, budget_nullifier(s.gate, 'r1', role('r1').salt));
+    assert_eq!(*entries[0].root, gate_d(s).get_root());
+    assert_eq!(*entries[0].budget_nullifier, role_note_nullifier(s.gate, 'r1' + 2, 'r1' + 9));
     let mut events = spy_events();
     attach_proof(s, msg);
-    ISharedGateDispatcher { contract_address: s.gate }.publish_batch(entries);
+    gate_d(s).publish_batch(entries);
     let expected = array![
-        (s.vault_a, *hashes[0]), (s.vault_a, *hashes[1]), (s.vault_b, *hashes[2])
+        (wallet_of(s.r1, BASE), *hashes[0]), (wallet_of(s.r2, BASE), *hashes[1]),
+        (wallet_of(s.r3, BASE), *hashes[2]),
     ];
-    for (vault, payload_hash) in expected {
+    for (path_id, payload_hash) in expected {
         events
             .assert_emitted(
                 @array![
                     (
                         s.hub,
                         VaultHub::Event::SignRequested(
-                            VaultHub::SignRequested {
-                                vault, path_id: chain_path(OPS, 8453), domain: 0, payload_hash,
-                            },
+                            VaultHub::SignRequested { path_id, domain: 0, payload_hash },
                         ),
                     ),
                 ],
             );
     }
-    assert!(
-        ISharedGateDispatcher { contract_address: s.gate }
-            .is_budget_nullifier(*entries[1].budget_nullifier)
-    );
-    assert!(
-        ISharedGateDispatcher { contract_address: s.gate }
-            .is_budget_note(*entries[2].new_budget_note)
-    );
+    assert!(gate_d(s).is_budget_nullifier(*entries[1].budget_nullifier));
+    assert!(gate_d(s).is_budget_note(*entries[2].new_budget_note));
+}
+
+#[test]
+fn test_nothing_published_names_a_vault_or_a_role() {
+    // The attacker's view: the message the proof carries, the publication's calldata and every
+    // event it emits. None of them holds a vault, a role key, a leaf or a role's secrets.
+    let s = setup();
+    let (requests, _) = three_requests(s);
+    let (msg, body, entries) = prove_full(s, requests);
+    let mut events = spy_events();
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let mut public: Array<felt252> = array![];
+    public.append_span(body);
+    entries.serialize(ref public);
+    for (_, event) in events.get_events().events {
+        public.append_span(event.keys.span());
+        public.append_span(event.data.span());
+    }
+    let public = public.span();
+    for role in array![s.r1, s.r2, s.r3] {
+        assert!(!contains(public, role.vault.into()));
+        assert!(!contains(public, role.key.public_key));
+        assert!(!contains(public, role.wallet_secret));
+        assert!(!contains(public, role.role_secret));
+        assert!(!contains(public, inner_of(role)));
+        assert!(!contains(public, role_leaf(role.vault, inner_of(role))));
+        assert!(!contains(public, gate_policy_commitment(@policy(role.policy_salt))));
+    }
+}
+
+#[test]
+fn test_a_role_has_one_wallet_per_chain_and_one_budget() {
+    let s = setup();
+    let base = transfer_on(BASE, 1, supplier(), 5 * USDC);
+    let arbitrum = transfer_on(ARBITRUM, 1, supplier(), 5 * USDC);
+    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'n1' };
+    let requests = array![
+        request(s, s.r1, base.clone(), first_note(s.r1), 'n1'),
+        // One budget across chains: the second payment spends the note of the first.
+        request(s, s.r1, arbitrum.clone(), after, 'n2'),
+    ];
+    let (msg, entries) = prove(s, requests);
+    assert_eq!(*entries[0].chain_id, BASE);
+    assert_eq!(*entries[1].chain_id, ARBITRUM);
+    assert_ne!(*entries[0].path_id, *entries[1].path_id);
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let hub = IVaultHubDispatcher { contract_address: s.hub };
+    assert!(hub.is_requested(wallet_of(s.r1, BASE), 0, signing_hash(@base)));
+    assert!(hub.is_requested(wallet_of(s.r1, ARBITRUM), 0, signing_hash(@arbitrum)));
 }
 
 #[test]
 fn test_same_role_pays_twice_in_one_batch_with_chained_budget_notes() {
     let s = setup();
-    let r1 = role('r1');
     let first = BudgetNote { window_start: NOW, spent: 6 * USDC, salt: 'n1' };
     let requests = array![
-        request(s, r1, transfer(1, supplier(), 6 * USDC), first_note(r1), 'n1'),
+        request(s, s.r1, transfer(1, supplier(), 6 * USDC), first_note(s.r1), 'n1'),
         // Spends the note created just before, in the same batch.
-        request(s, r1, transfer(2, supplier(), 8 * USDC), first, 'n2'),
+        request(s, s.r1, transfer(2, supplier(), 8 * USDC), first, 'n2'),
     ];
     let (msg, entries) = prove(s, requests);
-    assert_eq!(*entries[1].budget_nullifier, budget_nullifier(s.gate, 'r1', 'n1'));
+    assert_eq!(*entries[1].budget_nullifier, role_note_nullifier(s.gate, s.r1.role_secret, 'n1'));
     attach_proof(s, msg);
-    ISharedGateDispatcher { contract_address: s.gate }.publish_batch(entries);
+    gate_d(s).publish_batch(entries);
 }
 
 #[test]
-#[feature("safe_dispatcher")]
 fn test_budget_is_cumulative_inside_a_batch() {
     let s = setup();
-    let r1 = role('r1');
     let first = BudgetNote { window_start: NOW, spent: 9 * USDC, salt: 'n1' };
     let requests = array![
-        request(s, r1, transfer(1, supplier(), 9 * USDC), first_note(r1), 'n1'),
-        request(s, r1, transfer(2, supplier(), 9 * USDC), first, 'n2'), // 18 > 15 USDC/day
+        request(s, s.r1, transfer(1, supplier(), 9 * USDC), first_note(s.r1), 'n1'),
+        request(s, s.r1, transfer(2, supplier(), 9 * USDC), first, 'n2'), // 18 > 15 USDC/day
     ];
-    zero_fees(s.gate);
-    let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests))
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'BUDGET_EXCEEDED');
+    assert_eq!(virtual_error(s, requests), 'BUDGET_EXCEEDED');
 }
 
 #[test]
-#[feature("safe_dispatcher")]
 fn test_a_note_cannot_be_spent_twice_in_a_batch() {
     let s = setup();
-    let r1 = role('r1');
     let requests = array![
-        request(s, r1, transfer(1, supplier(), 1 * USDC), first_note(r1), 'n1'),
-        request(s, r1, transfer(2, supplier(), 1 * USDC), first_note(r1), 'n2'),
+        request(s, s.r1, transfer(1, supplier(), 1 * USDC), first_note(s.r1), 'n1'),
+        request(s, s.r1, transfer(2, supplier(), 1 * USDC), first_note(s.r1), 'n2'),
     ];
-    zero_fees(s.gate);
-    let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests))
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'BUDGET_NOTE_SPENT');
+    assert_eq!(virtual_error(s, requests), 'BUDGET_NOTE_SPENT');
 }
 
 #[test]
-#[feature("safe_dispatcher")]
 fn test_one_request_outside_its_rules_fails_the_whole_batch() {
     // The bundler simulates each request alone first and leaves out the failing ones.
     let s = setup();
-    let (r1, r3) = (role('r1'), role('r3'));
     let stranger: EthAddress = 0x6666666666666666666666666666666666666666.try_into().unwrap();
     let requests = array![
-        request(s, r1, transfer(1, supplier(), 5 * USDC), first_note(r1), 'n1'),
-        request(s, r3, transfer(3, stranger, 5 * USDC), first_note(r3), 'n3'),
+        request(s, s.r1, transfer(1, supplier(), 5 * USDC), first_note(s.r1), 'n1'),
+        request(s, s.r3, transfer(3, stranger, 5 * USDC), first_note(s.r3), 'n3'),
     ];
-    zero_fees(s.gate);
-    let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests))
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'RECIPIENT_NOT_ALLOWED');
+    assert_eq!(virtual_error(s, requests), 'RECIPIENT_NOT_ALLOWED');
 }
 
 #[test]
-#[feature("safe_dispatcher")]
-fn test_forged_signature_or_policy_fails() {
+fn test_forged_signature_policy_or_wallet_fails() {
     let s = setup();
-    let r1 = role('r1');
-    let mut forged = request(s, r1, transfer(1, supplier(), 5 * USDC), first_note(r1), 'n1');
+    let mut forged = request(s, s.r1, transfer(1, supplier(), 5 * USDC), first_note(s.r1), 'n1');
     forged.s = forged.s + 1;
-    zero_fees(s.gate);
-    let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, array![forged]))
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'BAD_REQUEST');
-    let mut looser = request(s, r1, transfer(1, supplier(), 5 * USDC), first_note(r1), 'n1');
+    assert_eq!(virtual_error(s, array![forged]), 'BAD_SIGNATURE');
+    // Another policy, another wallet or another vault: the leaf is not in the tree.
+    let mut looser = request(s, s.r1, transfer(1, supplier(), 5 * USDC), first_note(s.r1), 'n1');
     looser.policy.budget = BudgetRule { period: DAY, limit: 1_000_000 * USDC };
-    zero_fees(s.gate);
-    let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, array![looser]))
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'BAD_REQUEST');
+    assert_eq!(virtual_error(s, array![looser]), 'STALE_ROOT');
+    let mut other_wallet = request(
+        s, s.r1, transfer(1, supplier(), 5 * USDC), first_note(s.r1), 'n1',
+    );
+    other_wallet.role.wallet_secret = s.r3.wallet_secret;
+    assert_eq!(virtual_error(s, array![other_wallet]), 'STALE_ROOT');
+    let mut other_vault = request(
+        s, s.r3, transfer(1, supplier(), 5 * USDC), first_note(s.r3), 'n3',
+    );
+    other_vault.role.vault = s.vault_a;
+    assert_eq!(virtual_error(s, array![other_vault]), 'STALE_ROOT');
 }
 
 #[test]
@@ -418,119 +532,156 @@ fn test_published_batch_cannot_be_replayed_or_altered() {
     let s = setup();
     let (requests, _) = three_requests(s);
     let (msg, entries) = prove(s, requests);
-    // Altered entry: the proof does not carry this message.
     let mut altered = array![];
     for entry in entries {
         altered.append(*entry);
     }
+    // Another wallet for the same hash: the proof does not carry it.
     let mut first = *altered[0];
-    first.payload_hash = 0x1234;
+    first.path_id = wallet_of(s.r3, BASE);
     let altered = array![first, *altered[1], *altered[2]];
     attach_proof(s, msg);
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .publish_batch(altered.span())
-        .unwrap_err();
+    let err = gate_safe(s).publish_batch(altered.span()).unwrap_err();
     assert_eq!(*err.at(0), 'INVALID_PROOF_MSG');
     attach_proof(s, msg);
-    ISharedGateDispatcher { contract_address: s.gate }.publish_batch(entries);
+    gate_d(s).publish_batch(entries);
     attach_proof(s, msg);
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .publish_batch(entries)
-        .unwrap_err();
+    let err = gate_safe(s).publish_batch(entries).unwrap_err();
     assert_eq!(*err.at(0), 'BUDGET_NOTE_SPENT');
 }
 
+// ---------------------------------------------------------------- the role tree
+
 #[test]
 #[feature("safe_dispatcher")]
-fn test_revocation_between_proof_and_publish_voids_the_batch() {
+fn test_a_revoked_role_stops_once_older_roots_expire() {
     let s = setup();
-    let (requests, _) = three_requests(s);
+    let requests = array![
+        request(s, s.r1, transfer(1, supplier(), 5 * USDC), first_note(s.r1), 'n1')
+    ];
     let (msg, entries) = prove(s, requests);
     let mut calldata = array![];
-    'r3'.serialize(ref calldata);
-    vault_calls(
-        s.vault_b,
-        'BOB',
-        array![Call { to: s.gate, selector: selector!("revoke_role"), calldata: calldata.span() }],
+    s.r1.index.serialize(ref calldata);
+    gate_call(s, s.r1, selector!("revoke_role"), calldata);
+    assert_eq!(gate_d(s).get_node(0, s.r1.index), 0);
+    // Until the root before the revocation is too old, the leaf still opens against it: a
+    // revocation takes effect within `proof_validity_blocks`.
+    assert!(gate_d(s).is_known_root(*entries[0].root));
+    start_cheat_block_number_global(BLOCK + VALIDITY + 1);
+    assert!(!gate_d(s).is_known_root(*entries[0].root));
+    // Then a fresh proof cannot open the revoked leaf...
+    let again = array![request(s, s.r1, transfer(2, supplier(), 5 * USDC), first_note(s.r1), 'n2')];
+    assert_eq!(virtual_error(s, again), 'STALE_ROOT');
+    // ...and a proof made before the revocation is refused.
+    attach_proof_at(s, msg, BLOCK + VALIDITY);
+    let err = gate_safe(s).publish_batch(entries).unwrap_err();
+    assert_eq!(*err.at(0), 'STALE_ROOT');
+}
+
+fn attach_proof_at(s: Setup, msg: felt252, base_block_number: u64) {
+    let facts = ProofFacts {
+        proof_version: 0,
+        program_variant: VIRTUAL_SNOS,
+        virtual_program_hash: 0,
+        starknet_os_config_hash: 0,
+        starknet_os_output_version: VIRTUAL_SNOS0,
+        base_block_number,
+        base_block_hash: 0,
+        message_to_l1_hashes: array![msg].span(),
+    };
+    let mut out = array![];
+    facts.serialize(ref out);
+    cheat_proof_facts(s.gate, out.span(), CheatSpan::TargetCalls(1));
+}
+
+#[test]
+fn test_a_proof_on_a_recent_root_still_publishes() {
+    // Other vaults keep inserting roles: a proof made a few blocks ago stays valid.
+    let s = setup();
+    let requests = array![
+        request(s, s.r1, transfer(1, supplier(), 5 * USDC), first_note(s.r1), 'n1')
+    ];
+    let (msg, entries) = prove(s, requests);
+    start_cheat_block_number_global(BLOCK + 10);
+    register(s, new_role(s.gate, s.vault_b, 'BOB', 'r4', 3));
+    assert_ne!(gate_d(s).get_root(), *entries[0].root);
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+}
+
+#[test]
+fn test_new_epoch_voids_old_budget_notes() {
+    let s = setup();
+    let mut r1 = s.r1;
+    r1.epoch = 1;
+    let fresh = BudgetNote { window_start: 0, spent: 0, salt: 'fresh' };
+    let mut calldata = array![];
+    r1.index.serialize(ref calldata);
+    inner_of(r1).serialize(ref calldata);
+    role_note_commitment(s.gate, r1.role_secret, 1, @fresh).serialize(ref calldata);
+    gate_call(s, r1, selector!("update_role"), calldata);
+    // The epoch-0 note does not open under the new leaf.
+    let old = array![request(s, r1, transfer(1, supplier(), 5 * USDC), first_note(r1), 'n1')];
+    assert_eq!(virtual_error(s, old), 'UNKNOWN_BUDGET_NOTE');
+    let (msg, entries) = prove(
+        s, array![request(s, r1, transfer(1, supplier(), 5 * USDC), fresh, 'n1')],
     );
     attach_proof(s, msg);
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .publish_batch(entries)
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'STALE_ROLE');
+    gate_d(s).publish_batch(entries);
 }
 
 #[test]
 #[feature("safe_dispatcher")]
-fn test_only_the_role_vault_manages_it() {
+fn test_only_the_role_vault_manages_its_leaf() {
     let s = setup();
-    // Vault B tries to change vault A's role.
+    // Vault B tries to replace vault A's role.
     cheat_caller_address(s.gate, s.vault_b, CheatSpan::TargetCalls(1));
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .set_role_policy('r1', 1)
-        .unwrap_err();
+    let err = gate_safe(s).update_role(s.r1.index, 1, 0).unwrap_err();
     assert_eq!(*err.at(0), 'NOT_ROLE_VAULT');
-    // A non-vault cannot register roles.
-    cheat_caller_address(s.gate, 'STRANGER'.try_into().unwrap(), CheatSpan::TargetCalls(1));
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .register_role('r9', 1, 1, OPS, 1)
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'NOT_A_VAULT');
-    // Role ids are unique across vaults.
     cheat_caller_address(s.gate, s.vault_b, CheatSpan::TargetCalls(1));
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .register_role('r1', 1, 1, OPS, 1)
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'ROLE_EXISTS');
+    let err = gate_safe(s).revoke_role(s.r1.index).unwrap_err();
+    assert_eq!(*err.at(0), 'NOT_ROLE_VAULT');
+    // A non-vault cannot insert roles.
+    cheat_caller_address(s.gate, 'STRANGER'.try_into().unwrap(), CheatSpan::TargetCalls(1));
+    let err = gate_safe(s).register_role(1, 0).unwrap_err();
+    assert_eq!(*err.at(0), 'NOT_A_VAULT');
     // Only the shared gate can ask the hub for shared signatures.
     cheat_caller_address(s.hub, 'STRANGER'.try_into().unwrap(), CheatSpan::TargetCalls(1));
     let err = IVaultHubSafeDispatcher { contract_address: s.hub }
-        .request_shared_signature(s.vault_a, OPS, 8453, 1)
+        .request_shared_signature(wallet_of(s.r1, BASE), BASE.into(), 1)
         .unwrap_err();
     assert_eq!(*err.at(0), 'NOT_SHARED_GATE');
 }
 
 #[test]
-fn test_a_role_has_one_wallet_per_chain() {
+fn test_a_vault_cannot_reach_another_vaults_wallet() {
+    // Vault B learns vault A's wallet secret and gives it to one of its own roles: the leaf names
+    // vault B, so the wallet is B's, never A's.
     let s = setup();
-    let r1 = role('r1');
-    let base = transfer_on(8453, 1, supplier(), 5 * USDC);
-    let arbitrum = transfer_on(42161, 1, supplier(), 5 * USDC);
-    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'n1' };
-    let requests = array![
-        request(s, r1, base.clone(), first_note(r1), 'n1'),
-        // One budget across chains: the second payment spends the note of the first.
-        request(s, r1, arbitrum.clone(), after, 'n2'),
-    ];
-    let (msg, entries) = prove(s, requests);
-    assert_eq!(*entries[0].chain_id, 8453);
-    assert_eq!(*entries[1].chain_id, 42161);
+    let mut thief = new_role(s.gate, s.vault_b, 'BOB', 'thief', 3);
+    thief.wallet_secret = s.r1.wallet_secret;
+    register(s, thief);
+    let tx = transfer(1, supplier(), 5 * USDC);
+    let (msg, entries) = prove(s, array![request(s, thief, tx.clone(), first_note(thief), 'n1')]);
+    assert_eq!(*entries[0].path_id, wallet_path(s.vault_b, s.r1.wallet_secret, 0, BASE.into()));
+    assert_ne!(*entries[0].path_id, wallet_of(s.r1, BASE));
     attach_proof(s, msg);
-    ISharedGateDispatcher { contract_address: s.gate }.publish_batch(entries);
+    gate_d(s).publish_batch(entries);
     let hub = IVaultHubDispatcher { contract_address: s.hub };
-    let on_base = chain_path(OPS, 8453);
-    let on_arbitrum = chain_path(OPS, 42161);
-    assert_ne!(on_base, on_arbitrum);
-    assert!(hub.is_requested(s.vault_a, on_base, 0, signing_hash(@base)));
-    assert!(hub.is_requested(s.vault_a, on_arbitrum, 0, signing_hash(@arbitrum)));
-    // The role path itself is never a wallet.
-    assert!(!hub.is_requested(s.vault_a, OPS, 0, signing_hash(@base)));
-    assert_eq!(hub.get_path_binding(s.vault_a, on_arbitrum).chain, 42161);
+    assert!(!hub.is_requested(wallet_of(s.r1, BASE), 0, signing_hash(@tx)));
 }
 
 #[test]
-#[feature("safe_dispatcher")]
-fn test_the_chain_of_an_entry_is_proven() {
+fn test_the_tree_matches_its_leaves() {
     let s = setup();
-    let r1 = role('r1');
-    let requests = array![request(s, r1, transfer(1, supplier(), 5 * USDC), first_note(r1), 'n1')];
-    let (msg, entries) = prove(s, requests);
-    // Same hash, other chain: another wallet would sign it. The proof does not carry it.
-    let mut moved = *entries[0];
-    moved.chain_id = 42161;
-    attach_proof(s, msg);
-    let err = ISharedGateSafeDispatcher { contract_address: s.gate }
-        .publish_batch(array![moved].span())
-        .unwrap_err();
-    assert_eq!(*err.at(0), 'INVALID_PROOF_MSG');
+    let gate = gate_d(s);
+    assert_eq!(gate.get_next_index(), 3);
+    assert_eq!(gate.get_leaf_vault(2), s.vault_b);
+    assert_eq!(gate.get_node(0, 0), role_leaf(s.vault_a, inner_of(s.r1)));
+    let opening = opening(s, s.r3);
+    let root = euthyna_starknet::role_tree::merkle_root(
+        role_leaf(s.vault_b, inner_of(s.r3)), 2, opening.siblings,
+    );
+    assert_eq!(root, gate.get_root());
+    assert!(gate.is_known_root(root));
 }

@@ -1,13 +1,12 @@
 // Vault wallets and private accounts.
 // - Each vault wallet on another chain is a NEAR MPC key derived from (signer arm,
-//   `euthyna/<vault>/<path_id>`): EVM / Bitcoin (secp256k1) and Solana (ed25519).
+//   `euthyna/<path>`), `path = walletPath(vault, walletSecret, curve, chain)`: EVM / Bitcoin
+//   (secp256k1) and Solana (ed25519). The path names no vault; one wallet serves one chain.
 // - Each agent on Starknet's privacy pool is a `PrivateRoleAccount` owned by the vault.
-// Path ids are random (`walletPathId`, `rolePathId`): they are public in `SignRequested` events and
-// NEAR `sign` calls. One wallet signs on one chain.
 import { hash, CallData } from "starknet";
-import { chainPath, rolePathId, vaultWallet, walletPath, walletPathId } from "./vault.mjs";
+import { derivationPath, vaultWallet, walletPath, walletSecret } from "./vault.mjs";
 
-export { chainPath, rolePathId, vaultWallet, walletPath, walletPathId };
+export { derivationPath, vaultWallet, walletPath, walletSecret };
 
 /** Counterfactual address of a PrivateRoleAccount deployed through the UDC (not unique). */
 export function privateRoleAccountAddress({ classHash, salt, pool, owner = 0, agentPublicKey, policyCommitment, vault, deployer = 0 }) {

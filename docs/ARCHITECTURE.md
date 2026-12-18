@@ -13,7 +13,7 @@ flowchart LR
   subgraph SN["Starknet: the vault"]
     V[EuthynaVault<br/>owners, threshold, admin delay]
     HB[VaultHub<br/>factory, gate registry,<br/>SignRequested]
-    G[RoleGate<br/>hidden EVM rules + budget notes]
+    G[SharedGate<br/>role tree, hidden EVM rules,<br/>budget notes]
     P[PrivateRoleAccount x N<br/>owner = vault]
     S[STRK20 privacy pool<br/>StarkWare]
     H[Herodotus Satellite<br/>proven Ethereum state]
@@ -33,11 +33,11 @@ flowchart LR
   A -- private pool tx --> P
   P <--> S
   G -. reads .-> H
-  G -- publish: request_gate_signature --> HB
-  HB -- "SignRequested(vault, path, curve, H)" --> R
+  G -- publish_batch: request_shared_signature --> HB
+  HB -- "SignRequested(path, curve, H)" --> R
   R -- verify_foreign_transaction --> M
   M -- reads Starknet --> HB
-  R -- "sign(H, euthyna/vault/path)" --> M
+  R -- "sign(H, euthyna/path)" --> M
   M -- signed tx --> X
   X <--> I <--> P
 ```
@@ -49,21 +49,22 @@ flowchart LR
   YubiKey). They sign `approval_digest = H(tag, chain, vault, id, action_hash)`; anyone relays.
 - A proposal stores only `action_hash`: the action stays private until execution. Execution checks
   the threshold on the current owner set (a removed owner's approval no longer counts).
-- Actions: `SignForeign(path, curve, chain, payload)` (wallet on another chain), `Call` (Starknet calls:
+- Actions: `SignForeign(wallet secret, curve, chain, payload)` (wallet on another chain), `Call` (Starknet calls:
   tokens, gate administration), `ApproveHash(account, hash)` (owner override of a private account),
   `AddOwner`, `RemoveOwner`, `SetThreshold`, `SetAdminDelay` (the last four wait `admin_delay`).
-- `VaultHub` emits `SignRequested { vault, path_id, curve, payload_hash }` only for a vault it
-  created or a gate that vault registered (`register_gate` checks the gate's admin and hub).
-  One request per (vault, path, curve, hash).
-- Wallets: NEAR MPC keys derived from (`euthyna-signer`, `euthyna/<vault>/<path_id>`): secp256k1 for
-  EVM / Bitcoin (hash signed as is), ed25519 for Solana (message checked against its keccak256).
-- One wallet, one chain. The hub binds a path to the curve and the chain of its first request
-  (`get_path_binding`) and refuses any other (`PATH_BINDING_MISMATCH`): the same key never signs on
-  two chains, so one address never gives another (an EVM signature reveals the public key, and the
-  Bitcoin address is a hash of it). A role signs with `chain_path(role path, chain)`, one wallet per
-  EVM chain, while its budget stays shared across chains. Path ids are random-looking
-  (`walletPathId(seed, chain, index)`, `rolePathId(seed, index)` in `client/vault.mjs`): they are
-  public in hub events and NEAR `sign` calls, so a label would publish the wallet's purpose.
+- Wallets: `path = wallet_path(vault, wallet secret, curve, chain)` (Poseidon), and the NEAR MPC key
+  is derived from (`euthyna-signer`, `euthyna/<path>`): secp256k1 for EVM / Bitcoin (hash signed as
+  is), ed25519 for Solana (message checked against its keccak256). The path names no vault, and one
+  wallet serves one curve and one chain: the same key never signs on two chains (an EVM signature
+  reveals the public key, the Bitcoin address is a hash of it). Wallet secrets are random,
+  per chain (`walletSecret(seed, chain, index)` in `client/vault.mjs`), never labels.
+- `VaultHub` emits `SignRequested { path, curve, payload_hash }`, one per (path, curve, hash):
+  - for a vault's `SignForeign`, the hub computes the path from the calling vault and the secret;
+  - for a legacy per-vault `RoleGate` registered by the vault, the same with the gate's vault;
+  - for the shared gate, the path comes from a proof that opened a leaf the vault inserted.
+- An owners' `SignForeign` still names its vault (the vault contract executes it, with the wallet
+  secret in its calldata): only role payments are unlinkable for now. The plan's phase 4 moves the
+  multisig itself into the proof.
 - Recovery: guardians open `propose_recovery(owners_hash(new owners, threshold))` and approve it
   (guardian threshold). It executes only `recovery_delay` after that threshold (e.g. 7 days); during
   the delay the owners can cancel it (`CancelRecovery`, immediate). Recovery replaces the owner
@@ -84,53 +85,63 @@ sequenceDiagram
   O1->>V: propose(action_hash)
   O2-->>O1: personal_sign(approval_digest)
   O1->>V: approve_with_signature(id, owner2, sig)
-  O1->>V: execute(id, SignForeign(path, curve, chain, payload))
+  O1->>V: execute(id, SignForeign(secret, curve, chain, payload))
   V->>HB: request_signature
-  HB-->>R: event SignRequested(vault, path, curve, H)
+  HB-->>R: event SignRequested(path, curve, H)
   O1->>R: sign(payload, message?)
   R->>M: verify_foreign_transaction (nodes read Starknet)
-  R->>M: sign(H or message, euthyna/vault/path)
+  R->>M: sign(H or message, euthyna/path)
   M-->>O1: signature
   O1->>E: broadcast
 ```
 
-## 1. Hidden rules for EVM actions (`RoleGate`)
+## 1. Hidden roles, unlinkable payments (`SharedGate`)
 
 ```mermaid
 sequenceDiagram
-  participant A as Agent
-  participant PV as Prover (virtual block)
-  participant G as RoleGate (Starknet)
+  participant A as Role (agent, employee)
+  participant B as Bundler + prover (Euthyna)
+  participant G as SharedGate (Starknet)
+  participant HB as VaultHub
   participant R as euthyna-signer (NEAR)
-  participant M as NEAR MPC
   participant E as Ethereum / Base / ...
-  A->>PV: authorize(tx, hidden policy, budget note, state blocks, sig)
-  PV->>G: __execute__ (virtual): checks rules, budget, Ethereum state
-  G-->>PV: L2->L1 message [class, agent, path, policy hash, H, nullifier, new note]
-  PV-->>A: proof + proof facts
-  A->>G: publish(agent, chain, H, nullifier, new note) + proof
-  G->>G: proof facts contain the message, consume budget note
-  G->>G: event Authorized(agent, path, H)
-  G-->>R: hub event SignRequested(vault, path, secp256k1, H)
-  A->>R: sign(payload)
-  R->>M: verify_foreign_transaction (nodes read Starknet)
-  M-->>R: attested
-  R->>M: sign(H, euthyna/vault/path)
-  M-->>A: secp256k1 signature
+  A->>B: request: tx, hidden policy, leaf opening, budget note, signature
+  B->>G: __execute__ (virtual, many requests): leaf in a recent root, signature, rules, budget
+  G-->>B: L2->L1 message [root, wallet path, chain, H, nullifier, new note] per request
+  B->>G: publish_batch(entries) + proof
+  G->>HB: request_shared_signature(path, chain, H)
+  HB-->>R: event SignRequested(path, secp256k1, H)
+  R->>R: MPC verifies the event, signs H on euthyna/path
   A->>E: broadcast signed EIP-1559 tx
 ```
 
-The agent's `path_id` is a vault wallet: the vault decides which wallet each agent may use.
-On chain (public): agent id, path id, the hash `H`, a random nullifier, a random note commitment.
-Never on chain: the policy, the transaction fields before broadcast, the budget state.
+- **Roles are leaves of a Merkle tree** (depth 20): `leaf = H(vault, H(role key, policy commitment,
+  wallet secret, role secret, epoch))`. The gate computes the leaf from the calling vault
+  (`register_role(inner, first budget note)`, `update_role`, `revoke_role`), so a leaf always
+  names the vault that inserted it, and a vault can never reach another vault's wallets.
+- **A request opens its leaf inside the proof**: the public sees a recent root, never the leaf, its
+  index, its vault, its key or its policy. The wallet path is computed in the proof from the leaf's
+  vault and wallet secret, for the transaction's chain: one wallet per chain, one budget across
+  chains.
+- **Public per payment**: root, wallet path, chain, hash `H`, a random nullifier, a random note.
+  The attacker test `test_nothing_published_names_a_vault_or_a_role` checks the message, the
+  calldata and every event of a publication.
+- **Public per vault**: that it inserted, replaced or revoked leaf `i` (it is the caller). Requests
+  never say which leaf they open.
+- **Revocation latency**: a proof may use any root that stopped being current less than
+  `proof_validity_blocks` ago, so an update or revocation takes effect within that many blocks.
+- **The prover sees everything** (rules, transaction, secrets) while proving: Euthyna runs it today.
+
+`RoleGate` (one gate per vault, public agent records) remains as the earlier, non-private variant.
 
 ### Rolling budget across chains
 
-The budget state `(window_start, spent)` is a private note: `commitment = H(gate, agent, epoch,
-window_start, spent, salt)`, `nullifier = H(gate, agent, salt)`. Each request opens the current note
-(must exist, must not be spent), adds the amount, rolls the window after `period`, and creates the
-next note. One note can be spent once: two requests proven in parallel cannot both be published.
-The admin (the vault, through `Call`) can `reset_budget` (new epoch: old notes no longer open).
+The budget state `(window_start, spent)` is a private note: `commitment = H(gate, role secret, epoch,
+window_start, spent, salt)`, `nullifier = H(gate, role secret, salt)`. Each request opens the
+current note (must exist, must not be spent), adds the amount, rolls the window after `period`, and
+creates the next note. One note can be spent once: two requests proven in parallel cannot both be
+published. The vault starts a new epoch with `update_role` (new leaf, new first note): old notes no
+longer open.
 
 ### Conditions on Ethereum state
 

@@ -29,12 +29,13 @@ const call = async (method, p, body) => {
   return out;
 };
 
-const pathId = `0x${v.walletPathId({ seed: walletSeed(state), chain: 84532 }).toString(16)}`;
-const wallet = await call("GET", `/v1/wallets/${state.vault}/${pathId}`);
+const walletSecret = v.walletSecret({ seed: walletSeed(state), chain: 84532 });
+const walletPath = v.walletPath({ vault: state.vault, walletSecret, domain: 0n, chain: 84532 });
+const wallet = await call("GET", `/v1/wallets/0x${walletPath.toString(16)}`);
 console.log("vault wallet on Base Sepolia:", wallet.address);
 const tx = { chainId: 84532, nonce: 0, to: "0x2222222222222222222222222222222222222222", value: String(1_000_000_000_000 + (Date.now() % 1_000_000)), data: "0x", gas: "21000", maxFeePerGas: "3000000000", maxPriorityFeePerGas: "1000000" };
 const parsed = { ...tx, value: BigInt(tx.value), gas: 21000n, maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000n };
-const action = { SignForeign: { pathId, domain: "0", chain: "84532", payload: v.hex32(evmTxHash(parsed)) } };
+const action = { SignForeign: { walletSecret: `0x${walletSecret.toString(16)}`, domain: "0", chain: "84532", payload: v.hex32(evmTxHash(parsed)) } };
 const proposed = await call("POST", "/v1/propose", { vault: state.vault, action });
 console.log("proposed", proposed.id, "tx", proposed.transactionHash);
 const t0 = Date.now();

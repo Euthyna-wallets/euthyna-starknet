@@ -7,8 +7,11 @@ use euthyna_starknet::gate_policy::{
     BudgetRule, Erc20Limit, EthStateCondition, GatePolicy, gate_policy_commitment,
 };
 use euthyna_starknet::role_gate::{
-    BudgetNote, agent_request_hash, budget_note_commitment, budget_nullifier,
+    BudgetNote, BudgetNote as RoleBudgetNote, agent_request_hash, budget_note_commitment,
+    budget_nullifier,
 };
+use euthyna_starknet::role_tree::{role_inner, role_leaf, wallet_path};
+use euthyna_starknet::shared_gate::{role_note_commitment, role_note_nullifier, role_request_hash};
 use euthyna_starknet::vault::{
     APPROVAL_TAG, Action, OWNER_ETHEREUM, Owner, action_hash, eth_personal_sign_hash,
 };
@@ -213,20 +216,76 @@ fn test_js_owners_hash_matches_cairo() {
     );
 }
 
-/// Values from `node client/scripts/vault_vectors.mjs`: the wallet paths the client derives, and
-/// the hub's per-chain wallet of a role.
+/// Root of a tree holding `leaves` at indexes 0.. (the rest empty), level by level.
+fn root_of(leaves: Span<felt252>) -> felt252 {
+    let mut level_nodes: Array<felt252> = array![];
+    level_nodes.append_span(leaves);
+    let mut level = 0;
+    while level != euthyna_starknet::role_tree::ROLE_TREE_DEPTH {
+        let nodes = level_nodes.span();
+        let mut next = array![];
+        let mut i = 0;
+        while i < nodes.len() {
+            let right = if i + 1 < nodes.len() {
+                *nodes[i + 1]
+            } else {
+                euthyna_starknet::role_tree::zero_node(level)
+            };
+            next.append(euthyna_starknet::role_tree::hash_pair(*nodes[i], right));
+            i += 2;
+        }
+        if next.is_empty() {
+            next.append(euthyna_starknet::role_tree::zero_node(level + 1));
+        }
+        level_nodes = next;
+        level += 1;
+    }
+    let root = level_nodes.at(0);
+    *root
+}
+
+/// Values from `node client/scripts/vault_vectors.mjs` (client/vault.mjs, client/gate.mjs): wallet
+/// paths, role leaves, the role tree, budget notes and the role's signed hash.
 #[test]
-fn test_js_wallet_paths_match_cairo() {
+fn test_js_wallets_and_role_tree_match_cairo() {
     assert_eq!(
-        euthyna_starknet::vault_hub::chain_path('evm/ops', 8453),
-        0x7c5dcc1bc4c18c06fbdccb109f0276fd43cf948724d9daa35c8b18a29ea0901,
+        wallet_path(0x1234.try_into().unwrap(), 'evm/ops', 0, 8453),
+        0x7c9ca654b7269ce845d0c9e9a4e4529fb3afe3b2b6baf599a520a20a9cdea08,
     );
     assert_eq!(
-        poseidon_hash_span(array!['EUTHYNA_WALLET_PATH_V1', 0x5eed, 'bitcoin', 2].span()),
-        0x45270309eac87b492515f78cfcdd5650f42a83b36dfdc6c9e002e62d47f21e0,
+        poseidon_hash_span(array!['EUTHYNA_WALLET_SECRET_V1', 0x5eed, 'bitcoin', 2].span()),
+        0x4234223623382fb3b5e1ee1e6d7332d6e1edae2d9122c0eff4c92139bedb0e1,
+    );
+    let inner = role_inner(0x11, 0x22, 0x33, 0x44, 1);
+    assert_eq!(inner, 0x6828e9ef2680f78f0ea369e6507e525332e97f7719efa2538804abc66cd1d18);
+    assert_eq!(
+        role_leaf(0x1234.try_into().unwrap(), inner),
+        0x23f130cc1302c541059dc7834a287140f1a95c300c813bd37ba77f7486f4042,
     );
     assert_eq!(
-        poseidon_hash_span(array!['EUTHYNA_ROLE_PATH_V1', 0x5eed, 1].span()),
-        0x6a4e635b34762013a26c14f2ce437a59c418ae058309bc10e762cb8332683d8,
+        root_of(array![0xaa, 0xbb, 0xcc].span()),
+        0x2242a72837655c8d400ba0188b5003a4b3974ccbfd82741bf3ecba242fb2f4c,
+    );
+    assert_eq!(
+        root_of(array![0xaa, 0, 0xcc].span()),
+        0x6b683f12f26a0e38eeefd34b2766c58772e63a11ec53ab1971dc01c6e9bc15,
+    );
+    let gate: starknet::ContractAddress = 0x6a7e.try_into().unwrap();
+    assert_eq!(
+        role_note_commitment(gate, 0x44, 1, @RoleBudgetNote { window_start: 5, spent: 6, salt: 7 }),
+        0x255a0447cf4f67e9ea1d27fa2cd15f5be5863c316b01d3a1eb01ab513ba8641,
+    );
+    assert_eq!(
+        role_note_nullifier(gate, 0x44, 7),
+        0x7058a719890f8e8dbdf7bec4fc8b3d0a70422ee665be3afe070499d6aff4c63,
+    );
+    assert_eq!(
+        role_request_hash(
+            'SN_SEPOLIA',
+            gate,
+            0x99,
+            0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7,
+        ),
+        0x585e4769b3190aa3a24ccfbf69d28e2a2077a1b7644280138da3575662cf229,
     );
 }
