@@ -1,0 +1,80 @@
+// The Euthyna service: the API (api/app.mjs), the shielded vaults' prover queue, the members'
+// bundler and the relayer (NEAR signatures, broadcasts), in one process.
+//
+//   STARKNET_RPC=…  STARKNET_KEY_FILE=~/.starknet-credentials/…json  HUB=0x…  SHIELDED_VAULTS=0x…
+//   SHARED_GATE=0x…  GATE_FROM_BLOCK=<gate deployment block>  PROVER_URL=http://127.0.0.1:3000
+//   NEAR_ACCOUNT=…  NEAR_SIGNER=signer-v8.…  EVM_RPC_<chainId>=https://…  (chains served)
+//   STORE_FILE=/var/lib/euthyna/store.json  STORE_KEY=<64 hex>  SESSION_SECRET=<random>
+//   SERVICE_BOX_SEED=<64 hex: the service's box key, a recipient of every sealed state>
+//   CORS_ORIGIN=https://app.euthyna.io  PORT=8790  SOLANA_CLUSTER=solana-devnet
+//   LEGACY_SHIELDED=1 (keep the unauthenticated /v1/shielded routes of the first console)
+//   node api/serve.mjs
+import { makeAdapters } from "../relayer/adapters.mjs";
+import { Bundler } from "../relayer/bundler.mjs";
+import { Relayer } from "../relayer/core.mjs";
+import { createServer } from "../relayer/server.mjs";
+import { ShieldedService } from "../relayer/shielded_service.mjs";
+import { boxKeyFromSeed } from "../state_box.mjs";
+import { createApp } from "./app.mjs";
+import { Auth } from "./auth.mjs";
+import { chainsFrom } from "./chains.mjs";
+import { Events } from "./events.mjs";
+import { Intents } from "./intents.mjs";
+import { Store } from "./store.mjs";
+import { VaultApi } from "./vault_api.mjs";
+
+const env = process.env;
+const log = (m) => console.log(new Date().toISOString(), m);
+for (const k of ["HUB", "SHIELDED_VAULTS", "SHARED_GATE", "NEAR_ACCOUNT", "NEAR_SIGNER", "STORE_FILE"]) if (!env[k]) throw new Error(`${k} is required`);
+if (!env.SESSION_SECRET) log("SESSION_SECRET not set: sessions end at restart");
+if (!env.SERVICE_BOX_SEED) log("SERVICE_BOX_SEED not set: the service cannot rebuild vaults from the chain");
+
+/** One at a time: a proof holds ~20 GB; publications share the Starknet account's nonce. */
+const serial = (fn) => {
+  let chain = Promise.resolve();
+  return (...args) => {
+    const run = chain.then(() => fn(...args));
+    chain = run.catch(() => {});
+    return run;
+  };
+};
+
+const adapters = await makeAdapters(env);
+const prover = { prove: serial((x) => adapters.prover.prove(x)) };
+const publishLane = serial((f) => f());
+const shieldedChain = { ...adapters.shielded, publish: (c, p) => publishLane(() => adapters.shielded.publish(c, p)), create: (c, b) => publishLane(() => adapters.shielded.create(c, b)) };
+const gateChain = { ...adapters.gate, publish: (c, p) => publishLane(() => adapters.gate.publish(c, p)) };
+
+const relayer = new Relayer({ ...adapters, hub: env.HUB, log });
+const store = Store.open({ file: env.STORE_FILE, key: env.STORE_KEY });
+const shielded = new ShieldedService({ starknet: shieldedChain, prover, relayer, contract: env.SHIELDED_VAULTS, store: store.kv("shielded"), background: true, log });
+const bundler = new Bundler({ prover, starknet: gateChain, gate: env.SHARED_GATE, windowMs: Number(env.BATCH_WINDOW_MS ?? 3000), log });
+const chains = chainsFrom(env);
+const events = new Events({ store, log });
+const auth = new Auth({ store, secret: env.SESSION_SECRET });
+const boxKey = env.SERVICE_BOX_SEED ? await boxKeyFromSeed(Uint8Array.from(Buffer.from(env.SERVICE_BOX_SEED, "hex"))) : null;
+let api;
+const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id) });
+api = new VaultApi({
+  store, events, intents, chains, shielded, relayer, boxKey, solana: env.SOLANA_CLUSTER ?? "solana-devnet", log,
+  wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
+  gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q) },
+});
+const handler = createApp({ api, auth, events, cors: env.CORS_ORIGIN ?? "*" });
+const port = Number(env.PORT ?? 8790);
+createServer({ relayer, adapters, shielded: env.LEGACY_SHIELDED ? shielded : undefined, api: handler }).listen(port, () => log(`Euthyna API on :${port} (${Object.keys(chains).length} EVM chains, store ${env.STORE_FILE})`));
+
+// Requests from before a restart: the published ones wait for NEAR again, the interrupted ones failed.
+await api.resume();
+const every = Number(env.POLL_MS ?? 5000);
+const loop = async () => {
+  try {
+    await relayer.poll();
+    shielded.collect();
+    await api.tick();
+  } catch (e) {
+    log(`loop: ${e.message}`);
+  }
+  setTimeout(loop, every);
+};
+loop();

@@ -1,0 +1,200 @@
+# Euthyna API
+
+Euthyna is used through one HTTP API, by people (the console is a client of it), back-office
+servers and AI agents. Administration (vaults, owners, roles, members, payees, keys, webhooks) and
+use (payments, contract calls, members' requests) are all endpoints. The OpenAPI document is served
+at `GET /v1/openapi.json`. A JavaScript client (`client/api/client.mjs`) and an MCP server for agents
+(`client/mcp/server.mjs`) ship with it.
+
+Run it: `node client/api/serve.mjs` (environment in the file header; see [SELF_HOSTING.md](SELF_HOSTING.md)).
+
+## What it does and does not hold
+
+- The service keeps each vault's current state and its roles' hidden policies. Its prover sees
+  them anyway, so this adds no trust. Its store is encrypted at rest (`STORE_KEY`).
+- It cannot move funds. Every vault action carries the owners' signatures, every member request
+  the member's own key, and the proof checks both. Sessions and API keys only authenticate callers.
+- On chain there is only a commitment per vault. Owners' box keys and the service's own box key
+  (`SERVICE_BOX_SEED`) open the sealed states published with each action, so the vault can be
+  rebuilt from Starknet without the service.
+
+## Authentication
+
+| Caller | How | Access |
+|---|---|---|
+| Owner | `POST /v1/auth/challenge { address }`, sign the message (EIP-191), `POST /v1/auth/token { message, signature }` | Every vault where this address is an owner. Only owners create API keys and add box keys. |
+| Guardian | Same | Recovery proposals. |
+| Server | API key `eu_live_…` created by an owner for one vault | Scopes: `read`, `propose`, `manage`. |
+| Agent or person under a role | Its API key (scope `agent`), or a session signed with its Stark key (`{ starkKey }`, then `{ r, s }` over `messageHash`) | `/v1/member/*` only. |
+
+Send `Authorization: Bearer <token or key>`. Session tokens last 12 hours.
+
+Scopes:
+- `read`: vault, balances, proposals, roles, members, requests, payees, activity. Relaying an owner's
+  approval needs only `read`, because the signature is the authority.
+- `propose`: payment and contract-call proposals, cancel, retry.
+- `manage`: roles (drafts, publish, simulate), members, owner changes, payees, webhooks.
+- `agent`: one member's requests.
+
+## Conventions
+
+- JSON in and out. Amounts in intents are decimal strings in token units (`"12.5"`). Raw on-chain
+  integers are strings (`"2000000000"`).
+- Lists take `?limit=&cursor=` and return `{ data, nextCursor }`, newest first.
+- A POST with `Idempotency-Key: <id>` returns the first answer again for 24 hours.
+- Errors: `{ "error": { "code", "message" } }`.
+
+| HTTP | Codes |
+|---|---|
+| 400 | `invalid_request` |
+| 401 | `unauthorized` |
+| 403 | `forbidden` |
+| 404 | `not_found` |
+| 409 | `conflict` |
+| 422 | `approval_refused`, `bad_signature`, `member_inactive` |
+
+## Intents
+
+Owners' proposals and members' requests take the same intents. The service fills the nonce, gas and
+fees, and returns the decoded transaction and what is signed.
+
+```json
+{ "type": "transfer", "chain": 8453, "asset": "USDC", "amount": "2000", "to": "pay_… or 0x…" }
+{ "type": "call", "chain": 8453, "to": "0x…", "function": "deposit(address token,uint256 amount)", "args": ["0x…", "1000000"], "value": "0" }
+{ "type": "call", "chain": 8453, "to": "0x…", "data": "0x…" }
+{ "type": "transaction", "chain": 8453, "transaction": { "to": "0x…", "data": "0x…", "value": "0", "gas": "200000" } }
+```
+
+`GET /v1/chains` lists the chains and tokens served. A vault has one address on every EVM chain.
+
+## Owners approve proposals
+
+1. `POST /v1/vaults/:vault/proposals` with an intent and an optional `note`. The answer holds the
+   decoded `details`, the `transaction`, and the `digest`.
+2. Each owner signs the digest with `personal_sign` and sends it:
+   `POST …/proposals/:id/approvals { address, signature }`. With the client:
+   `eu.proposals(vault).approve(id, account)`.
+3. At the threshold the action is proved, published on Starknet, signed by NEAR MPC and broadcast.
+   The status moves `pending` → `queued` → `proving` → `published`. `result.transactionHash` and
+   `result.explorer` appear once the transaction is broadcast.
+
+If another proposal runs first, the vault moves on and the open ones become `stale`. Each comes
+back as a new proposal (`replacedBy`) that the owners approve again, because their signatures
+covered the old state.
+
+## Roles and members (Zodiac-style)
+
+A role is JSON: permissions plus limits. `GET /v1/protocols` gives the catalog and each protocol's
+parameters.
+
+```json
+{
+  "name": "Treasury · DeFi",
+  "wallet": "vault",
+  "permissions": [
+    { "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC", "WETH"], "tokensOut": ["USDC", "WETH", "cbBTC"] } },
+    { "protocol": "across", "chain": 8453, "params": { "tokens": ["USDC"], "destinations": [42161] } },
+    { "type": "transfer", "chain": 8453, "tokens": ["USDC"], "recipients": ["pay_…"] },
+    { "type": "call", "chain": 8453, "to": "0x…", "label": "Vendor escrow",
+      "function": "deposit(address token,uint256 amount,bytes memo)",
+      "where": { "memo": { "maxLength": 64 } },
+      "$spend": { "token": "token", "amount": "amount", "tokens": ["USDC", "WETH"] } }
+  ],
+  "limits": { "budget": { "amountUsd": "1000", "periodDays": 1 }, "prices": { "WETH": "3000", "ETH": "3000" },
+              "maxValuePerTx": "0", "maxNetworkFee": "0.01", "expiresAt": "2027-03-18T00:00:00Z", "finalityAboveUsd": "25000" }
+}
+```
+
+Parameter conditions, keyed by parameter name (structs nest):
+- comparison: `eq`, `oneOf`, `gt`, `lt`, `gte`, `lte`, `between`;
+- `self`: this account's own wallet;
+- `budget`: counts against the budget; give a stablecoin symbol, or `{ decimals }`;
+- `maxLength`, `bytesEq`;
+- arrays and logic: `every`, `some`, `and`, `or`, `none`, `bitmask`, `any`.
+
+Token symbols resolve on the permission's chain. Amounts given with `token` or `decimals` are in
+units. Funds can only come back to the account: recipients are `self`, and bridges deliver only to
+the account's own address.
+
+Rules that do not depend on the role:
+- The budget applies per member. Each member's budget note is its own.
+- Non-stable tokens count at the prices the owners set in `limits.prices`.
+- `wallet: "vault"` (default): the role acts on the vault's own wallet, as a Zodiac module acts on
+  its Safe. `"separate"`: the role gets its own sub-account.
+
+Lifecycle:
+1. `POST /v1/vaults/:vault/roles` creates a draft. It is compiled right away and errors come back
+   as 400.
+2. `POST …/roles/:role/simulate { intent, member?, use? }` lists every check the proof makes: chain,
+   ETH sent, network fee, matching permission and its parameters, budget left.
+3. `POST …/roles/:role/members { name, kind, publicKey, apiKey? }` gives the role to an agent or a
+   person. It returns a proposal for the owners and, with `apiKey`, the member's API key, shown
+   once. The member keeps its private key: the client's `members(vault).add()` generates one and
+   returns `privateKey`.
+4. `PATCH …/roles/:role` edits the draft. `changes` lists the differences from the live version.
+5. `POST …/roles/:role/publish` puts the draft on chain: one proposal per member, chained, so the
+   owners approve them together.
+6. To stop a member:
+   - `POST …/members/:id/pause` takes effect at once: the service stops proving its requests;
+   - `DELETE …/members/:id` proposes revoking the role on chain.
+
+## Members act
+
+```
+POST /v1/member/requests { "intent": {…}, "note": "…" }
+  -> { id, status: "awaiting_signature", signingHash, checks, chargedUsd }  or  { status: "refused", reason, checks }
+POST /v1/member/requests/:id/signature { r, s }      (the member's Stark signature of signingHash)
+  -> queued -> proving -> published -> executed (transactionHash, explorer)
+```
+
+- `dryRun: true` only checks.
+- `GET /v1/member` returns the role, permissions, budget left and wallet.
+- `GET /v1/member/balances` returns the wallet's balances.
+- With the client, `agent.member.send(intent)` creates and signs the request in one call.
+
+## Owners and recovery
+
+- `POST /v1/vaults/:vault/owners/changes` proposes new owners, threshold, guardians or delays. Once
+  approved, the change waits `adminDelayHours`, then the service applies it.
+- `POST …/owners/changes/cancel` proposes to cancel a pending change or recovery.
+- `POST /v1/vaults/:vault/recovery` is for guardians: it proposes new owners, applied after
+  `recoveryDelayDays` unless the owners cancel.
+- `POST …/box-keys` adds an owner's box key, so that owner can read the vault's state from the
+  chain.
+
+## Webhooks
+
+`POST /v1/vaults/:vault/webhooks { url, events }` returns the signing secret once.
+
+Each delivery is a POST of `{ id, type, vaultId, createdAt, data }` with this header:
+
+```
+Euthyna-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
+```
+
+Check it with `verifyWebhook` (`client/api/events.mjs`). Failed deliveries are retried after
+1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours. `GET /v1/events/types` lists the event
+types. The activity feed (`GET …/events`) holds the same events.
+
+## Agents over MCP
+
+```
+EUTHYNA_API_URL=… EUTHYNA_API_KEY=eu_live_… EUTHYNA_MEMBER_KEY=0x… node client/mcp/server.mjs
+```
+
+Member tools:
+- `euthyna_role`, `euthyna_balances`;
+- `euthyna_check`, `euthyna_send`;
+- `euthyna_request`, `euthyna_requests`.
+
+With a back-office key and `EUTHYNA_VAULT`, it adds:
+- `euthyna_vault`, `euthyna_vault_balances`, `euthyna_payees`;
+- `euthyna_propose`, `euthyna_proposals`, `euthyna_proposal`.
+
+## Not in this version
+
+- Typed-data requests (CoW orders, Hyperliquid actions).
+- Solana and Bitcoin intents. The SDK supports them; the API does not yet.
+- Passkey owners' sessions.
+- Email-guardian recovery through the API.
+- Fiat payees: a bank rail would tie the vault to a legal identity.

@@ -53,8 +53,13 @@ const parseShieldedAction = (a) => {
   return out;
 };
 
-export function createServer({ relayer, adapters, shielded }) {
+const LEGACY = /^\/v1\/(propose|approve|execute|expect|requests\/[^/]+$|wallets|digest|shielded)/;
+
+/** `api`: the Euthyna API handler (api/app.mjs); the routes above stay for the relayer's own
+ *  clients (`shielded`: only when given). */
+export function createServer({ relayer, adapters, shielded, api }) {
   return http.createServer(async (req, res) => {
+    if (api && !LEGACY.test(new URL(req.url, "http://relayer").pathname)) return api(req, res);
     // The console calls the service from the browser.
     res.setHeader("Access-Control-Allow-Origin", process.env.CORS_ORIGIN ?? "*");
     res.setHeader("Access-Control-Allow-Headers", "content-type");
