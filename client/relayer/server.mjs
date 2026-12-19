@@ -23,6 +23,7 @@
 import http from "node:http";
 import { Relayer, parseAction, parseEvmTx } from "./core.mjs";
 import { makeAdapters } from "./adapters.mjs";
+import { ShieldedService } from "./shielded_service.mjs";
 import * as v from "../vault.mjs";
 
 const big = (x) => (x === undefined || x === null ? x : BigInt(x));
@@ -52,6 +53,11 @@ const parseShieldedAction = (a) => {
 
 export function createServer({ relayer, adapters, shielded }) {
   return http.createServer(async (req, res) => {
+    // The console calls the service from the browser.
+    res.setHeader("Access-Control-Allow-Origin", process.env.CORS_ORIGIN ?? "*");
+    res.setHeader("Access-Control-Allow-Headers", "content-type");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.writeHead(204).end();
     try {
       const url = new URL(req.url, "http://relayer");
       const parts = url.pathname.split("/").filter(Boolean);
@@ -85,6 +91,9 @@ export function createServer({ relayer, adapters, shielded }) {
         const result = relayer.done.get(parts[2]);
         return json(res, result ? 200 : 404, result ?? { status: relayer.pending.has(parts[2]) ? "pending" : "unknown" });
       }
+      if (req.method === "GET" && url.pathname === "/v1/shielded/proposals" && shielded) {
+        return json(res, 200, { data: shielded.list(url.searchParams.get("commitment") ?? undefined) });
+      }
       if (req.method === "GET" && parts[1] === "shielded" && parts[2] === "proposals" && shielded) {
         return json(res, 200, parts[4] === "result" ? shielded.result(parts[3]) : shielded.get(parts[3]));
       }
@@ -105,7 +114,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const adapters = await makeAdapters(process.env);
   const relayer = new Relayer({ ...adapters, hub: process.env.HUB, log: (m) => console.log(new Date().toISOString(), m) });
   const port = Number(process.env.PORT ?? 8787);
-  createServer({ relayer, adapters }).listen(port, () => console.log(`relayer on :${port}`));
+  // SHIELDED_VAULTS=0x...: serve the shielded-vault API too (prover on PROVER_URL).
+  const shielded = process.env.SHIELDED_VAULTS ? new ShieldedService({ starknet: adapters.shielded, prover: adapters.prover, relayer, contract: process.env.SHIELDED_VAULTS, log: (m) => console.log(new Date().toISOString(), m) }) : undefined;
+  createServer({ relayer, adapters, shielded }).listen(port, () => console.log(`relayer on :${port}`));
   const every = Number(process.env.POLL_MS ?? 5000);
   const loop = async () => {
     try {

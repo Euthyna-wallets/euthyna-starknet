@@ -84,5 +84,35 @@ export async function makeAdapters(env) {
       return createPublicClient({ transport: http(url) }).request({ method: "eth_sendRawTransaction", params: [raw] });
     },
   };
-  return { starknet, near, evm };
+  // Shielded vaults: publication with the proof attached, creation, proving-block timing.
+  let lastBlock = 0;
+  const shielded = env.SHIELDED_VAULTS && {
+    chainId: async () => BigInt(await provider.getChainId()),
+    async provingBlock() {
+      while ((await provider.getBlockNumber()) - 5 < lastBlock) await new Promise((r) => setTimeout(r, 5000));
+      return (await provider.getBlockNumber()) - 5;
+    },
+    blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
+    async publish(calldata, { proof, proofFacts }) {
+      const { transaction_hash } = await account.execute({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts, ...(await bounds(rpcUrl, BigInt(env.PUBLISH_GAS ?? 1_200_000_000))) });
+      const r = await provider.waitForTransaction(transaction_hash);
+      if (r.execution_status !== "SUCCEEDED") throw new Error(`publish reverted: ${r.revert_reason}`);
+      lastBlock = r.block_number;
+      return { transactionHash: transaction_hash, blockNumber: r.block_number };
+    },
+    async create(commitment, blob) {
+      const { transaction_hash } = await account.execute({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "create", calldata: [commitment, BigInt(blob.length), ...blob].map((x) => num.toHex(x)) }, await bounds(rpcUrl, 50_000_000n));
+      lastBlock = (await provider.waitForTransaction(transaction_hash)).block_number;
+      return { transactionHash: transaction_hash };
+    },
+  };
+  const prover = {
+    async prove({ block, virtualTx }) {
+      const res = await fetch(env.PROVER_URL ?? "http://127.0.0.1:3000", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_proveTransaction", params: { block_id: { block_number: block }, transaction: virtualTx } }), signal: AbortSignal.timeout(900_000) });
+      const out = await res.json();
+      if (out.error) throw new Error(`prover: ${JSON.stringify(out.error).slice(0, 2000)}`);
+      return { proof: out.result.proof, proofFacts: out.result.proof_facts, messages: out.result.l2_to_l1_messages };
+    },
+  };
+  return { starknet, near, evm, shielded, prover };
 }

@@ -67,6 +67,11 @@ export class ShieldedService {
     return visible;
   }
 
+  /** Proposals of the vault whose current state commits to `commitment` (or all). */
+  list(commitment) {
+    return [...this.proposals.values()].filter((p) => commitment === undefined || p.commitment === BigInt(commitment)).map((p) => this.get(p.id));
+  }
+
   /** Ethereum owners' approvals are checked here (the proof checks every kind again). */
   async approve(id, { signer, signature }) {
     const p = this.proposals.get(String(id));
