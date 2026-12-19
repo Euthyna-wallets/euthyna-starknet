@@ -204,6 +204,11 @@ Done when every role the v23 console can write has a hidden equivalent.
 
 ## Console track (alongside phases 2 to 5)
 
+- [x] Hidden by default: hubs deploy without a public vault class; the console's first section is
+      the private vault (vault, roles from the protocol catalog, proposals), on
+      `relayer/shielded_service.mjs` (Euthyna PR `private-vault-console`).
+- [x] Protocol catalog and role editor engine (`docs/PROTOCOLS.md`).
+
 - [x] Browser SDK for the console: `client/browser.mjs` (roles and requests, shielded vaults,
       sealed state and sync, payloads of every chain, disclosure, privacy rules); no Node built-in,
       no Buffer (`test/browser.test.mjs` bundles it with esbuild and runs it with Buffer forbidden).
