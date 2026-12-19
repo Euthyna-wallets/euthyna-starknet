@@ -28,11 +28,44 @@ export function approversOf(state, action) {
   return { who: SIGNERS.owners, list: state.config.owners, threshold: Number(state.config.threshold) };
 }
 
+/** JSON with bigints and bytes, for the proposals file. */
+export const encodeStore = (value) =>
+  JSON.stringify(value, (_, x) => (typeof x === "bigint" ? { $big: x.toString(16) } : x instanceof Uint8Array ? { $bytes: Buffer.from(x).toString("hex") } : x?.type === "Buffer" && Array.isArray(x.data) ? { $bytes: Buffer.from(x.data).toString("hex") } : x));
+export const decodeStore = (text) =>
+  JSON.parse(text, (_, x) => (x && typeof x === "object" && "$big" in x ? BigInt(`0x${x.$big}`) : x && typeof x === "object" && "$bytes" in x ? Uint8Array.from(Buffer.from(x.$bytes, "hex")) : x));
+
 export class ShieldedService {
-  constructor({ starknet, prover, relayer, contract, log = () => {}, salt = v.randomSecret }) {
-    Object.assign(this, { starknet, prover, relayer, contract: BigInt(contract), log, salt });
+  /** `store`: { load() -> text | null, save(text) } keeps the proposals across restarts (they hold
+   *  vault states: keep it private, mode 0600). */
+  constructor({ starknet, prover, relayer, contract, log = () => {}, salt = v.randomSecret, store }) {
+    Object.assign(this, { starknet, prover, relayer, contract: BigInt(contract), log, salt, store });
     this.proposals = new Map();
     this.next = 1;
+    const saved = store?.load();
+    if (saved) {
+      const { next, proposals } = decodeStore(saved);
+      this.next = next;
+      for (const p of proposals) {
+        // Interrupted mid-way: run again on retry.
+        if (p.status === "proving") p.status = "failed";
+        this.proposals.set(p.id, p);
+        // Published signature requests still waiting for NEAR: the watcher picks them up again.
+        if (p.status === "published" && p.action.SignForeign && this.relayer && p.foreign) this.watch(p);
+      }
+      this.log(`${this.proposals.size} proposal(s) loaded`);
+    }
+  }
+
+  persist() {
+    this.store?.save(encodeStore({ next: this.next, proposals: [...this.proposals.values()] }));
+  }
+
+  watch(p) {
+    const { walletSecret, domain, chain } = p.action.SignForeign;
+    const path = v.walletPath({ vault: sh.vaultId(p.state.idSeed), walletSecret, domain, chain });
+    const { key } = this.relayer.expect({ path, domain, foreign: p.foreign });
+    p.requestKey = key;
+    if (p.blockNumber !== undefined) this.relayer.cursor = Math.min(this.relayer.cursor ?? p.blockNumber, p.blockNumber);
   }
 
   async create({ state, recipients }) {
@@ -53,6 +86,7 @@ export class ShieldedService {
     const id = String(this.next++);
     const { who, list, threshold } = approversOf(state, action);
     this.proposals.set(id, { id, state, action, recipients, foreign, commitment, digest, approvals: [], who, approvers: list, threshold, status: "pending" });
+    this.persist();
     this.log(`proposal ${id}: ${Object.keys(action)[0]}, ${threshold} approval(s) needed`);
     if (threshold === 0) await this.execute(id);
     return { id, digest: hex(digest), threshold };
@@ -88,8 +122,20 @@ export class ShieldedService {
       if (BigInt(who) !== s.id) throw new Error("signature from another key");
     }
     p.approvals.push({ signer: s, signature: signature.map(BigInt) });
+    this.persist();
     if (p.approvals.length >= p.threshold) await this.execute(p.id);
     return { approvals: p.approvals.length, threshold: p.threshold, status: p.status };
+  }
+
+  /** A proposal whose proof or publication failed (prover restart, RPC, gas): run it again. */
+  async retry(id) {
+    const p = this.proposals.get(String(id));
+    if (!p) throw new Error("unknown proposal");
+    if (p.status !== "failed") throw new Error(`proposal ${p.status}`);
+    if (p.approvals.length < p.threshold) throw new Error("not approved yet");
+    delete p.error;
+    await this.execute(p.id);
+    return this.get(p.id);
   }
 
   async execute(id) {
@@ -111,19 +157,15 @@ export class ShieldedService {
       const entries = sh.decodeBatchMessage(proved.messages[0].payload);
       if (entries[0].newCommitment !== sh.stateCommitment(next)) throw new Error("next state mismatch");
       const published = await this.starknet.publish(sh.publishBatchCalldata(entries, [blob]), proved);
-      Object.assign(p, { status: "published", transactionHash: published.transactionHash, next: sh.stateCommitment(next) });
+      Object.assign(p, { status: "published", transactionHash: published.transactionHash, blockNumber: published.blockNumber, next: sh.stateCommitment(next) });
       this.log(`proposal ${id} published ${published.transactionHash}`);
-      if (p.action.SignForeign && this.relayer) {
-        const { walletSecret, domain, chain } = p.action.SignForeign;
-        const path = v.walletPath({ vault: sh.vaultId(p.state.idSeed), walletSecret, domain, chain });
-        const { key } = this.relayer.expect({ path, domain, foreign: p.foreign });
-        p.requestKey = key;
-        this.relayer.cursor = Math.min(this.relayer.cursor ?? published.blockNumber, published.blockNumber);
-      }
+      if (p.action.SignForeign && this.relayer) this.watch(p);
+      this.persist();
       return p;
     } catch (e) {
       p.status = "failed";
       p.error = String(e.message).slice(0, 300);
+      this.persist();
       this.log(`proposal ${id} failed: ${p.error}`);
       throw e;
     }

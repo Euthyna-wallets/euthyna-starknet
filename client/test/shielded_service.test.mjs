@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { ShieldedService, approversOf } from "../relayer/shielded_service.mjs";
+import { ShieldedService, approversOf, decodeStore, encodeStore } from "../relayer/shielded_service.mjs";
 import * as sh from "../shielded.mjs";
 import * as v from "../vault.mjs";
 import { randomBoxKey } from "../state_box.mjs";
@@ -80,4 +80,29 @@ test("refuses a stranger, a forged signature, and picks guardians for a recovery
   assert.deepEqual(approversOf(g, { ProposeRecovery: { owners: [], threshold: 1 } }).threshold, 1);
   assert.equal(approversOf(g, { ProposeRecovery: { owners: [], threshold: 1 } }).who, "guardians");
   await assert.rejects(service.propose({ state, action: { CancelPending: true }, recipients: [] }), /recipients/);
+});
+
+test("proposals survive a restart; a failed one runs again on retry", async () => {
+  const { keys, state, service } = setup();
+  let saved = null;
+  service.store = { load: () => saved, save: (text) => (saved = text) };
+  const box = await randomBoxKey();
+  const action = { SignForeign: { walletSecret: 5n, domain: 0n, chain: 8453, payload: "22".repeat(32) } };
+  const { id, digest } = await service.propose({ state, action, recipients: [box.publicKey] });
+  await service.approve(id, await approval(keys[0], digest));
+  // The prover dies at the threshold.
+  const prove = service.prover.prove;
+  service.prover.prove = async () => { throw new Error("prover restarted"); };
+  await assert.rejects(service.approve(id, await approval(keys[1], digest)), /prover restarted/);
+  assert.equal(service.get(id).status, "failed");
+  // Restart: the proposal, its approvals and its recipients' box keys are back.
+  const again = new ShieldedService({ starknet: service.starknet, prover: { prove }, contract: CONTRACT, salt: () => SALT, store: service.store });
+  const p = again.proposals.get(id);
+  assert.equal(p.approvals.length, 2);
+  assert.deepEqual(p.recipients[0], box.publicKey);
+  assert.equal(p.state.idSeed, state.idSeed);
+  const orig = again.execute.bind(again);
+  again.execute = (x) => { service.current = again.proposals.get(String(x)); return orig(x); };
+  assert.equal((await again.retry(id)).status, "published");
+  assert.equal(decodeStore(encodeStore({ a: 1n, b: new Uint8Array([1, 2]) })).a, 1n);
 });
