@@ -1,5 +1,7 @@
 # euthyna-starknet
 
+> **Using Euthyna:** [docs/QUICKSTART.md](docs/QUICKSTART.md) (agents, owners, people), [docs/API.md](docs/API.md) (every endpoint).
+
 The Euthyna vault on Starknet: owners and guardians (Starknet wallets, Ethereum keys, passkeys),
 threshold, admin delay, guardian recovery,
 hidden agent rules, hidden rolling budgets across chains, unlinkable identities, private cross-chain
