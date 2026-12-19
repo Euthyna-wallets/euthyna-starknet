@@ -188,7 +188,11 @@ export function velora({ chainId, tokensIn, tokensOut }) {
 
 // ------------------------------------------------------------------ Bridges: Across, CCTP
 
-export const ACROSS_SPOKE = { 1: "0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5", 8453: "0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64", 42161: "0xe35e9842fceaCA96570B734083f4a58e8F7C5f2A" };
+export const ACROSS_SPOKE = {
+  1: "0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5", 8453: "0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64", 42161: "0xe35e9842fceaCA96570B734083f4a58e8F7C5f2A",
+  // testnets (testnet.across.to)
+  84532: "0x82B564983aE7274c86695917BBf8C99ECb6F0F8F", 421614: "0x7E63A5f1a8F0B4d0934B2f2327DAED3F6bb2ee75",
+};
 
 /** Across deposits that arrive only in the vault's wallets: `destinations: [{ chainId, wallet }]`
  *  (the vault's wallet on each destination chain), no message (no call on arrival). */
