@@ -25,6 +25,13 @@ a new signer arm, hence new addresses).
 | `client/` | JS: vault actions and approvals (`vault.mjs`), gate encoders, budget notes, MPC payloads, vault wallets, `sign.mjs`, 1Click routes, Satellite reads, live scripts |
 | `scripts/vectors/` | Ethereum reference vectors (pyrlp / eth-utils, cross-checked with viem) |
 
+
+**Hidden by default.** Every vault is a shielded vault: owners, threshold, guardians and approvals
+stay inside proofs; a hub deployed without a public vault class refuses `create_vault`
+(`PUBLIC_VAULTS_DISABLED`). The public `EuthynaVault` remains for tests and legacy only. Roles are
+registered by shielded vaults (`RegisterRole`), their rules hidden behind a commitment. Protocols a
+role can use: `docs/PROTOCOLS.md`.
+
 ## Tests
 
 | Suite | Command | Toolchain | Result |
@@ -81,6 +88,10 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   `final_above` = 1 USD transferred 1 test USDC; the entry was published with `final_l1`, the hub
   emitted `SignRequestedFinal` (`0x6af8dd58…2be6`), the relayer waited for L1 acceptance and the
   locked NEAR arm signed at `AcceptedOnL1`, 33 minutes after publication.
+- Shielded-vault service, live (`client/scripts/shielded_service_live.mjs`, `relayer/shielded_service.mjs`):
+  three Ethereum owners, threshold 2; the service took the proposal, checked two owners' approvals,
+  proved, published (`0x7e4485f0…aefd`) with the next state sealed for the owners, had the arm sign
+  and broadcast: Base Sepolia transfer mined (`0xdc254d1d…dedc`).
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 

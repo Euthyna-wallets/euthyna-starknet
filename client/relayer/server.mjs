@@ -13,6 +13,11 @@
 //   GET  /v1/requests/<key>                                        -> result once signed
 //   GET  /v1/wallets/<path>[/<domain>]                             -> { address, publicKey, path, domain }
 //   GET  /v1/digest/<vault>/propose/<actionHash> | /approve/<id>   -> digest the owner signs
+// Shielded vaults (the default: owners, threshold and approvals stay in the proof):
+//   POST /v1/shielded/vaults     { state, recipients }                 -> create (sealed first state)
+//   POST /v1/shielded/proposals  { state, action, recipients, foreign? } -> { id, digest, threshold }
+//   POST /v1/shielded/proposals/<id>/approvals { signer, signature }  -> executes at the threshold
+//   GET  /v1/shielded/proposals/<id>[/result]                           -> status / signed transaction
 // `foreign`: { evmTx: {chainId, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas} }
 //            or { solanaMessage: "<hex>" }.
 import http from "node:http";
@@ -38,7 +43,14 @@ const readBody = (req) =>
 const parseForeign = (f) => (!f ? undefined : f.evmTx ? { evmTx: parseEvmTx(f.evmTx) } : { solanaMessage: Buffer.from(String(f.solanaMessage).replace(/^0x/, ""), "hex") });
 const parseSigner = (s) => (s ? v.owner(s.kind, s.id) : undefined);
 
-export function createServer({ relayer, adapters }) {
+const parseState = (s) => JSON.parse(JSON.stringify(s), (_, x) => (typeof x === "string" && /^(0x[0-9a-f]+|[0-9]+)$/i.test(x) && x.length > 0 ? BigInt(x) : x));
+const parseShieldedAction = (a) => {
+  const out = parseState(a);
+  if (out.SignForeign) out.SignForeign.payload = String(a.SignForeign.payload).replace(/^0x/, "");
+  return out;
+};
+
+export function createServer({ relayer, adapters, shielded }) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://relayer");
@@ -55,6 +67,16 @@ export function createServer({ relayer, adapters }) {
         if (url.pathname === "/v1/execute") {
           return json(res, 200, await relayer.execute({ vault, id: big(body.id), action: parseAction(body.action), foreign: parseForeign(body.foreign) }));
         }
+        // Shielded vaults (hidden by default).
+        if (url.pathname === "/v1/shielded/vaults" && shielded) {
+          return json(res, 200, await shielded.create({ state: parseState(body.state), recipients: body.recipients.map((r) => Buffer.from(r.replace(/^0x/, ""), "hex")) }));
+        }
+        if (url.pathname === "/v1/shielded/proposals" && shielded) {
+          return json(res, 200, await shielded.propose({ state: parseState(body.state), action: parseShieldedAction(body.action), recipients: body.recipients.map((r) => Buffer.from(r.replace(/^0x/, ""), "hex")), foreign: parseForeign(body.foreign) }));
+        }
+        if (parts[1] === "shielded" && parts[2] === "proposals" && parts[4] === "approvals" && shielded) {
+          return json(res, 200, await shielded.approve(parts[3], { signer: body.signer, signature: body.signature }));
+        }
         if (url.pathname === "/v1/expect") {
           return json(res, 200, relayer.expect({ path: big(body.path), domain: big(body.domain ?? 0), foreign: parseForeign(body.foreign) }));
         }
@@ -62,6 +84,9 @@ export function createServer({ relayer, adapters }) {
       if (req.method === "GET" && parts[1] === "requests") {
         const result = relayer.done.get(parts[2]);
         return json(res, result ? 200 : 404, result ?? { status: relayer.pending.has(parts[2]) ? "pending" : "unknown" });
+      }
+      if (req.method === "GET" && parts[1] === "shielded" && parts[2] === "proposals" && shielded) {
+        return json(res, 200, parts[4] === "result" ? shielded.result(parts[3]) : shielded.get(parts[3]));
       }
       if (req.method === "GET" && parts[1] === "wallets") return json(res, 200, await adapters.near.wallet(big(parts[2]), big(parts[3] ?? 0)));
       if (req.method === "GET" && parts[1] === "digest") {
