@@ -50,7 +50,7 @@ export class ShieldedService {
         if (p.status === "proving") p.status = "failed";
         this.proposals.set(p.id, p);
         // Published signature requests still waiting for NEAR: the watcher picks them up again.
-        if (p.status === "published" && p.action.SignForeign && this.relayer && p.foreign) this.watch(p);
+        if (p.status === "published" && p.action.SignForeign && this.relayer && p.foreign && !p.result) this.watch(p);
       }
       this.log(`${this.proposals.size} proposal(s) loaded`);
     }
@@ -95,10 +95,10 @@ export class ShieldedService {
   get(id) {
     const p = this.proposals.get(String(id));
     if (!p) throw new Error("unknown proposal");
-    const { state, recipients, ...visible } = p;
+    const { state, recipients, result, ...visible } = p;
     void state;
     void recipients;
-    return visible;
+    return { ...visible, ...(result?.broadcast ? { broadcast: result.broadcast } : {}) };
   }
 
   /** Proposals of the vault whose current state commits to `commitment` (or all). */
@@ -174,6 +174,25 @@ export class ShieldedService {
   /** The signed transaction of an executed SignForeign proposal (once the NEAR arm signed). */
   result(id) {
     const p = this.proposals.get(String(id));
+    if (p?.result) return p.result;
     return p?.requestKey ? this.relayer.done.get(p.requestKey) ?? { status: "signing" } : { status: p?.status ?? "unknown" };
+  }
+
+  /** Keeps the signed transactions with their proposals (called after each relayer poll). */
+  collect() {
+    let changed = false;
+    for (const p of this.proposals.values()) {
+      const done = p.requestKey && !p.result && this.relayer?.done.get(p.requestKey);
+      if (done) {
+        p.result = done;
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+  }
+
+  /** Proposals of one vault (its id), whatever its state since. */
+  listVault(vaultId) {
+    return [...this.proposals.values()].filter((p) => sh.vaultId(p.state.idSeed) === BigInt(vaultId)).map((p) => this.get(p.id));
   }
 }

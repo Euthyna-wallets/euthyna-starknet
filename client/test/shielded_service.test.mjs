@@ -105,4 +105,7 @@ test("proposals survive a restart; a failed one runs again on retry", async () =
   again.execute = (x) => { service.current = again.proposals.get(String(x)); return orig(x); };
   assert.equal((await again.retry(id)).status, "published");
   assert.equal(decodeStore(encodeStore({ a: 1n, b: new Uint8Array([1, 2]) })).a, 1n);
+  // Listed by vault, whatever its state since.
+  assert.equal(again.listVault(sh.vaultId(state.idSeed)).length, 1);
+  assert.equal(again.listVault(123n).length, 0);
 });

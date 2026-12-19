@@ -97,7 +97,8 @@ export function createServer({ relayer, adapters, shielded }) {
         return json(res, result ? 200 : 404, result ?? { status: relayer.pending.has(parts[2]) ? "pending" : "unknown" });
       }
       if (req.method === "GET" && url.pathname === "/v1/shielded/proposals" && shielded) {
-        return json(res, 200, { data: shielded.list(url.searchParams.get("commitment") ?? undefined) });
+        const vault = url.searchParams.get("vault");
+        return json(res, 200, { data: vault ? shielded.listVault(vault) : shielded.list(url.searchParams.get("commitment") ?? undefined) });
       }
       if (req.method === "GET" && parts[1] === "shielded" && parts[2] === "proposals" && shielded) {
         return json(res, 200, parts[4] === "result" ? shielded.result(parts[3]) : shielded.get(parts[3]));
@@ -129,6 +130,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const loop = async () => {
     try {
       await relayer.poll();
+      shielded?.collect();
     } catch (e) {
       console.log("poll:", e.message);
     }
