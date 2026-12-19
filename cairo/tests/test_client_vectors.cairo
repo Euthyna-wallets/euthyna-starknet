@@ -255,7 +255,13 @@ fn root_of(leaves: Span<felt252>) -> felt252 {
 fn test_js_wallets_and_role_tree_match_cairo() {
     assert_eq!(
         wallet_path(0x1234, 'evm/ops', 0, 8453),
-        0x7c9ca654b7269ce845d0c9e9a4e4529fb3afe3b2b6baf599a520a20a9cdea08,
+        0x22990eb12b62af32f12f11acc77450ea1bd05eb982d82d0ed3e6109b85dcb42,
+    );
+    // One address on every EVM chain; Bitcoin keeps its own.
+    assert_eq!(wallet_path(0x1234, 'evm/ops', 0, 1), wallet_path(0x1234, 'evm/ops', 0, 8453));
+    assert_eq!(
+        wallet_path(0x1234, 'evm/ops', 0, 'bitcoin'),
+        0x46609acdd15f59ff9176dafeeb067b24f3053a7d672617c273537db9c4a57e,
     );
     assert_eq!(
         poseidon_hash_span(array!['EUTHYNA_WALLET_SECRET_V1', 0x5eed, 'bitcoin', 2].span()),

@@ -66,7 +66,8 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 - [x] A request names its chain (`SignForeign(secret, curve, chain, payload)`, `publish(agent,
       chain, ...)`, batch entries carry the chain); the wallet depends on curve and chain (phase 1
       bound paths in storage; phase 2 puts curve and chain inside the path hash).
-- [x] A role has one wallet per chain; its budget stays shared across chains.
+- [x] A role has one address on every EVM chain (its own wallet on Bitcoin / Solana); its budget
+      stays shared across chains.
 - [x] Client: random wallet secrets per chain (`walletSecret(seed, chain, index)`), never labels;
       `vaultWallet` returns one wallet on one curve; a request without chain is refused.
 - [ ] NEAR vault (Euthyna repo): new vaults get a Bitcoin key of their own.

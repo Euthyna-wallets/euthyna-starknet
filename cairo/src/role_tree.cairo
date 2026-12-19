@@ -7,15 +7,23 @@
 //! the leaf, its index or its vault.
 //!
 //! A wallet is `wallet_path(vault, wallet secret, curve, chain)`: the NEAR signer derives the key
-//! from `euthyna/<path>` alone. The vault is inside the hash, so a path names no vault, two chains
-//! never share a path, and another vault cannot reach this vault's wallets (its leaves carry its
-//! own address).
+//! from `euthyna/<path>` alone. The vault is inside the hash, so a path names no vault, and another
+//! vault cannot reach this vault's wallets (its leaves carry its own address).
+//!
+//! One address on every EVM chain: on secp256k1, an EVM chain id (below 2^53) counts as the chain
+//! `'evm'`, so the same wallet secret gives the same address on Ethereum, Base, Arbitrum,
+//! Hyperliquid... (EVM signatures carry their chain id: a transaction signed for one chain cannot
+//! be replayed on another). Other secp256k1 chains are named with at least 7 bytes (`'bitcoin'`,
+//! `'bitcoin-testnet'`), above 2^53, and keep their own wallet; Solana is on ed25519.
 use core::poseidon::poseidon_hash_span;
 
 pub const ROLE_TREE_DEPTH: u32 = 20;
 pub const LEAF_TAG: felt252 = 'EUTHYNA_ROLE_LEAF_V1';
 pub const INNER_TAG: felt252 = 'EUTHYNA_ROLE_INNER_V1';
 pub const WALLET_TAG: felt252 = 'EUTHYNA_WALLET_V1';
+/// The chain of every EVM wallet.
+pub const EVM_WALLETS: felt252 = 'evm';
+const EVM_CHAIN_ID_BOUND: u256 = 0x20000000000000; // 2^53
 
 pub mod errors {
     pub const BAD_PROOF_PATH: felt252 = 'BAD_PROOF_PATH';
@@ -25,7 +33,18 @@ pub mod errors {
 /// The wallet of `vault` named `wallet_secret`, on one curve and one chain. `vault`: a vault
 /// contract's address, or a shielded vault's id (`shielded_vaults::vault_id`, a hash).
 pub fn wallet_path(vault: felt252, wallet_secret: felt252, domain: u64, chain: felt252) -> felt252 {
-    poseidon_hash_span(array![WALLET_TAG, vault, wallet_secret, domain.into(), chain].span())
+    poseidon_hash_span(
+        array![WALLET_TAG, vault, wallet_secret, domain.into(), wallet_chain(domain, chain)].span(),
+    )
+}
+
+/// The chain a wallet lives on: `'evm'` for every EVM chain id, the chain itself otherwise.
+pub fn wallet_chain(domain: u64, chain: felt252) -> felt252 {
+    if domain == 0 && chain.into() < EVM_CHAIN_ID_BOUND {
+        EVM_WALLETS
+    } else {
+        chain
+    }
 }
 
 /// What a vault inserts: everything about the role but the vault, hashed.

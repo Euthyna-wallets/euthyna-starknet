@@ -24,7 +24,7 @@ import { ShieldedService } from "../relayer/shielded_service.mjs";
 import { loadRoleTree, roleLeavesIn } from "../roles.mjs";
 
 const DIR = path.join(os.homedir(), ".starknet-credentials");
-const { v5 } = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-euthyna.json"), "utf8"));
+const v5 = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-euthyna.json"), "utf8"))[process.env.STATE_KEY ?? "v6"];
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia/rpc/v0_10";
 const provider = new RpcProvider({ nodeUrl: RPC });
 const key = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-deployer.json"), "utf8"));

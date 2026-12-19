@@ -104,6 +104,11 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   was refused by the proof (`PARAMETER_NOT_ALLOWED`); the allowed one (recipient = the role's own
   wallet on Arbitrum Sepolia) was proved (24 s), signed by NEAR, mined on Base Sepolia and filled on
   Arbitrum Sepolia into that wallet. Proofs run with 4 threads here (memory: up to ~26 GB with 16).
+- **One address on every EVM chain** (2026-12-19): hub v6 `0x0560aa4f…aef9`, shielded vaults
+  `0x0640b923…b052`, gate `0x066b7b73…4db5`, NEAR arm `signer-v8.euthyna-sn-377231.testnet`.
+  `bridge_live.mjs`: the role's wallet is the same address on Base Sepolia and Arbitrum Sepolia
+  (`0xacf8…834b`); the bridge to another address is refused by the proof, the allowed one is
+  proved, signed and mined.
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 

@@ -128,7 +128,7 @@ test("passkey assertion: id, layout and P-256 signature (Cairo checks the same v
 });
 
 test("wallets, role leaves and the role tree match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
-  assert.equal(v.walletPath({ vault: 0x1234n, walletSecret: s("evm/ops"), domain: 0n, chain: 8453 }), 0x7c9ca654b7269ce845d0c9e9a4e4529fb3afe3b2b6baf599a520a20a9cdea08n);
+  assert.equal(v.walletPath({ vault: 0x1234n, walletSecret: s("evm/ops"), domain: 0n, chain: 8453 }), 0x22990eb12b62af32f12f11acc77450ea1bd05eb982d82d0ed3e6109b85dcb42n);
   assert.equal(v.walletSecret({ seed: 0x5eedn, chain: "bitcoin", index: 2 }), 0x4234223623382fb3b5e1ee1e6d7332d6e1edae2d9122c0eff4c92139bedb0e1n);
   const inner = g.roleInner({ publicKey: 0x11n, policyCommitment: 0x22n, walletSecret: 0x33n, roleSecret: 0x44n, epoch: 1n });
   assert.equal(inner, 0x6828e9ef2680f78f0ea369e6507e525332e97f7719efa2538804abc66cd1d18n);
@@ -142,10 +142,16 @@ test("wallets, role leaves and the role tree match Cairo (cairo/tests/test_clien
   assert.equal(g.RoleTree.fromEvents([{ index: 0, leaf: 0xaan }, { index: 1, leaf: 0xbbn }, { index: 2, leaf: 0xccn }, { index: 1, leaf: 0n }]).root, tree.root);
 });
 
-test("wallets: one path per wallet, curve and chain; nothing readable in it", () => {
+test("wallets: one address on every EVM chain, one wallet per other chain and curve; nothing readable", () => {
   const seed = v.randomWalletSeed();
   const vault = 0x1234n;
-  const paths = ["bitcoin", "solana", 8453, 42161].flatMap((chain) =>
+  // EVM: the same secret and the same path (so the same address) on every chain id.
+  const evm = [1, 8453, 42161, "0x2105", 999n].map((chain) => v.walletPath({ vault, walletSecret: v.walletSecret({ seed, chain }), chain }));
+  assert.equal(new Set(evm).size, 1);
+  assert.equal(v.walletChain(8453), BigInt(s("evm")));
+  assert.equal(v.walletChain("bitcoin"), BigInt(s("bitcoin")));
+  assert.throws(() => v.walletChain("tron", 0n), /at least 7 bytes/);
+  const paths = ["bitcoin", "solana", 8453].flatMap((chain) =>
     [0, 1].map((index) => v.walletPath({ vault, walletSecret: v.walletSecret({ seed, chain, index }), chain })),
   );
   assert.equal(new Set(paths).size, paths.length);
@@ -155,6 +161,7 @@ test("wallets: one path per wallet, curve and chain; nothing readable in it", ()
   assert.notEqual(base, v.walletPath({ vault, walletSecret: secret, domain: 0n, chain: "bitcoin" }));
   assert.notEqual(base, v.walletPath({ vault, walletSecret: secret, domain: 1n, chain: 8453 }));
   assert.notEqual(base, v.walletPath({ vault: 0x9999n, walletSecret: secret, domain: 0n, chain: 8453 }));
+  assert.equal(base, v.walletPath({ vault, walletSecret: secret, domain: 0n, chain: 42161 }));
   assert.equal(v.derivationPath(0xabn), `euthyna/${"0".repeat(62)}ab`);
   // Chains: EVM ids as numbers, the others as short strings; a request without chain is refused.
   assert.equal(v.chainTag(8453), 8453n);
