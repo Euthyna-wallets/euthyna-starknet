@@ -6,7 +6,7 @@ PRIVATE_IP=$1
 RPC_URL=${RPC_URL:-https://api.zan.top/public/starknet-sepolia/rpc/v0_10}
 CHAIN_ID=${CHAIN_ID:-SN_SEPOLIA}
 SEQUENCER_REF=${SEQUENCER_REF:-91dd392c5}   # APOLLO-0.14.4-RC.13 + cairo 2.22.0-rc.0: the build tested with Euthyna
-command -v docker >/dev/null || { apt-get update -q && apt-get install -yq docker.io git; }
+command -v docker >/dev/null || { apt-get update -q && apt-get install -yq docker.io docker-buildx git; }
 if ! docker image inspect euthyna-tx-prover:current >/dev/null 2>&1; then
   [ -d /opt/sequencer ] || git clone -q https://github.com/starkware-libs/sequencer /opt/sequencer
   cd /opt/sequencer && git fetch -q && git checkout -q "$SEQUENCER_REF"
