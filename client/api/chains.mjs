@@ -13,7 +13,7 @@ const META = {
 
 const TESTNET_TOKENS = {
   11155111: { USDC: { address: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238", decimals: 6, stable: true }, WETH: { address: "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14", decimals: 18 } },
-  84532: { USDC: { address: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", decimals: 6, stable: true }, WETH: { address: "0x4200000000000000000000000000000000000006", decimals: 18 } },
+  84532: { EURC: { address: "0x623ef90571256F905B2Fde947dC33098BdD8F4d8", decimals: 6, euro: true }, USDC: { address: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", decimals: 6, stable: true }, WETH: { address: "0x4200000000000000000000000000000000000006", decimals: 18 } },
   421614: { USDC: { address: "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d", decimals: 6, stable: true }, WETH: { address: "0x980B62Da83eFf3D4576C647993b0c1D7faf17c73", decimals: 18 } },
 };
 

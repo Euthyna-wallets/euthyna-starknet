@@ -222,7 +222,7 @@ function memberApi(c) {
       const end = Date.now() + timeoutMs;
       for (;;) {
         const r = await api.get(id);
-        if (["executed", "signed", "refused", "failed"].includes(r.status)) return r;
+        if (["executed", "signed", "refused", "rejected", "failed"].includes(r.status)) return r;
         if (Date.now() > end) throw new Error(`request ${id} still ${r.status}`);
         await sleep(everyMs);
       }

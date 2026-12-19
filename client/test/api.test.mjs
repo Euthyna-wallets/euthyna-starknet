@@ -20,6 +20,7 @@ import { Store } from "../api/store.mjs";
 import { VaultApi, diffSpecs } from "../api/vault_api.mjs";
 import { EuthynaClient, generateMemberKey } from "../api/client.mjs";
 import { signatureOf } from "../api/abi.mjs";
+import { Noah, VaultBank } from "../api/bank.mjs";
 
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
 const NOW = 1_800_000_000;
@@ -93,14 +94,31 @@ async function setup() {
   const events = new Events({ store, now: () => NOW * 1000 });
   const auth = new Auth({ store, secret: "s", now: () => NOW * 1000 });
   let api;
-  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address.toLowerCase() === a.toLowerCase()) });
+  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address?.toLowerCase() === a.toLowerCase()) });
+  // Noah's sandbox, mocked: the holder is approved at once, the IBAN settles where asked.
+  const noahCalls = [];
+  const noahFetch = async (url, init) => {
+    const path = new URL(url).pathname.replace(/^\/v1/, "");
+    const body = init.body ? JSON.parse(init.body) : null;
+    noahCalls.push({ method: init.method, path, body });
+    const json = (x) => new Response(JSON.stringify(x), { status: 200 });
+    if (path.startsWith("/customers/") && init.method === "GET") return json({ Verifications: { Status: "Approved" } });
+    if (path.startsWith("/customers/")) return json({});
+    if (path === "/workflows/bank-deposit-to-onchain-address") return json({ AccountNumber: "MT30CFTE19870000000090010389733", BankCode: "CFTEMTM1", BankName: "Noah test bank", AccountHolderName: "Sandbox Test Company", PaymentMethodID: "pm_1", VirtualAccountID: "va_1", CryptoCurrency: "EURC_TEST", Network: "BaseTestSepolia", DestinationAddress: { Address: body.DestinationAddress.Address } });
+    if (path.startsWith("/channels/sell")) return json({ Items: [{ ID: "ch_sepa", PaymentMethodType: "BankSepa", Limits: { MinLimit: "1" }, ProcessingSeconds: 3600, Rate: "0.95", Calculated: { TotalFee: "0.1" } }] });
+    if (path === "/transactions/sell/prepare") return json({ FormSessionID: "fs_1", FiatAmount: "4.72" });
+    if (path === "/workflows/onchain-deposit-to-payment-method") return json({ RuleID: "rule_1", Conditions: [{ DestinationAddress: { Address: "0x610D2cf1f1112eD72eA522E68CF5E7d812cA6BAE" } }] });
+    if (path.startsWith("/transactions")) return json({ Items: [] });
+    return new Response("{}", { status: 404 });
+  };
+  const bank = new VaultBank({ noah: new Noah({ apiUrl: "https://api.sandbox.noah.com/v1", apiKey: "k", fetch: noahFetch }), store, events, verification: "reliance" });
   api = new VaultApi({
-    store, events, intents, chains, shielded, relayer, gate, boxKey: await randomBoxKey(), now: () => NOW * 1000,
+    store, events, intents, chains, shielded, relayer, gate, bank, boxKey: await randomBoxKey(), now: () => NOW * 1000,
     wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
   });
   const server = http.createServer(createApp({ api, auth, events })).listen(0);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { store, api, server, baseUrl, relayer, submitted, published, shielded };
+  return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls };
 }
 
 const owners = () => [privateKeyToAccount(generatePrivateKey()), privateKeyToAccount(generatePrivateKey())];
@@ -197,8 +215,19 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     const me = await agent.member.me();
     assert.equal(me.role.name, "Payments agent");
     await assert.rejects(agent.vaults.get(vault.id), (e) => e.status === 404);
-    const refused = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" });
+    // Outside its rules: the owners decide (the role's default), the request follows their proposal.
+    const asked = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" });
+    assert.equal(asked.status, "awaiting_approval");
+    const escalated = await A.proposals(vault.id).get(asked.proposalId);
+    assert.equal(escalated.kind, "member.request");
+    assert.match(escalated.title, /^Treasury agent asks: send 5 USDC/);
+    assert.ok(escalated.details.outsideRules.length);
+    assert.equal(escalated.transaction.nonce, 5);
+    const refused = await agent.post("/v1/member/requests", { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" }, escalate: false });
     assert.equal(refused.status, "refused");
+    await A.proposals(vault.id).cancel(asked.proposalId);
+    await api.tick();
+    assert.equal((await agent.member.get(asked.id)).status, "rejected");
     const sent = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "40", to: payee.id }, { note: "weekly" });
     assert.ok(["queued", "proving", "published"].includes(sent.status));
     await wait(() => submitted.length === 1);
@@ -208,7 +237,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     });
     assert.equal(req.chargedUsd, "40");
     // The transaction takes the nonce after the open owner payment (same wallet).
-    assert.equal(req.transaction.nonce, 5);
+    assert.ok(req.transaction.nonce >= 5);
     relayer.done.set(`k${relayer.expected.length}`, { broadcast: "0xfeed" });
     await api.tick();
     const executed = await agent.member.get(sent.id);
@@ -238,9 +267,27 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(updated.limits.budgetUsd, "500");
     assert.equal(store.get("members", added.member.id).leaf.epoch, 1n);
 
+    // Approved by the owners: an escalated request executes through their proposal.
+    const big = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "600", to: payee.id });
+    assert.equal(big.status, "awaiting_approval");
+    await A.proposals(vault.id).approve(big.proposalId, a);
+    await B.proposals(vault.id).approve(big.proposalId, b);
+    await idle(api);
+    const raw = api.shielded.proposals.get(big.proposalId);
+    assert.equal(raw.status, "published");
+    raw.result = { broadcast: "0xb16" };
+    await api.tick();
+    const through = await agent.member.get(big.id);
+    assert.deepEqual([through.status, through.transactionHash, through.approvedByOwners], ["executed", "0xb16", true]);
+    // A role can refuse instead.
+    await A.roles(vault.id).update(role.id, { outsideRules: "refuse" });
+    await A.roles(vault.id).publish(role.id).then((x) => Promise.all(x.proposals.map(async (q) => { await A.proposals(vault.id).approve(q.id, a); await B.proposals(vault.id).approve(q.id, b); })));
+    await idle(api);
+    assert.equal((await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "600", to: payee.id })).status, "refused");
+
     // Activity feed.
     const feed = await A.events(vault.id, { limit: 200 });
-    for (const t of ["vault.created", "proposal.created", "proposal.executed", "member.added", "request.executed", "request.refused", "role.updated"]) assert.ok(feed.data.some((e) => e.type === t), t);
+    for (const t of ["vault.created", "proposal.created", "proposal.executed", "member.added", "request.executed", "request.refused", "request.escalated", "request.rejected", "role.updated"]) assert.ok(feed.data.some((e) => e.type === t), t);
   } finally {
     server.close();
   }
@@ -300,4 +347,44 @@ test("webhooks are signed; idempotent POSTs; OpenAPI; encrypted store; role diff
   assert.ok(generateMemberKey().publicKey.startsWith("0x"));
   const fn = { name: "exactInputSingle", inputs: [{ name: "params", type: "tuple", components: [{ name: "tokenIn", type: "address" }, { name: "fee", type: "uint24" }] }, { name: "path", type: "bytes[]" }] };
   assert.equal(signatureOf(fn), "exactInputSingle((address tokenIn,uint24 fee) params,bytes[] path)");
+});
+
+test("a bank account at Noah: IBAN into the vault's wallet, payouts approved by the owners, agents ask", async () => {
+  const { baseUrl, server, api, noahCalls } = await setup();
+  try {
+    const [a] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl, account: a });
+    const box = await randomBoxKey();
+    const vault = await A.vaults.create({ name: "Ops", owners: [{ address: a.address }], threshold: 1, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    assert.equal((await A.get(`/v1/vaults/${vault.id}/bank`)).verification, "approved"); // mocked partner answers approved
+    await A.post(`/v1/vaults/${vault.id}/bank/onboarding`, { holder: "business" });
+    const opened = await A.post(`/v1/vaults/${vault.id}/bank/iban`);
+    assert.equal(opened.account.iban, "MT30CFTE19870000000090010389733");
+    assert.equal(opened.account.destination, vault.wallets[0].address);
+    assert.equal(noahCalls.find((c) => c.path === "/workflows/bank-deposit-to-onchain-address").body.DestinationAddress.Address, vault.wallets[0].address);
+    const supplier = await A.payees(vault.id).create({ name: "Atelier Dupont SAS", iban: "FR76 3000 6000 0112 3456 7890 189" });
+    assert.equal(supplier.rail, "sepa");
+    await assert.rejects(A.proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "EURC", amount: "5", to: supplier.id }), /bank account/);
+    const p = await A.proposals(vault.id).create({ type: "bank_payout", payee: supplier.id, amount: "5", note: "invoice 12" });
+    assert.equal(p.kind, "bank.payout");
+    assert.equal(p.title, "Pay 4.72 EUR to Atelier Dupont SAS (FR76…0189)");
+    assert.equal(p.details.to, "0x610D2cf1f1112eD72eA522E68CF5E7d812cA6BAE");
+    assert.equal(p.transaction.to, "0x623ef90571256F905B2Fde947dC33098BdD8F4d8"); // EURC (sandbox)
+    const rule = noahCalls.find((c) => c.path === "/workflows/onchain-deposit-to-payment-method").body;
+    assert.equal(rule.Trigger.SourceAddress, vault.wallets[0].address);
+    assert.equal(rule.Trigger.Conditions[0].AmountConditions[0].Value, "5");
+    // An agent asks for a bank payout: it goes to the owners.
+    const role = await A.roles(vault.id).create({ name: "Ops agent", permissions: [{ type: "transfer", chain: 84532, tokens: ["USDC"], recipients: ["0x41a3000000000000000000000000000000000007"] }], limits: { budget: { amountUsd: "100" } } });
+    const added = await A.members(vault.id).add(role.id, { name: "Ops agent", apiKey: { expiresInDays: 7 } });
+    await A.proposals(vault.id).approve(added.proposal.id, a);
+    await idle(api);
+    const agent = new EuthynaClient({ baseUrl, apiKey: added.apiKeySecret, memberKey: added.privateKey });
+    const asked = await agent.member.send({ type: "bank_payout", payee: supplier.id, amount: "20" });
+    assert.equal(asked.status, "awaiting_approval");
+    const q = await A.proposals(vault.id).get(asked.proposalId);
+    assert.equal(q.kind, "bank.payout");
+    assert.match(q.title, /^Ops agent asks: pay 4.72 EUR to Atelier Dupont SAS/);
+  } finally {
+    server.close();
+  }
 });

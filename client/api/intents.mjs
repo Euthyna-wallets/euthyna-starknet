@@ -55,6 +55,7 @@ export class Intents {
     if (typeof to === "string" && to.startsWith("pay_")) {
       const p = this.payees(vaultId, to);
       if (!p) throw bad(`payee ${to} not found`);
+      if (!p.address) throw bad(`payee ${to} is a bank account: use { "type": "bank_payout", "payee": "${to}", "amount": "…" }`);
       return { address: p.address, payee: { id: p.id, name: p.name } };
     }
     const address = addr(to, "to");
