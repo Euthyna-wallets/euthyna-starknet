@@ -17,9 +17,11 @@
 //   POST /v1/shielded/vaults     { state, recipients }                 -> create (sealed first state)
 //   POST /v1/shielded/proposals  { state, action, recipients, foreign? } -> { id, digest, threshold }
 //   POST /v1/shielded/proposals/<id>/approvals { signer, signature }  -> executes at the threshold
+//   POST /v1/shielded/proposals/<id>/retry                              -> runs a failed proposal again
 //   GET  /v1/shielded/proposals/<id>[/result]                           -> status / signed transaction
 // `foreign`: { evmTx: {chainId, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas} }
 //            or { solanaMessage: "<hex>" }.
+import fs from "node:fs";
 import http from "node:http";
 import { Relayer, parseAction, parseEvmTx } from "./core.mjs";
 import { makeAdapters } from "./adapters.mjs";
@@ -80,6 +82,9 @@ export function createServer({ relayer, adapters, shielded }) {
         if (url.pathname === "/v1/shielded/proposals" && shielded) {
           return json(res, 200, await shielded.propose({ state: parseState(body.state), action: parseShieldedAction(body.action), recipients: body.recipients.map((r) => Buffer.from(r.replace(/^0x/, ""), "hex")), foreign: parseForeign(body.foreign) }));
         }
+        if (parts[1] === "shielded" && parts[2] === "proposals" && parts[4] === "retry" && shielded) {
+          return json(res, 200, await shielded.retry(parts[3]));
+        }
         if (parts[1] === "shielded" && parts[2] === "proposals" && parts[4] === "approvals" && shielded) {
           return json(res, 200, await shielded.approve(parts[3], { signer: body.signer, signature: body.signature }));
         }
@@ -92,7 +97,8 @@ export function createServer({ relayer, adapters, shielded }) {
         return json(res, result ? 200 : 404, result ?? { status: relayer.pending.has(parts[2]) ? "pending" : "unknown" });
       }
       if (req.method === "GET" && url.pathname === "/v1/shielded/proposals" && shielded) {
-        return json(res, 200, { data: shielded.list(url.searchParams.get("commitment") ?? undefined) });
+        const vault = url.searchParams.get("vault");
+        return json(res, 200, { data: vault ? shielded.listVault(vault) : shielded.list(url.searchParams.get("commitment") ?? undefined) });
       }
       if (req.method === "GET" && parts[1] === "shielded" && parts[2] === "proposals" && shielded) {
         return json(res, 200, parts[4] === "result" ? shielded.result(parts[3]) : shielded.get(parts[3]));
@@ -115,12 +121,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const relayer = new Relayer({ ...adapters, hub: process.env.HUB, log: (m) => console.log(new Date().toISOString(), m) });
   const port = Number(process.env.PORT ?? 8787);
   // SHIELDED_VAULTS=0x...: serve the shielded-vault API too (prover on PROVER_URL).
-  const shielded = process.env.SHIELDED_VAULTS ? new ShieldedService({ starknet: adapters.shielded, prover: adapters.prover, relayer, contract: process.env.SHIELDED_VAULTS, log: (m) => console.log(new Date().toISOString(), m) }) : undefined;
+  // SHIELDED_STORE=path: the proposals survive a restart (they hold vault states: mode 0600).
+  const file = process.env.SHIELDED_STORE;
+  const store = file && { load: () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null), save: (text) => fs.writeFileSync(file, text, { mode: 0o600 }) };
+  const shielded = process.env.SHIELDED_VAULTS ? new ShieldedService({ starknet: adapters.shielded, prover: adapters.prover, relayer, contract: process.env.SHIELDED_VAULTS, store, log: (m) => console.log(new Date().toISOString(), m) }) : undefined;
   createServer({ relayer, adapters, shielded }).listen(port, () => console.log(`relayer on :${port}`));
   const every = Number(process.env.POLL_MS ?? 5000);
   const loop = async () => {
     try {
       await relayer.poll();
+      shielded?.collect();
     } catch (e) {
       console.log("poll:", e.message);
     }

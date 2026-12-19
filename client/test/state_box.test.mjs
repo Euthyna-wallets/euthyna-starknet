@@ -23,7 +23,11 @@ test("owners and guardians open the sealed state; others do not; size is fixed",
   for (const k of [alice, bob, guardian]) {
     const opened = await box.openState({ blob, boxKey: k });
     assert.equal(sh.stateCommitment(opened.state), sh.stateCommitment(first));
-    assert.deepEqual(opened.extra, extra);
+    const { boxKeys, ...rest } = opened.extra;
+    assert.deepEqual(rest, extra);
+    // Whoever opens it knows whom to seal the next state for.
+    assert.deepEqual(box.recipientsOf(opened.extra).map((x) => [...x]), [alice, bob, guardian].map((x) => [...x.publicKey]));
+    assert.equal(boxKeys.length, 3);
   }
   assert.equal(await box.openState({ blob, boxKey: eve }), null);
   // Fixed size whatever the number of recipients and the state's size.

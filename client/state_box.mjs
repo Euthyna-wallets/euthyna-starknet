@@ -74,10 +74,20 @@ export function feltsToBytes(felts) {
   return out;
 }
 
-/** Seals `{ state, extra }` for `recipients` (X25519 public keys of owners and guardians). */
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+/** The box keys a state was sealed for (`extra.boxKeys`): whoever seals the next state seals it
+ *  for the same people, so no owner loses the vault. */
+export const recipientsOf = (extra) => (extra?.boxKeys ?? []).map(unb64);
+
+/** Seals `{ state, extra }` for `recipients` (X25519 public keys of owners and guardians). The
+ *  recipients' keys travel inside (`extra.boxKeys`, see `recipientsOf`). */
 export async function sealState({ state, extra = {}, recipients, slots = SLOTS, body = BODY }) {
   if (recipients.length > slots) throw new Error(`more than ${slots} recipients`);
-  const json = enc.encode(toJson({ state, extra }));
+  const unique = [...new Map(recipients.map((r) => [b64(Uint8Array.from(r)), Uint8Array.from(r)])).values()];
+  recipients = unique;
+  const json = enc.encode(toJson({ state, extra: { ...extra, boxKeys: unique.map(b64) } }));
   if (json.length + 4 > body) throw new Error(`state too large (${json.length} bytes, ${body - 4} max)`);
   const plain = concat(new Uint8Array(new Uint32Array([json.length]).buffer), json, new Uint8Array(body - 4 - json.length));
   const contentKeyRaw = random(32);

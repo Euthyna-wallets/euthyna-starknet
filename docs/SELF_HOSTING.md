@@ -66,3 +66,22 @@ const prover = gatewayProver({ url: "https://prover.example:8443", gatewayPub: P
 const bundler = new Bundler({ prover, starknet, gate, batchSize: 16, intervalMs: 600_000, publishIdle: true });
 bundler.start();
 ```
+
+## Sizing the prover (measured 2026-12-19)
+
+- One proof of a shielded-vault action (two owners' ECDSA approvals) or of a role request peaks at
+  **15 to 19.5 GB** of memory in the `starknet_transaction_prover` process (`RAYON_NUM_THREADS=4`),
+  for 20 to 45 s. More threads: faster, a little more memory.
+- The process keeps ~11 to 13 GB after a proof and grows with the next ones (out of memory after
+  two or three on a 30 GB machine). `client/prover/restart_idle.sh` restarts the container when it
+  is idle and holds more than 4 GB: every proof starts fresh.
+- Machine: **32 GB** (one proof at a time, `MAX_CONCURRENT_REQUESTS=1`, the service and the OS
+  beside it). 24 GB works with the watchdog but has little margin. Build the image on the machine
+  (`TARGET_CPU=native`): the published images crash on some CPUs.
+
+## Keeping proposals
+
+`SHIELDED_STORE=/var/lib/euthyna/proposals.json` (mode 0600): proposals, approvals and signed
+transactions survive a restart; a proposal whose proof failed runs again with
+`POST /v1/shielded/proposals/<id>/retry` (the console shows "Try again"). The file holds vault
+states: keep it private and backed up.
