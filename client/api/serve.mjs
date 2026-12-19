@@ -7,6 +7,7 @@
 //   STORE_FILE=/var/lib/euthyna/store.json  STORE_KEY=<64 hex>  SESSION_SECRET=<random>
 //   SERVICE_BOX_SEED=<64 hex: the service's box key, a recipient of every sealed state>
 //   CORS_ORIGIN=https://app.euthyna.io  PORT=8790  SOLANA_CLUSTER=solana-devnet
+//   NOAH_API_KEY=… NOAH_API_URL=https://api.sandbox.noah.com/v1 BANK_VERIFICATION=reliance (sandbox)
 //   LEGACY_SHIELDED=1 (keep the unauthenticated /v1/shielded routes of the first console)
 //   node api/serve.mjs
 import { makeAdapters } from "../relayer/adapters.mjs";
@@ -22,6 +23,7 @@ import { Events } from "./events.mjs";
 import { Intents } from "./intents.mjs";
 import { Store } from "./store.mjs";
 import { VaultApi } from "./vault_api.mjs";
+import { Noah, VaultBank } from "./bank.mjs";
 
 const env = process.env;
 const log = (m) => console.log(new Date().toISOString(), m);
@@ -53,10 +55,12 @@ const chains = chainsFrom(env);
 const events = new Events({ store, log });
 const auth = new Auth({ store, secret: env.SESSION_SECRET });
 const boxKey = env.SERVICE_BOX_SEED ? await boxKeyFromSeed(Uint8Array.from(Buffer.from(env.SERVICE_BOX_SEED, "hex"))) : null;
+// NOAH_API_KEY (+ NOAH_API_URL; BANK_VERIFICATION=reliance in the sandbox): bank accounts.
+const bank = env.NOAH_API_KEY ? new VaultBank({ noah: new Noah({ apiUrl: env.NOAH_API_URL ?? "https://api.noah.com/v1", apiKey: env.NOAH_API_KEY }), store, events, returnUrl: env.BANK_RETURN_URL ?? "https://app.euthyna.io/private/settings/bank", verification: env.BANK_VERIFICATION ?? "hosted" }) : null;
 let api;
-const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address.toLowerCase() === a.toLowerCase()) });
+const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address?.toLowerCase() === a.toLowerCase()) });
 api = new VaultApi({
-  store, events, intents, chains, shielded, relayer, boxKey, solana: env.SOLANA_CLUSTER ?? "solana-devnet", log,
+  store, events, intents, chains, shielded, relayer, boxKey, bank, solana: env.SOLANA_CLUSTER ?? "solana-devnet", log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
   gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q) },
 });

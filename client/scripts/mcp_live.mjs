@@ -20,7 +20,7 @@ const over = await call("euthyna_check", { ...intent, value: "0.01" });
 console.log(`check 0.01 ETH: ${over.status} (${over.reason})`);
 let done = await call("euthyna_send", { ...intent, wait: true, note: "sent by an MCP agent" });
 console.log(`send: ${done.id} ${done.status}${done.hint ? ` (${done.hint})` : ""}`);
-while (!["executed", "signed", "refused", "failed"].includes(done.status)) {
+while (!["executed", "signed", "refused", "rejected", "failed"].includes(done.status)) {
   await new Promise((r) => setTimeout(r, 5000));
   done = await call("euthyna_request", { id: done.id });
 }

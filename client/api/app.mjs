@@ -85,7 +85,7 @@ export function createApp({ api, auth, events, cors = "*", version = "1.0.0" }) 
 
   // ---------- proposals
   r.add("GET", "/v1/vaults/:vault/proposals", (ctx) => page(ctx, api.listProposals(vaultFor(ctx, "read").id, { status: ctx.query.get("status") ?? undefined })), { tag: "Proposals", scope: "read", summary: "Proposals (filter: ?status=pending,approved)" });
-  r.add("POST", "/v1/vaults/:vault/proposals", async (ctx) => ({ status: 201, body: await api.proposeTransaction(vaultFor(ctx, "propose").id, ctx.body, by(ctx)) }), { tag: "Proposals", scope: "propose", summary: "Propose a payment or a contract call (the owners approve)", body: { type: "transfer", chain: 8453, asset: "USDC", amount: "2000", to: "0x… or pay_…", note: "Invoice INK-2041" } });
+  r.add("POST", "/v1/vaults/:vault/proposals", async (ctx) => ({ status: 201, body: await api.proposeTransaction(vaultFor(ctx, "propose").id, ctx.body, by(ctx)) }), { tag: "Proposals", scope: "propose", summary: "Propose a payment, a contract call or a bank payout (the owners approve)", body: { type: "transfer", chain: 8453, asset: "USDC", amount: "2000", to: "0x… or pay_…", note: "Invoice INK-2041", "or a bank payout": { type: "bank_payout", payee: "pay_… (with an IBAN)", amount: "500" } } });
   r.add("GET", "/v1/vaults/:vault/proposals/:id", (ctx) => api.proposalView(api.rawProposal(vaultFor(ctx, "read").id, ctx.params.id)), { tag: "Proposals", scope: "read", summary: "A proposal: decoded transaction, digest to sign, approvals, result" });
   r.add("POST", "/v1/vaults/:vault/proposals/:id/approvals", (ctx) => api.approve(vaultFor(ctx, "read").id, ctx.params.id, ctx.body), { tag: "Proposals", scope: "read", summary: "Add an owner's approval (personal_sign of `digest`)", body: { address: "0x… owner", signature: "0x… 65 bytes" } });
   r.add("POST", "/v1/vaults/:vault/proposals/:id/cancel", (ctx) => api.cancel(vaultFor(ctx, "propose").id, ctx.params.id, by(ctx)), { tag: "Proposals", scope: "propose", summary: "Cancel" });
@@ -115,7 +115,7 @@ export function createApp({ api, auth, events, cors = "*", version = "1.0.0" }) 
     if (ctx.body.apiKey) {
       if (!ctx.scopes.has("owner")) throw forbidden("only an owner creates API keys");
       const days = Number(ctx.body.apiKey.expiresInDays ?? 90);
-      const k = auth.createKey({ vaultId: doc.id, name: ctx.body.apiKey.name ?? ctx.body.name, scopes: ["agent"], memberId: out.member.id, expiresAt: days ? new Date(Date.now() + days * 86_400_000).toISOString() : null, createdBy: by(ctx) });
+      const k = auth.createKey({ vaultId: doc.id, name: ctx.body.apiKey.name ?? ctx.body.name, scopes: ["agent"], memberId: out.member.id, expiresAt: days ? new Date(auth.now() + days * 86_400_000).toISOString() : null, createdBy: by(ctx) });
       out.apiKey = k.key;
       out.apiKeySecret = k.secret;
       events.emit(doc.id, "api_key.created", { key: k.key.id });
@@ -151,6 +151,21 @@ export function createApp({ api, auth, events, cors = "*", version = "1.0.0" }) 
   r.add("PATCH", "/v1/vaults/:vault/payees/:id", (ctx) => api.updatePayee(vaultFor(ctx, "manage").id, ctx.params.id, ctx.body), { tag: "Payees", scope: "manage", summary: "Edit a payee" });
   r.add("DELETE", "/v1/vaults/:vault/payees/:id", (ctx) => api.deletePayee(vaultFor(ctx, "manage").id, ctx.params.id), { tag: "Payees", scope: "manage", summary: "Delete a payee" });
 
+  // ---------- bank account (Noah): euros in as EURC in the vault's wallet, payouts approved by the owners
+  const bank = () => {
+    if (!api.bank) throw notFound("bank partner");
+    return api.bank;
+  };
+  r.add("GET", "/v1/vaults/:vault/bank", async (ctx) => (api.bank ? bank().view(vaultFor(ctx, "read")) : { configured: false }), { tag: "Bank", scope: "read", summary: "The bank account: holder verification, IBAN, transfers" });
+  r.add("POST", "/v1/vaults/:vault/bank/onboarding", (ctx) => bank().onboard(vaultFor(ctx, "owner"), ctx.body), { tag: "Bank", scope: "owner", summary: "Start the holder's verification at Noah (hosted page; sandbox: verified at once)", body: { holder: "business", companyName: "Acme SAS", country: "FR", email: "for individuals" } });
+  r.add("POST", "/v1/vaults/:vault/bank/iban", async (ctx) => {
+    const doc = vaultFor(ctx, "owner");
+    await bank().openIban(doc);
+    return bank().view(store.get("vaults", doc.id));
+  }, { tag: "Bank", scope: "owner", summary: "Open the IBAN (holder approved): euros settle as EURC in the vault's wallet" });
+  r.add("POST", "/v1/vaults/:vault/bank/simulate-deposit", (ctx) => bank().simulateDeposit(vaultFor(ctx, "manage"), ctx.body.amount), { tag: "Bank", scope: "manage", summary: "Sandbox: a SEPA transfer arrives", body: { amount: "25" } });
+  r.add("GET", "/v1/vaults/:vault/bank/rails", async (ctx) => ({ data: await bank().rails(vaultFor(ctx, "read"), { country: ctx.query.get("country") ?? "FR", currency: ctx.query.get("currency") ?? "EUR" }) }), { tag: "Bank", scope: "read", summary: "Payout rails: limits, delay, rate, fee on 100" });
+
   // ---------- activity
   r.add("GET", "/v1/vaults/:vault/events", (ctx) => {
     const doc = vaultFor(ctx, "read");
@@ -164,7 +179,7 @@ export function createApp({ api, auth, events, cors = "*", version = "1.0.0" }) 
     const doc = vaultFor(ctx, "owner");
     if (ctx.body.member) api.member(doc.id, ctx.body.member);
     const days = ctx.body.expiresInDays;
-    const out = auth.createKey({ vaultId: doc.id, name: ctx.body.name, scopes: ctx.body.member ? ["agent"] : ctx.body.scopes, memberId: ctx.body.member, expiresAt: days ? new Date(Date.now() + Number(days) * 86_400_000).toISOString() : null, createdBy: by(ctx) });
+    const out = auth.createKey({ vaultId: doc.id, name: ctx.body.name, scopes: ctx.body.member ? ["agent"] : ctx.body.scopes, memberId: ctx.body.member, expiresAt: days ? new Date(auth.now() + Number(days) * 86_400_000).toISOString() : null, createdBy: by(ctx) });
     events.emit(doc.id, "api_key.created", { key: out.key.id });
     return { status: 201, body: out };
   }, { tag: "Developers", scope: "owner", summary: "Create an API key (secret shown once)", body: { name: "Accounting export", scopes: ["read"], member: "mem_… (agent key instead of scopes)", expiresInDays: 90 } });

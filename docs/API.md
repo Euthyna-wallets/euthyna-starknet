@@ -154,6 +154,42 @@ POST /v1/member/requests/:id/signature { r, s }      (the member's Stark signatu
 - `GET /v1/member/balances` returns the wallet's balances.
 - With the client, `agent.member.send(intent)` creates and signs the request in one call.
 
+## Outside the rules: the owners decide
+
+A member's request that its role does not allow is not lost: by default (`"outsideRules":
+"ask_owners"` in the role) it becomes an owners' proposal titled "<member> asks: …", with the checks
+that failed. The request waits in `awaiting_approval` (`proposalId`). It moves to `executed` when the
+owners approve it, and to `rejected` when they cancel it. A role with `"outsideRules": "refuse"`, or a
+request sent with `"escalate": false`, is refused at once instead. Events: `request.escalated`,
+`request.rejected`.
+
+## Bank account (Noah)
+
+The vault gets an IBAN at [Noah](https://docs.noah.com), the regulated partner that holds the euros.
+Euros sent to it arrive as EURC in the vault's own EVM wallet on Base (sandbox: `EURC_TEST` on Base
+Sepolia). Roles can then spend them like any token. Paying an IBAN is an intent like the others:
+
+```json
+{ "type": "bank_payout", "payee": "pay_… (a payee with an IBAN)", "amount": "500", "reference": "INV-12" }
+```
+
+Noah prices the payout and gives a single-use deposit address for exactly that amount from the
+vault's wallet. The proposal sends the EURC there, and Noah pays the euros to the IBAN. Members may
+ask for payouts too: since the deposit address changes each time, no role can allow it, so the
+owners approve each payout.
+
+| Endpoint | |
+|---|---|
+| `POST /v1/vaults/:vault/bank/onboarding { holder, companyName, country \| email }` | Noah's hosted KYB or KYC (`hostedUrl`); in the sandbox with `BANK_VERIFICATION=reliance`, a fictitious holder approved at once |
+| `POST /v1/vaults/:vault/bank/iban` | the IBAN, once the holder is approved; settles into the vault's wallet only (read from the vault, checked in Noah's answer) |
+| `GET /v1/vaults/:vault/bank` | verification, IBAN, transfers (`bank_deposit`, `settled_to_vault`, `received_from_vault`, `bank_payout`) |
+| `GET /v1/vaults/:vault/bank/rails` | payout rails: limits, delay, rate, fee on 100 |
+| `POST /v1/vaults/:vault/bank/simulate-deposit { amount }` | sandbox: a SEPA transfer arrives |
+| `POST /v1/vaults/:vault/payees { name, iban, holderType }` | a bank payee |
+
+Noah is a trusted third party for the euros, and a bank account ties the vault to its verified
+holder at Noah. It is opt-in, per vault.
+
 ## Owners and recovery
 
 - `POST /v1/vaults/:vault/owners/changes` proposes new owners, threshold, guardians or delays. Once
@@ -199,4 +235,3 @@ With a back-office key and `EUTHYNA_VAULT`, it adds:
 - Solana and Bitcoin intents. The SDK supports them; the API does not yet.
 - Passkey owners' sessions.
 - Email-guardian recovery through the API.
-- Fiat payees: a bank rail would tie the vault to a legal identity.

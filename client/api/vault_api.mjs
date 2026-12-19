@@ -5,7 +5,7 @@
 // Trust: the service holds the vaults' states and the roles' hidden policies (its prover sees them
 // anyway). It cannot move funds: every action needs the owners' signatures, every member request
 // the member's own key, and the proofs check both.
-import { formatUnits } from "viem";
+import { formatUnits, keccak256, serializeTransaction } from "viem";
 import * as g from "../gate.mjs";
 import * as sh from "../shielded.mjs";
 import * as v from "../vault.mjs";
@@ -47,8 +47,8 @@ export class VaultApi {
    * `relayer`: { expect, done }; `boxKey`: the service's own box key (always a recipient, so the
    * service can rebuild a vault from the chain); `solana`: cluster name of the vaults' Solana wallet.
    */
-  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, solana = "solana-devnet", now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, solana, now, log });
+  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank = null, solana = "solana-devnet", now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, now, log });
     shielded.onPublished = (p, next) => this.published(p, next);
     shielded.onFailed = (p) => this.failed(p);
     this.memberQueues = new Map();
@@ -210,16 +210,29 @@ export class VaultApi {
     return this.proposalView(p);
   }
 
-  /** A payment or a contract call from the vault's wallet. */
-  async proposeTransaction(vaultId, body, by) {
+  /** `{ type: "bank_payout", payee: pay_… (IBAN) | iban + name, amount (EURC), reference }`: Noah
+   *  prices it and gives a single-use deposit address; the intent becomes an EURC transfer there. */
+  async bankIntent(doc, intent) {
+    if (intent?.type !== "bank_payout") return { intent, bank: null };
+    if (!this.bank) throw new ApiError(404, "not_found", "no bank partner on this service");
+    const payee = intent.payee ? this.payee(doc.id, intent.payee) : null;
+    if (payee && !payee.iban) throw bad("this payee has no IBAN");
+    const out = await this.bank.preparePayout(this.vault(doc.id), { iban: payee?.iban ?? intent.iban, name: payee?.name ?? intent.name, holderType: payee?.holderType ?? intent.holderType, amount: intent.amount, reference: intent.reference ?? payee?.reference ?? "Euthyna" });
+    return { intent: { type: "transfer", chain: out.chain, asset: out.token, amount: out.amount, to: out.depositAddress }, bank: { ...out, payee: payee ? { id: payee.id, name: payee.name } : null } };
+  }
+
+  /** A payment or a contract call from the vault's wallet (or a bank payout). */
+  async proposeTransaction(vaultId, raw, by) {
     const doc = this.vault(vaultId);
+    const { intent: body, bank } = await this.bankIntent(doc, raw);
+    if (bank) Object.assign(body, { note: raw.note });
     const from = doc.wallets.evm;
     const chainId = Number(body.chain);
     const built = await this.intents.build(doc.id, body, { from, minNonce: this.nextNonce(from, chainId) });
     const { tx, view, signingHash } = built;
     const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state), domain: 0n, chain: tx.chainId, payload: signingHash.slice(2) } };
-    const title = view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
-    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { kind: view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee }, note: body.note ?? null, createdBy: by, from, signingHash } });
+    const title = bank ? `Pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
+    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
   async approve(vaultId, id, { address, signature, signer }) {
@@ -595,23 +608,38 @@ export class VaultApi {
     if (m.status !== "active") throw unprocessable("member_inactive", `member ${m.status}`);
     const doc = this.vault(m.vaultId);
     const role = this.store.get("roles", m.roleId);
-    const intent = body.intent ?? body;
+    const { intent, bank } = await this.bankIntent(doc, body.intent ?? body);
     const from = role.wallet.address;
     const { tx, view } = await this.intents.build(doc.id, intent, { from, minNonce: this.nextNonce(from, Number(intent.chain ?? intent.transaction?.chainId)) });
     const r = this.check(doc, role, { tx, leaf: m.leaf });
     const payload = { evm: tx };
     const { digest } = payloadTargets(payload);
     const signingHash = g.roleRequestHash({ chainId: await this.gate.chainId(), gate: this.gate.address, leaf: m.leaf.leaf, payloadHash: digest });
+    // Outside its rules: refused, or (the role allows it, the default) proposed to the owners, who
+    // decide. The member's request follows the owners' proposal.
+    const spec = role.live ?? role.draft;
+    const canAsk = (spec.outsideRules ?? "ask_owners") === "ask_owners" && body.escalate !== false;
+    const reason = r.allowed ? null : r.checks.find((c) => !c.ok)?.label ?? "refused";
     const req = {
       id: newId("req"), vaultId: doc.id, memberId: m.id, roleId: role.id, from, transaction: txJson(tx), details: view, note: body.note ?? null,
       checks: r.checks, permission: r.permission, chargedUsd: r.chargedUsd, charged: r.charged,
-      status: r.allowed ? "awaiting_signature" : "refused", reason: r.allowed ? null : r.checks.find((c) => !c.ok)?.label ?? "refused",
+      status: r.allowed ? "awaiting_signature" : canAsk ? "awaiting_approval" : "refused", reason,
       signingHash: hex(signingHash), createdAt: new Date(this.now()).toISOString(),
     };
-    if (body.dryRun) return requestView(req, this.chains);
+    if (body.dryRun) return requestView({ ...req, ...(req.status === "awaiting_approval" ? { status: "refused", wouldAskOwners: true } : {}) }, this.chains);
+    if (req.status === "awaiting_approval") {
+      const signing = keccak256(serializeTransaction({ type: "eip1559", ...tx }));
+      const title = bank ? `${m.name} asks: pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `${m.name} asks: send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `${m.name} asks: ${view.function?.name ?? "call"} on ${short(view.to)}`;
+      const proposal = await this.propose(doc.id, {
+        action: { SignForeign: { walletSecret: this.walletSecretOf(doc.state, role.wallet.index), domain: 0n, chain: tx.chainId, payload: signing.slice(2) } },
+        foreign: { evmTx: tx },
+        meta: { kind: bank ? "bank.payout" : "member.request", title, view: { ...view, ...(bank ? { bank } : {}), request: req.id, member: { id: m.id, name: m.name, kind: m.kind }, role: { id: role.id, name: role.name }, outsideRules: r.checks.filter((c) => !c.ok) }, note: body.note ?? null, createdBy: `member:${m.id}`, from, signingHash: signing },
+      });
+      req.proposalId = proposal.id;
+    }
     this.store.put("requests", req);
     this.store.update("members", m.id, { lastRequestAt: req.createdAt });
-    this.events.emit(doc.id, r.allowed ? "request.created" : "request.refused", { request: req.id, member: m.id, reason: req.reason });
+    this.events.emit(doc.id, r.allowed ? "request.created" : req.status === "awaiting_approval" ? "request.escalated" : "request.refused", { request: req.id, member: m.id, reason: req.reason, ...(req.proposalId ? { proposal: req.proposalId } : {}) });
     if (r.allowed && body.signature) return this.signRequest(m, req.id, body.signature);
     return requestView(req, this.chains);
   }
@@ -695,8 +723,11 @@ export class VaultApi {
   createPayee(vaultId, body, by) {
     const doc = this.vault(vaultId);
     if (!body.name) throw bad("name required");
-    if (!/^0x[0-9a-fA-F]{40}$/.test(body.address ?? "")) throw bad("address: an EVM address");
-    const p = { id: newId("pay"), vaultId: doc.id, name: body.name, address: body.address, chains: body.chains ?? null, email: body.email ?? null, reference: body.reference ?? null, createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    const iban = body.iban ? String(body.iban).replace(/\s+/g, "").toUpperCase() : null;
+    if (iban && !/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) throw bad("iban: an IBAN");
+    if (!iban && !/^0x[0-9a-fA-F]{40}$/.test(body.address ?? "")) throw bad("address: an EVM address (or iban for a bank payee)");
+    if (body.holderType && !["Business", "Individual"].includes(body.holderType)) throw bad("holderType: Business or Individual");
+    const p = { id: newId("pay"), vaultId: doc.id, name: body.name, rail: iban ? "sepa" : "crypto", address: iban ? null : body.address, iban, holderType: iban ? body.holderType ?? "Business" : null, chains: body.chains ?? null, email: body.email ?? null, reference: body.reference ?? null, createdBy: by, createdAt: new Date(this.now()).toISOString() };
     this.store.put("payees", p);
     this.events.emit(doc.id, "payee.created", { payee: p.id });
     return p;
@@ -705,7 +736,7 @@ export class VaultApi {
   updatePayee(vaultId, id, body) {
     const p = this.payee(vaultId, id);
     if (body.address !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(body.address)) throw bad("address: an EVM address");
-    const allowed = Object.fromEntries(["name", "address", "chains", "email", "reference"].filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+    const allowed = Object.fromEntries(["name", "address", "chains", "email", "reference", "holderType"].filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
     this.store.update("payees", p.id, allowed);
     this.events.emit(p.vaultId, "payee.updated", { payee: p.id });
     return this.payee(vaultId, id);
@@ -754,6 +785,20 @@ export class VaultApi {
       const hash = typeof done.broadcast === "string" ? done.broadcast : null;
       this.store.update("requests", r.id, { status: hash ? "executed" : "signed", transactionHash: hash, signedTransaction: done.signedTransaction ?? null, broadcastError: done.broadcast?.error ?? null });
       this.events.emit(r.vaultId, "request.executed", { request: r.id, member: r.memberId, transactionHash: hash });
+    }
+    for (const r of this.store.list("requests", (x) => x.status === "awaiting_approval" && x.proposalId)) {
+      let p = this.shielded.proposals.get(String(r.proposalId));
+      while (p?.replacedBy) p = this.shielded.proposals.get(String(p.replacedBy));
+      if (!p) continue;
+      if (p.id !== r.proposalId) this.store.update("requests", r.id, { proposalId: p.id });
+      if (p.status === "cancelled" || (p.status === "stale" && !p.replacedBy)) {
+        this.store.update("requests", r.id, { status: "rejected", reason: "the owners did not approve it" });
+        this.events.emit(r.vaultId, "request.rejected", { request: r.id, member: r.memberId, proposal: p.id });
+      } else if (p.result) {
+        const hash = typeof p.result.broadcast === "string" ? p.result.broadcast : null;
+        this.store.update("requests", r.id, { status: hash ? "executed" : "signed", transactionHash: hash, approvedByOwners: true, broadcastError: p.result.broadcast?.error ?? null });
+        this.events.emit(r.vaultId, "request.executed", { request: r.id, member: r.memberId, transactionHash: hash, approvedByOwners: true });
+      }
     }
     await this.applyDue();
     await this.events.deliver();
