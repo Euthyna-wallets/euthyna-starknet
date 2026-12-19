@@ -84,8 +84,10 @@ covered the old state.
 
 ## Roles and members (Zodiac-style)
 
-A role is JSON: permissions plus limits. `GET /v1/protocols` gives the catalog and each protocol's
-parameters.
+A role is JSON: permissions plus limits. `GET /v1/protocols` gives the catalog, each protocol's
+parameters and the tokens known per chain. `GET /v1/abi/:chain/:address` lists a verified
+contract's functions (Sourcify, through proxies) as signatures with parameter names, which is the
+form a custom permission's `function` takes.
 
 ```json
 {

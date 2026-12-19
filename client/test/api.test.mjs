@@ -19,6 +19,7 @@ import { Intents } from "../api/intents.mjs";
 import { Store } from "../api/store.mjs";
 import { VaultApi, diffSpecs } from "../api/vault_api.mjs";
 import { EuthynaClient, generateMemberKey } from "../api/client.mjs";
+import { signatureOf } from "../api/abi.mjs";
 
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
 const NOW = 1_800_000_000;
@@ -276,6 +277,9 @@ test("webhooks are signed; idempotent POSTs; OpenAPI; encrypted store; role diff
     assert.equal(doc.openapi, "3.1.0");
     assert.ok(doc.paths["/v1/member/requests"].post);
     assert.equal(doc.paths["/v1/vaults/{vault}/proposals"].post["x-scope"], "propose");
+    const catalog = await A.protocols();
+    assert.ok(catalog.tokens[8453].some((t) => t.symbol === "USDC" && t.stable));
+    assert.equal(catalog.chainNames[42161], "Arbitrum");
   } finally {
     server.close();
     sink.close();
@@ -293,4 +297,6 @@ test("webhooks are signed; idempotent POSTs; OpenAPI; encrypted store; role diff
   const d = diffSpecs({ name: "r", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensOut: ["USDC"] } }, { type: "call", chain: 1, to: "0x1", function: "f()" }] }, { name: "r", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensOut: ["USDC", "cbBTC"] } }, { protocol: "aave", chain: 8453 }] });
   assert.deepEqual(d.map((x) => x.change).sort(), ["added", "modified", "removed"]);
   assert.ok(generateMemberKey().publicKey.startsWith("0x"));
+  const fn = { name: "exactInputSingle", inputs: [{ name: "params", type: "tuple", components: [{ name: "tokenIn", type: "address" }, { name: "fee", type: "uint24" }] }, { name: "path", type: "bytes[]" }] };
+  assert.equal(signatureOf(fn), "exactInputSingle((address tokenIn,uint24 fee) params,bytes[] path)");
 });
