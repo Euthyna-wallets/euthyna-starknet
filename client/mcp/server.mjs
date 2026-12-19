@@ -45,10 +45,11 @@ if (env.EUTHYNA_MEMBER_KEY || !env.EUTHYNA_VAULT) {
   server.tool(
     "euthyna_send",
     "Send a transaction under my role: checked, signed with my key, proved, signed on its chain and broadcast. Refused at once if my role does not allow it.",
-    { ...intent, note: z.string().optional(), wait: z.boolean().optional().describe("wait until executed (up to 15 min)") },
+    { ...intent, note: z.string().optional(), wait: z.boolean().optional().describe("wait up to 45 s for the result (a proof takes about a minute: then poll euthyna_request)") },
     safe(async (a) => {
       const r = await eu.member.send(pick(a), { note: a.note });
-      return a.wait && !["refused", "failed"].includes(r.status) ? eu.member.wait(r.id) : r;
+      if (!a.wait || ["refused", "failed"].includes(r.status)) return r;
+      return eu.member.wait(r.id, { timeoutMs: 45_000 }).catch(async () => ({ ...(await eu.member.get(r.id)), hint: "still running: call euthyna_request with this id" }));
     }),
   );
   server.tool("euthyna_request", "Status of one of my requests (executed: has the transaction hash)", { id: z.string() }, safe(({ id }) => eu.member.get(id)));
