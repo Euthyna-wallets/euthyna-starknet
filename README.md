@@ -92,6 +92,13 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   three Ethereum owners, threshold 2; the service took the proposal, checked two owners' approvals,
   proved, published (`0x7e4485f0…aefd`) with the next state sealed for the owners, had the arm sign
   and broadcast: Base Sepolia transfer mined (`0xdc254d1d…dedc`).
+- **Hidden by default, DeFi, end to end** (`client/scripts/protocol_live.mjs`, 2026-12-19): hub v5
+  `0x01165e0a…9188` without public vaults (shielded vaults `0x06d1dc32…90d3`, gate
+  `0x015cfa72…1045`), NEAR arm `signer-v7.euthyna-sn-346360.testnet` (locked). A shielded vault registered a
+  role built with the permission builder (wrap ETH, approve WETH to Uniswap, `exactInputSingle`
+  with `recipient = self`, WETH charged at 3000 USD to a 100 USD daily budget); the role wrapped
+  ETH, approved and swapped on Base Sepolia's Uniswap: three proofs (17 to 21 s), three NEAR
+  signatures, three transactions mined, the USDC landed in the role's own wallet.
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 
