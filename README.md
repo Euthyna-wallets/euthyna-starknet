@@ -62,9 +62,12 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   each (13 to 17 s, 1.6 STRK each; a proof of all four needs more than the 24 GB free here), five
   NEAR signatures: the Permit and the authorization recover to the role's Base Sepolia wallet, the
   Solana signature verifies for its ed25519 wallet, both Bitcoin inputs are signed and the segwit
-  transaction assembled. Not broadcast: the Solana devnet faucet is closed to RPC requests (and the
-  blockhash expires in the ~60 s the loop takes: a durable nonce is needed), the Bitcoin inputs are
-  not real UTXOs (no testnet coins).
+  transaction assembled. The Bitcoin inputs are not real UTXOs (no testnet coins): not broadcast.
+- Solana devnet transfer by a role, live (`client/scripts/solana_nonce_live.mjs`): the loop (proof,
+  publication, NEAR) takes longer than a blockhash lives, so the transaction uses a durable nonce
+  (`AdvanceNonce` + `Transfer`, one permission each in the role's tree, a local helper key is the
+  nonce authority); proof 13 s, publication `0x19248223…f130`, signed by the arm, confirmed on
+  devnet: `5QbANJea…RQrGTmR9`.
 - Email guardian recovery, live (`client/scripts/email_recovery_live.mjs`): a shielded vault with one
   Ethereum owner and one email guardian; the guardian's DKIM-signed email (test key of the repository,
   subject holding the approval digest) approved `ProposeRecovery` inside the proof (22 s, RSA-2048

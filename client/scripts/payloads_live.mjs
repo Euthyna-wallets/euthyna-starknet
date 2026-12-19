@@ -114,7 +114,8 @@ try {
 const registeredAt = await provider.getBlockNumber();
 while ((await provider.getBlockNumber()) - 5 < registeredAt) await new Promise((r) => setTimeout(r, 5000));
 // The blockhash is valid ~60 s: fetched as late as possible.
-const { value: { blockhash } } = await sol("getLatestBlockhash", [{ commitment: "finalized" }]);
+const { value: { blockhash } } = await sol("getLatestBlockhash", [{ commitment: "confirmed" }]);
+const blockhashAt = Date.now();
 const lamports = new Uint8Array(8);
 new DataView(lamports.buffer).setBigUint64(0, 1_000_000n, true);
 const message = rp.solanaMessage({ keys: [bytesToHex(solKey), bytesToHex(solRecipient), "00".repeat(32)], header: [1, 0, 1], blockhash: bytesToHex(base58Decode(blockhash)), instructions: [{ program: 2, accounts: [0, 1], data: `02000000${bytesToHex(lamports)}` }] });
@@ -179,7 +180,7 @@ const expected = relayer.pending.size;
 relayer.cursor = Math.min(...bundler.stats.map((x) => x.receipt.block_number));
 for (let i = 0; i < 60 && relayer.pending.size; i++) {
   await relayer.poll();
-  if (relayer.pending.size) await new Promise((r) => setTimeout(r, 3000));
+  if (relayer.pending.size) await new Promise((r) => setTimeout(r, 1000));
 }
 console.log(`NEAR signed ${relayer.done.size}/${expected}`);
 if (kSol) {
@@ -188,9 +189,9 @@ if (kSol) {
   const signed = new Uint8Array([1, ...Buffer.from(solOut.signature, "hex"), ...Buffer.from(message.slice(2), "hex")]);
   try {
     const txSig = await sol("sendTransaction", [Buffer.from(signed).toString("base64"), { encoding: "base64" }]);
-    console.log("Solana devnet tx", txSig);
+    console.log("Solana devnet tx", txSig, `(${((Date.now() - blockhashAt) / 1000).toFixed(0)} s after the blockhash)`);
   } catch (e) {
-    console.log("Solana broadcast:", String(e.message).slice(0, 300));
+    console.log("Solana broadcast:", String(e.message).slice(0, 200), `(${((Date.now() - blockhashAt) / 1000).toFixed(0)} s after the blockhash)`);
   }
   const { ed25519 } = await import("@noble/curves/ed25519.js");
   console.log("Solana signature verifies for the role's wallet:", ed25519.verify(Buffer.from(solOut.signature, "hex"), Buffer.from(message.slice(2), "hex"), solKey));
