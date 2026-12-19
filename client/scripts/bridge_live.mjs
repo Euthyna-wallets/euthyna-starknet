@@ -23,7 +23,7 @@ import { ShieldedService } from "../relayer/shielded_service.mjs";
 import { loadRoleTree, roleLeavesIn } from "../roles.mjs";
 
 const DIR = path.join(os.homedir(), ".starknet-credentials");
-const { v5 } = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-euthyna.json"), "utf8"));
+const v5 = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-euthyna.json"), "utf8"))[process.env.STATE_KEY ?? "v6"];
 const RPC = process.env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia/rpc/v0_10";
 const provider = new RpcProvider({ nodeUrl: RPC });
 const key = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-deployer.json"), "utf8"));
@@ -53,6 +53,7 @@ const walletPath = v.walletPath({ vault: vaultId, walletSecret, domain: 0n, chai
 const { address: wallet } = await adapters.near.wallet(walletPath, 0n);
 const weth = [{ symbol: "WETH", address: WETH, decimals: 18, priceMicroUsd: 3_000_000_000n }];
 const { address: arbWallet } = await adapters.near.wallet(v.walletPath({ vault: vaultId, walletSecret, domain: 0n, chain: ARB }), 0n);
+console.log(`role wallet on Base Sepolia ${wallet}, on Arbitrum Sepolia ${arbWallet}: ${wallet.toLowerCase() === arbWallet.toLowerCase() ? "the same address" : "DIFFERENT"}`);
 const across = P.evm.across({ chainId: CHAIN, tokens: weth, destinations: [{ chainId: ARB, wallet: arbWallet }] });
 const permissions = [
   allowCall({ chainId: CHAIN, target: WETH, fn: "deposit()", maxValue: 10n ** 15n, chargeValue: 3_000_000_000n, label: "wrap ETH" }),

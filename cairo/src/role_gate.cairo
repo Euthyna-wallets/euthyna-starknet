@@ -9,7 +9,8 @@
 //!    carries that exact message, consumes the budget note and emits
 //!    `Authorized { agent_id, path_id, payload_hash }`.
 //! 3. The hub signs `payload_hash` (the EIP-1559 signing hash) with the agent's wallet on the
-//!    transaction's chain, `wallet_path(vault, path_id, secp256k1, chain)`: one wallet per chain.
+//!    transaction's chain, `wallet_path(vault, path_id, secp256k1, chain)`: one address on every
+//!    EVM chain (`role_tree::wallet_chain`).
 //!
 //! Legacy: this gate belongs to one vault and its records are public (agent, wallet secret). The
 //! shared gate (`shared_gate`) is the private one.

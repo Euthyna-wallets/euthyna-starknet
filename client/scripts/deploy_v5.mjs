@@ -1,6 +1,6 @@
 // Deploys a hidden-by-default hub on Sepolia: no public vault class (create_vault refused), the
 // shared gate and the shielded vaults. State: ~/.starknet-credentials/sepolia-euthyna.json `v5`.
-//   HUB_NAME=euthyna-hub-v5 node scripts/deploy_v5.mjs
+//   HUB_NAME=euthyna-hub-v5 node scripts/deploy_v5.mjs   (STATE_KEY=v6 HUB_NAME=euthyna-hub-v6 for the next one)
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +16,9 @@ const account = new Account({ provider, address: key.address, signer: key.privat
 const A = new URL("../../cairo/target/dev/", import.meta.url).pathname;
 const price = async () => (BigInt((await provider.getBlockWithTxHashes("latest")).l2_gas_price.price_in_fri) * 105n) / 100n;
 const bounds = async (l2) => ({ resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: l2, max_price_per_unit: await price() }, l1_data_gas: { max_amount: 60_000n, max_price_per_unit: 2_000_000_000n } } });
-const v5 = state.v5 ?? {};
+const KEY = process.env.STATE_KEY ?? "v5";
+const v5 = { ...(KEY === "v5" ? state.v5 : {}), ...(state[KEY] ?? {}) };
+for (const k of ["hub", "gate", "shielded"]) if (KEY !== "v5" && !state[KEY]?.[k]) delete v5[k];
 for (const name of ["SharedGate", "ShieldedVaults", "VaultHub"]) {
   const contract = JSON.parse(fs.readFileSync(`${A}euthyna_starknet_${name}.contract_class.json`, "utf8"));
   const casm = JSON.parse(fs.readFileSync(`${A}euthyna_starknet_${name}.compiled_contract_class.json`, "utf8"));
@@ -36,5 +38,5 @@ v5.hub = hub;
 v5.gate = num.toHex64((await provider.callContract({ contractAddress: hub, entrypoint: "get_shared_gate", calldata: [] }))[0]);
 v5.shielded = num.toHex64((await provider.callContract({ contractAddress: hub, entrypoint: "get_shielded_vaults", calldata: [] }))[0]);
 console.log("hub", hub, "gate", v5.gate, "shielded vaults", v5.shielded);
-state.v5 = v5;
+state[KEY] = v5;
 fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });

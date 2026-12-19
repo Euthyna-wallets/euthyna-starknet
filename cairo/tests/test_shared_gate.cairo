@@ -464,7 +464,7 @@ fn test_nothing_published_names_a_vault_or_a_role() {
 }
 
 #[test]
-fn test_a_role_has_one_wallet_per_chain_and_one_budget() {
+fn test_a_role_has_one_address_on_every_evm_chain_and_one_budget() {
     let s = setup();
     let base = transfer_on(BASE, 1, supplier(), 5 * USDC);
     let arbitrum = transfer_on(ARBITRUM, 1, supplier(), 5 * USDC);
@@ -477,7 +477,8 @@ fn test_a_role_has_one_wallet_per_chain_and_one_budget() {
     let (msg, entries) = prove(s, requests);
     assert_eq!(*entries[0].chain, BASE.into());
     assert_eq!(*entries[1].chain, ARBITRUM.into());
-    assert_ne!(*entries[0].path_id, *entries[1].path_id);
+    // Same wallet on Base and Arbitrum: one address on every EVM chain.
+    assert_eq!(*entries[0].path_id, *entries[1].path_id);
     attach_proof(s, msg);
     gate_d(s).publish_batch(entries);
     let hub = IVaultHubDispatcher { contract_address: s.hub };

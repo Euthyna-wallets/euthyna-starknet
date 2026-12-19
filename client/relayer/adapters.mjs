@@ -86,6 +86,14 @@ export async function makeAdapters(env) {
   };
   // Shielded vaults: publication with the proof attached, creation, proving-block timing.
   let lastBlock = 0;
+  // A pre-confirmed receipt has no block number yet: wait for the block (the next proof must see it).
+  const minedIn = async (hash) => {
+    for (;;) {
+      const r = await provider.getTransactionReceipt(hash);
+      if (r.block_number !== undefined) return r;
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+  };
   const shielded = env.SHIELDED_VAULTS && {
     chainId: async () => BigInt(await provider.getChainId()),
     async provingBlock() {
@@ -97,13 +105,14 @@ export async function makeAdapters(env) {
       const { transaction_hash } = await account.execute({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts, ...(await bounds(rpcUrl, BigInt(env.PUBLISH_GAS ?? 1_200_000_000))) });
       const r = await provider.waitForTransaction(transaction_hash);
       if (r.execution_status !== "SUCCEEDED") throw new Error(`publish reverted: ${r.revert_reason}`);
-      lastBlock = r.block_number;
-      return { transactionHash: transaction_hash, blockNumber: r.block_number };
+      lastBlock = (await minedIn(transaction_hash)).block_number;
+      return { transactionHash: transaction_hash, blockNumber: lastBlock };
     },
     async create(commitment, blob) {
       const { transaction_hash } = await account.execute({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "create", calldata: [commitment, BigInt(blob.length), ...blob].map((x) => num.toHex(x)) }, await bounds(rpcUrl, 50_000_000n));
-      lastBlock = (await provider.waitForTransaction(transaction_hash)).block_number;
-      return { transactionHash: transaction_hash };
+      await provider.waitForTransaction(transaction_hash);
+      lastBlock = (await minedIn(transaction_hash)).block_number;
+      return { transactionHash: transaction_hash, blockNumber: lastBlock };
     },
   };
   const prover = {

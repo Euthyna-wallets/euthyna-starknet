@@ -126,9 +126,12 @@ export function requestPayloadHash(domain, payload) {
 //
 // A wallet is `walletPath(vault, walletSecret, curve, chain)` (`role_tree::wallet_path`), and the
 // NEAR signer derives its key from `euthyna/<path>` alone. The path is public (hub events, NEAR
-// `sign` calls) but names no vault, and one wallet never serves two chains or two curves.
-// Secrets are derived per chain from the organisation's seed: an owners' `SignForeign` publishes
-// its secret, so one secret on several chains would link those wallets.
+// `sign` calls) but names no vault.
+// One address on every EVM chain: on secp256k1 an EVM chain id (below 2^53) is the chain "evm"
+// (`walletChain`), in the path and in the secret, so a vault's wallet is the same address on
+// Ethereum, Base, Arbitrum, Hyperliquid... (an EVM signature carries its chain id: no replay).
+// Other secp256k1 chains are named with at least 7 bytes ("bitcoin", "bitcoin-testnet") and keep
+// their own wallet; Solana is on ed25519.
 
 /** Chain tag of a request: an EVM chain id (number / bigint) or a chain name, as a short string
  *  ("bitcoin", "bitcoin-testnet", "solana", "solana-devnet"...). */
@@ -137,6 +140,20 @@ export function chainTag(chain) {
   if (typeof chain === "bigint" || typeof chain === "number") return BigInt(chain);
   if (/^(0x[0-9a-f]+|[0-9]+)$/i.test(chain)) return BigInt(chain);
   return BigInt(shortString.encodeShortString(chain));
+}
+
+const EVM_CHAIN_ID_BOUND = 1n << 53n;
+export const EVM_WALLETS = "evm";
+
+/** The chain a wallet lives on: "evm" for every EVM chain id, the chain itself otherwise
+ *  (`role_tree::wallet_chain`). */
+export function walletChain(chain, domain = domainOf(chain)) {
+  const t = chainTag(chain);
+  if (BigInt(domain) === 0n && t < EVM_CHAIN_ID_BOUND) {
+    if (typeof chain === "string" && !/^(0x[0-9a-f]+|[0-9]+)$/i.test(chain) && chain !== EVM_WALLETS) throw new Error(`a secp256k1 chain name has at least 7 bytes: ${chain}`);
+    return BigInt(shortString.encodeShortString(EVM_WALLETS));
+  }
+  return t;
 }
 
 /** Curve of a chain: ed25519 for Solana, secp256k1 for EVM chains and Bitcoin. */
@@ -149,11 +166,11 @@ export const randomWalletSeed = randomSecret;
 
 /** Secret of the organisation's `index`-th wallet on `chain`. */
 export const walletSecret = ({ seed, chain, index = 0 }) =>
-  poseidon([WALLET_SECRET_TAG, BigInt(seed), chainTag(chain), BigInt(index)]);
+  poseidon([WALLET_SECRET_TAG, BigInt(seed), walletChain(chain), BigInt(index)]);
 
 /** The wallet's path: what the hub emits and the NEAR signer derives from. */
 export const walletPath = ({ vault, walletSecret: secret, domain, chain }) =>
-  poseidon([WALLET_TAG, BigInt(vault), BigInt(secret), BigInt(domain ?? domainOf(chain)), chainTag(chain)]);
+  poseidon([WALLET_TAG, BigInt(vault), BigInt(secret), BigInt(domain ?? domainOf(chain)), walletChain(chain, domain ?? domainOf(chain))]);
 
 /** NEAR MPC derivation path of a wallet path, as `near/euthyna-signer` builds it. */
 export const derivationPath = (path) => `euthyna/${BigInt(path).toString(16).padStart(64, "0")}`;

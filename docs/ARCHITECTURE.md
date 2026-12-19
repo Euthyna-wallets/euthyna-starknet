@@ -166,8 +166,11 @@ sequenceDiagram
   names the vault that inserted it, and a vault can never reach another vault's wallets.
 - **A request opens its leaf inside the proof**: the public sees a recent root, never the leaf, its
   index, its vault, its key or its policy. The wallet path is computed in the proof from the leaf's
-  vault and wallet secret, for the transaction's chain: one wallet per chain, one budget across
-  chains.
+  vault and wallet secret, for the transaction's chain: **one address on every EVM chain**
+  (`role_tree::wallet_chain`: an EVM chain id counts as `'evm'`), its own wallet on Bitcoin and
+  Solana, one budget across chains. An EVM signature carries its chain id: no cross-chain replay.
+  Trade-off (accepted): a vault's EVM wallets are one address, so they are linkable to each other;
+  never to the vault, its owners or its other wallets.
 - **Public per payment**: root, wallet path, chain, hash `H`, a random nullifier, a random note.
   The attacker test `test_nothing_published_names_a_vault_or_a_role` checks the message, the
   calldata and every event of a publication.
