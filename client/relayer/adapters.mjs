@@ -6,6 +6,8 @@ import { Account, RpcProvider, num } from "starknet";
 import { Account as NearAccount, JsonRpcProvider, KeyPair, KeyPairSigner } from "near-api-js";
 import { createPublicClient, http } from "viem";
 import { vaultWallet } from "../vault.mjs";
+import { RoleTree } from "../gate.mjs";
+import { ROLE_LEAF_SELECTOR, roleLeavesIn } from "../roles.mjs";
 
 const expand = (p) => p.replace(/^~/, os.homedir());
 
@@ -97,8 +99,12 @@ export async function makeAdapters(env) {
   const shielded = env.SHIELDED_VAULTS && {
     chainId: async () => BigInt(await provider.getChainId()),
     async provingBlock() {
-      while ((await provider.getBlockNumber()) - 5 < lastBlock) await new Promise((r) => setTimeout(r, 5000));
-      return (await provider.getBlockNumber()) - 5;
+      // One read: public RPCs balance between nodes that may lag behind each other.
+      for (;;) {
+        const block = (await provider.getBlockNumber()) - 5;
+        if (block >= lastBlock) return block;
+        await new Promise((r) => setTimeout(r, 5000));
+      }
     },
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
     async publish(calldata, { proof, proofFacts }) {
@@ -123,5 +129,47 @@ export async function makeAdapters(env) {
       return { proof: out.result.proof, proofFacts: out.result.proof_facts, messages: out.result.l2_to_l1_messages };
     },
   };
-  return { starknet, near, evm, shielded, prover };
+  // The shared gate (members' requests): roots, its role tree (kept up to date from `RoleLeaf`
+  // events), publication of proved batches, and the leaf index a vault's proposal inserted.
+  const GATE = env.SHARED_GATE;
+  const tree = { leaves: [], block: Number(env.GATE_FROM_BLOCK ?? 0) };
+  const gate = GATE && {
+    address: BigInt(GATE),
+    chainId: async () => BigInt(await provider.getChainId()),
+    isKnownRoot: async (root) => BigInt((await provider.callContract({ contractAddress: GATE, entrypoint: "is_known_root", calldata: [num.toHex(root)] }))[0]) === 1n,
+    currentRoot: async () => BigInt((await provider.callContract({ contractAddress: GATE, entrypoint: "get_root", calldata: [] }))[0]),
+    provingBlock: () => shielded.provingBlock(),
+    blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
+    async publish(calldata, { proof, proofFacts }) {
+      const { transaction_hash } = await account.execute({ contractAddress: GATE, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts, ...(await bounds(rpcUrl, BigInt(env.PUBLISH_GAS ?? 1_200_000_000))) });
+      const r = await provider.waitForTransaction(transaction_hash);
+      if (r.execution_status !== "SUCCEEDED") throw new Error(`publish reverted: ${r.revert_reason}`);
+      lastBlock = (await minedIn(transaction_hash)).block_number;
+      return { transactionHash: transaction_hash, receipt: r };
+    },
+    async roleTree() {
+      const latest = await provider.getBlockNumber();
+      let token;
+      do {
+        const page = await provider.getEvents({ address: GATE, keys: [[num.toHex(ROLE_LEAF_SELECTOR)]], from_block: { block_number: tree.block }, to_block: { block_number: latest }, chunk_size: 1000, continuation_token: token });
+        for (const e of page.events) {
+          const leaf = { index: BigInt(e.keys[1]), leaf: BigInt(e.data[0]), root: BigInt(e.data[1]), at: `${e.block_number}:${e.transaction_hash}` };
+          if (!tree.leaves.some((l) => l.at === leaf.at && l.index === leaf.index)) tree.leaves.push(leaf);
+        }
+        token = page.continuation_token;
+      } while (token);
+      tree.block = latest;
+      const t = RoleTree.fromEvents(tree.leaves);
+      const [root] = await provider.callContract({ contractAddress: GATE, entrypoint: "get_root", calldata: [] });
+      if (BigInt(root) !== t.root) throw new Error("role tree does not match the gate's root");
+      return t;
+    },
+    blockOf: async (transactionHash) => (await minedIn(transactionHash)).block_number,
+    async leafIndex(transactionHash, leaf) {
+      const found = roleLeavesIn(await minedIn(transactionHash), GATE).find((l) => l.leaf === BigInt(leaf));
+      if (!found) throw new Error("no RoleLeaf for this leaf in the transaction");
+      return found.index;
+    },
+  };
+  return { starknet, near, evm, shielded, prover, gate };
 }

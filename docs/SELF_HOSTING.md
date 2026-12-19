@@ -11,7 +11,7 @@ organisation can run the same stack and keep every request to itself.
 | Starknet node | Pathfinder (`eqlabs/pathfinder`), Sepolia or mainnet | The prover executes the virtual transaction against a recent block; a public RPC also works but sees which contracts you prove against |
 | Transaction prover | `ghcr.io/starkware-libs/starknet-privacy/transaction-prover:PRIVACY-0.14.4-RC.2` (AMD CPUs; on Intel build `starknet_transaction_prover` from `starkware-libs/sequencer` at the image's tag) | Proves the virtual execution (about 4 minutes on 2 vCPU; more cores help) |
 | Gateway | `node client/prover/serve.mjs` | Sealed requests, allow-list of senders, one proof at a time, no logs of content |
-| Bundler / relayer | `client/relayer/server.mjs`, `Bundler` | Batches, publishes, relays NEAR signatures |
+| API, bundler, relayer | `node client/api/serve.mjs` ([API.md](API.md)) | The API the console, servers and agents use; proves, publishes, relays NEAR signatures |
 
 ## docker compose
 
@@ -79,9 +79,18 @@ bundler.start();
   beside it). 24 GB works with the watchdog but has little margin. Build the image on the machine
   (`TARGET_CPU=native`): the published images crash on some CPUs.
 
-## Keeping proposals
+## Keeping the service's records
 
-`SHIELDED_STORE=/var/lib/euthyna/proposals.json` (mode 0600): proposals, approvals and signed
-transactions survive a restart; a proposal whose proof failed runs again with
-`POST /v1/shielded/proposals/<id>/retry` (the console shows "Try again"). The file holds vault
-states: keep it private and backed up.
+`STORE_FILE=/var/lib/euthyna/store.json` with `STORE_KEY=<64 hex>` keeps everything in one file,
+written atomically, encrypted with AES-256-GCM, mode 0600:
+- vaults and their current state;
+- roles and members;
+- requests, proposals and approvals;
+- payees, API keys (hashed), webhooks and events.
+
+Keep the key apart from the file and back both up. `SERVICE_BOX_SEED` gives the service its own
+box key, which can open every sealed state published on chain, so the vaults can be rebuilt from
+Starknet if the file is lost. A proposal whose proof failed runs again with
+`POST /v1/vaults/<vault>/proposals/<id>/retry` (the console shows "Try again"). After a restart,
+requests that were already published wait for their NEAR signature again; interrupted ones are
+marked failed, and the member sends them again.

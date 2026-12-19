@@ -1,0 +1,224 @@
+// The Euthyna API over HTTP: every route, who may call it, and the OpenAPI document built from the
+// same table (GET /v1/openapi.json). See docs/API.md.
+import { Auth, need, publicKey, scopesOn, identityOf } from "./auth.mjs";
+import { publicChain } from "./chains.mjs";
+import { EVENT_TYPES, publicWebhook } from "./events.mjs";
+import { ApiError, Idempotency, Router, bad, forbidden, notFound, paginate, readBody, send, unauthorized } from "./http.mjs";
+import { NOT_OFFERED, PROTOCOLS } from "./roles.mjs";
+import { openapi } from "./openapi.mjs";
+
+/** `api`: VaultApi; `auth`: Auth; `events`: Events; `cors`: allowed origin(s). */
+export function createApp({ api, auth, events, cors = "*", version = "1.0.0" }) {
+  const r = new Router();
+  const idem = new Idempotency();
+  const store = api.store;
+
+  // ---------- helpers
+  const vaultFor = (ctx, scope) => {
+    const doc = store.get("vaults", ctx.params.vault?.toLowerCase());
+    const scopes = doc ? scopesOn(ctx.principal, doc, store.list("members", (m) => ["active", "paused"].includes(m.status))) : new Set();
+    // Members' keys act under their role only: the vault itself stays out of sight.
+    if (!doc || ![...scopes].some((x) => x !== "agent")) throw notFound("vault");
+    if (scope === "propose_or_guardian" ? !(scopes.has("manage") || scopes.has("guardian")) : !scopes.has(scope)) need(scopes, scope === "propose_or_guardian" ? "manage" : scope);
+    ctx.scopes = scopes;
+    return doc;
+  };
+  const by = (ctx) => (ctx.principal.kind === "key" ? `key:${ctx.principal.key.id}` : ctx.principal.identity);
+  const memberFor = (ctx) => {
+    const p = ctx.principal;
+    let list;
+    if (p.kind === "key") {
+      if (!p.key.memberId) throw forbidden("this key is not a member's key");
+      list = [store.get("members", p.key.memberId)].filter(Boolean);
+    } else if (p.identity.startsWith("stark:")) {
+      list = store.list("members", (m) => ["active", "paused", "pending"].includes(m.status) && `stark:0x${BigInt(m.publicKey).toString(16)}` === p.identity);
+    } else throw forbidden("sign in with the member's key, or use its API key");
+    const wanted = ctx.req.headers["euthyna-member"] ?? ctx.query.get("member");
+    const m = wanted ? list.find((x) => x.id === wanted) : list.length === 1 ? list[0] : null;
+    if (!m) throw list.length > 1 ? bad("several memberships: set the `Euthyna-Member` header") : forbidden("not a member");
+    return m;
+  };
+  const page = (ctx, items) => paginate(items, ctx.query);
+
+  // ---------- public
+  r.add("GET", "/v1/health", () => ({ ok: true, version }), { auth: "public", tag: "Service", summary: "Health" });
+  r.add("GET", "/v1/openapi.json", () => openapi(r.routes, version), { auth: "public", tag: "Service", summary: "This API's OpenAPI document" });
+  r.add("GET", "/v1/chains", () => ({ data: Object.values(api.chains).map(publicChain) }), { auth: "public", tag: "Service", summary: "Chains and tokens served" });
+  r.add("GET", "/v1/protocols", () => ({ data: PROTOCOLS, notOffered: NOT_OFFERED }), { auth: "public", tag: "Roles", summary: "Protocol catalog for role permissions" });
+  r.add("GET", "/v1/events/types", () => ({ data: EVENT_TYPES }), { auth: "public", tag: "Webhooks", summary: "Event types" });
+  r.add("POST", "/v1/auth/challenge", (ctx) => auth.challenge(ctx.body), { auth: "public", tag: "Auth", summary: "Get a sign-in message", body: { address: "0x… (owner, Ethereum)", starkKey: "0x… (member)" } });
+  r.add("POST", "/v1/auth/token", (ctx) => auth.token(ctx.body), { auth: "public", tag: "Auth", summary: "Exchange the signed message for a session token", body: { message: "the challenge", signature: "0x… (EIP-191) or { r, s } (member key)" } });
+
+  // ---------- caller
+  r.add("GET", "/v1/me", (ctx) => {
+    const p = ctx.principal;
+    if (p.kind === "key") return { type: "api_key", key: publicKey(p.key), vaults: [p.key.vaultId] };
+    const vaults = store.list("vaults", (d) => scopesOn(p, d, store.list("members")).size > 0).map((d) => ({ id: d.id, name: d.name, access: [...scopesOn(p, d, store.list("members"))] }));
+    return { type: "session", identity: p.identity, vaults };
+  }, { auth: "any", tag: "Auth", summary: "Who am I, and which vaults" });
+
+  // ---------- vaults
+  r.add("GET", "/v1/vaults", (ctx) => page(ctx, store.list("vaults", (d) => scopesOn(ctx.principal, d, store.list("members")).has("read")).map((d) => api.vaultView(d))), { auth: "any", tag: "Vaults", summary: "Vaults I can read" });
+  r.add("POST", "/v1/vaults", async (ctx) => {
+    if (ctx.principal.kind !== "session" || !ctx.principal.identity.startsWith("eth:")) throw forbidden("an owner creates a vault from their own session");
+    return { status: 201, body: await api.createVault(ctx.body, ctx.principal.identity) };
+  }, { auth: "any", tag: "Vaults", summary: "Create a vault (hidden: only its commitment goes on chain)", body: { name: "Treasury", owners: [{ address: "0x…", name: "Alex" }], threshold: 2, guardians: [{ address: "0x…" }], guardianThreshold: 1, adminDelayHours: 24, recoveryDelayDays: 7, boxKeys: ["0x… owners' box keys (read the state from chain)"] } });
+  r.add("GET", "/v1/vaults/:vault", (ctx) => api.vaultView(vaultFor(ctx, "read")), { tag: "Vaults", scope: "read", summary: "A vault: owners, threshold, guardians, wallets" });
+  r.add("PATCH", "/v1/vaults/:vault", (ctx) => api.rename(vaultFor(ctx, "manage").id, ctx.body), { tag: "Vaults", scope: "manage", summary: "Rename, name owners (labels only)", body: { name: "Treasury", names: { "eth:0x…": "Alex" } } });
+  r.add("POST", "/v1/vaults/:vault/box-keys", (ctx) => api.addBoxKey(vaultFor(ctx, "owner").id, ctx.body.boxKey), { tag: "Vaults", scope: "owner", summary: "Add my box key (next states sealed for it too)", body: { boxKey: "0x…" } });
+  r.add("GET", "/v1/vaults/:vault/balances", (ctx) => ({ data: api.balances(vaultFor(ctx, "read").id, { chain: ctx.query.get("chain") ?? undefined }) }), { tag: "Vaults", scope: "read", summary: "Balances of the vault's wallet, per chain" });
+
+  // ---------- proposals
+  r.add("GET", "/v1/vaults/:vault/proposals", (ctx) => page(ctx, api.listProposals(vaultFor(ctx, "read").id, { status: ctx.query.get("status") ?? undefined })), { tag: "Proposals", scope: "read", summary: "Proposals (filter: ?status=pending,approved)" });
+  r.add("POST", "/v1/vaults/:vault/proposals", async (ctx) => ({ status: 201, body: await api.proposeTransaction(vaultFor(ctx, "propose").id, ctx.body, by(ctx)) }), { tag: "Proposals", scope: "propose", summary: "Propose a payment or a contract call (the owners approve)", body: { type: "transfer", chain: 8453, asset: "USDC", amount: "2000", to: "0x… or pay_…", note: "Invoice INK-2041" } });
+  r.add("GET", "/v1/vaults/:vault/proposals/:id", (ctx) => api.proposalView(api.rawProposal(vaultFor(ctx, "read").id, ctx.params.id)), { tag: "Proposals", scope: "read", summary: "A proposal: decoded transaction, digest to sign, approvals, result" });
+  r.add("POST", "/v1/vaults/:vault/proposals/:id/approvals", (ctx) => api.approve(vaultFor(ctx, "read").id, ctx.params.id, ctx.body), { tag: "Proposals", scope: "read", summary: "Add an owner's approval (personal_sign of `digest`)", body: { address: "0x… owner", signature: "0x… 65 bytes" } });
+  r.add("POST", "/v1/vaults/:vault/proposals/:id/cancel", (ctx) => api.cancel(vaultFor(ctx, "propose").id, ctx.params.id, by(ctx)), { tag: "Proposals", scope: "propose", summary: "Cancel" });
+  r.add("POST", "/v1/vaults/:vault/proposals/:id/retry", (ctx) => api.retry(vaultFor(ctx, "propose").id, ctx.params.id), { tag: "Proposals", scope: "propose", summary: "Run a failed (approved) proposal again" });
+
+  // ---------- owners and recovery
+  r.add("POST", "/v1/vaults/:vault/owners/changes", async (ctx) => ({ status: 201, body: await api.proposeOwners(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Owners", scope: "manage", summary: "Propose new owners, threshold, guardians or delays (applies after the delay)", body: { owners: [{ address: "0x…", name: "Maya" }], threshold: 2, guardians: [], guardianThreshold: 0, adminDelayHours: 24, recoveryDelayDays: 7, boxKeys: [] } });
+  r.add("POST", "/v1/vaults/:vault/owners/changes/cancel", async (ctx) => ({ status: 201, body: await api.cancelPending(vaultFor(ctx, "manage").id, by(ctx)) }), { tag: "Owners", scope: "manage", summary: "Propose to cancel the pending change (or recovery)" });
+  r.add("POST", "/v1/vaults/:vault/recovery", async (ctx) => ({ status: 201, body: await api.proposeRecovery(vaultFor(ctx, "propose_or_guardian").id, ctx.body, by(ctx)) }), { tag: "Owners", scope: "guardian", summary: "Guardians propose new owners (applies after the recovery delay)", body: { owners: [{ address: "0x…" }], threshold: 1, boxKeys: [] } });
+
+  // ---------- roles and members
+  r.add("GET", "/v1/vaults/:vault/roles", (ctx) => page(ctx, api.listRoles(vaultFor(ctx, "read").id)), { tag: "Roles", scope: "read", summary: "Roles" });
+  r.add("POST", "/v1/vaults/:vault/roles", async (ctx) => ({ status: 201, body: await api.createRole(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Roles", scope: "manage", summary: "Create a role (draft)", body: { name: "Treasury · DeFi", wallet: "vault | separate", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensIn: ["USDC", "WETH"], tokensOut: ["USDC", "WETH"] } }], limits: { budget: { amountUsd: "1000", periodDays: 1 }, prices: { WETH: "3000" }, expiresAt: "2027-03-18T00:00:00Z" } } });
+  r.add("GET", "/v1/vaults/:vault/roles/:role", (ctx) => api.roleView(api.role(vaultFor(ctx, "read").id, ctx.params.role)), { tag: "Roles", scope: "read", summary: "A role: draft, live version, changes, permissions, members" });
+  r.add("PATCH", "/v1/vaults/:vault/roles/:role", (ctx) => api.updateRole(vaultFor(ctx, "manage").id, ctx.params.role, ctx.body), { tag: "Roles", scope: "manage", summary: "Edit the draft" });
+  r.add("DELETE", "/v1/vaults/:vault/roles/:role", (ctx) => api.deleteRole(vaultFor(ctx, "manage").id, ctx.params.role), { tag: "Roles", scope: "manage", summary: "Delete (no members left)" });
+  r.add("POST", "/v1/vaults/:vault/roles/:role/publish", async (ctx) => ({ status: 201, body: await api.publishRole(vaultFor(ctx, "manage").id, ctx.params.role, by(ctx)) }), { tag: "Roles", scope: "manage", summary: "Propose the draft to the owners (one proposal per member, approved together)" });
+  r.add("POST", "/v1/vaults/:vault/roles/:role/simulate", (ctx) => api.simulate(vaultFor(ctx, "read").id, ctx.params.role, ctx.body), { tag: "Roles", scope: "read", summary: "Would this transaction pass? Every check the proof makes", body: { member: "mem_… (optional: its budget)", use: "draft | live", intent: { type: "call", chain: 8453, to: "0x…", function: "exactInputSingle(…)", args: [] } } });
+  r.add("GET", "/v1/vaults/:vault/members", (ctx) => {
+    const doc = vaultFor(ctx, "read");
+    const view = api.vaultView(doc);
+    return { owners: view.owners, guardians: view.guardians, data: api.members(doc.id).filter((m) => m.status !== "removed" || ctx.query.get("all")).map((m) => api.memberView(m)) };
+  }, { tag: "Members", scope: "read", summary: "Owners, guardians and role members" });
+  r.add("POST", "/v1/vaults/:vault/roles/:role/members", async (ctx) => {
+    const doc = vaultFor(ctx, "manage");
+    const out = await api.addMember(doc.id, ctx.params.role, ctx.body, by(ctx));
+    if (ctx.body.apiKey) {
+      if (!ctx.scopes.has("owner")) throw forbidden("only an owner creates API keys");
+      const days = Number(ctx.body.apiKey.expiresInDays ?? 90);
+      const k = auth.createKey({ vaultId: doc.id, name: ctx.body.apiKey.name ?? ctx.body.name, scopes: ["agent"], memberId: out.member.id, expiresAt: days ? new Date(Date.now() + days * 86_400_000).toISOString() : null, createdBy: by(ctx) });
+      out.apiKey = k.key;
+      out.apiKeySecret = k.secret;
+      events.emit(doc.id, "api_key.created", { key: k.key.id });
+    }
+    return { status: 201, body: out };
+  }, { tag: "Members", scope: "manage", summary: "Give a role to an agent or a person (their Stark public key); optionally its API key", body: { name: "Treasury agent", kind: "agent", publicKey: "0x… (member keeps the private key)", apiKey: { expiresInDays: 90 } } });
+  r.add("GET", "/v1/vaults/:vault/members/:member", (ctx) => api.memberView(api.member(vaultFor(ctx, "read").id, ctx.params.member)), { tag: "Members", scope: "read", summary: "A member: budget used, status" });
+  r.add("DELETE", "/v1/vaults/:vault/members/:member", (ctx) => api.removeMember(vaultFor(ctx, "manage").id, ctx.params.member, by(ctx)), { tag: "Members", scope: "manage", summary: "Remove (proposal: revokes the role on chain)" });
+  r.add("POST", "/v1/vaults/:vault/members/:member/pause", (ctx) => api.pauseMember(vaultFor(ctx, "manage").id, ctx.params.member, true), { tag: "Members", scope: "manage", summary: "Pause now (the service stops proving its requests)" });
+  r.add("POST", "/v1/vaults/:vault/members/:member/resume", (ctx) => api.pauseMember(vaultFor(ctx, "manage").id, ctx.params.member, false), { tag: "Members", scope: "manage", summary: "Resume" });
+  r.add("GET", "/v1/vaults/:vault/requests", (ctx) => page(ctx, api.listRequests({ vaultId: vaultFor(ctx, "read").id }).filter((x) => !ctx.query.get("member") || x.memberId === ctx.query.get("member"))), { tag: "Members", scope: "read", summary: "Members' requests (?member=)" });
+  r.add("GET", "/v1/vaults/:vault/requests/:id", (ctx) => api.listRequests({ vaultId: vaultFor(ctx, "read").id }).find((x) => x.id === ctx.params.id) ?? (() => { throw notFound("request"); })(), { tag: "Members", scope: "read", summary: "A member's request" });
+
+  // ---------- member side (agents and people acting under a role)
+  const memberRole = (m) => {
+    const role = store.get("roles", m.roleId);
+    const leaf = m.leaf;
+    return { member: api.memberView(m), role: { id: role.id, name: role.name, spec: role.live ?? role.draft, permissions: leaf ? leaf.permissions.map((p, i) => ({ index: i, label: p.label, chain: p.chainId, target: p.target, selector: `0x${Number(p.selector ?? 0).toString(16).padStart(8, "0")}` })) : [] } };
+  };
+  r.add("GET", "/v1/member", (ctx) => memberRole(memberFor(ctx)), { auth: "member", tag: "Member", summary: "My role: what I may do, my budget, my wallet" });
+  r.add("GET", "/v1/member/balances", async (ctx) => {
+    const m = memberFor(ctx);
+    return { data: await api.balancesOf(store.get("roles", m.roleId).wallet.address, ctx.query.get("chain") ?? undefined) };
+  }, { auth: "member", tag: "Member", summary: "Balances of the wallet I act on" });
+  r.add("POST", "/v1/member/requests", async (ctx) => ({ status: 201, body: await api.createRequest(memberFor(ctx), ctx.body) }), { auth: "member", tag: "Member", summary: "Ask for a transaction under my role (checked now; sign `signingHash`, or send `signature` with it)", body: { intent: { type: "transfer", chain: 8453, asset: "USDC", amount: "50", to: "pay_…" }, signature: "{ r, s } (optional)", dryRun: false, note: "…" } });
+  r.add("GET", "/v1/member/requests", (ctx) => page(ctx, api.listRequests({ memberId: memberFor(ctx).id })), { auth: "member", tag: "Member", summary: "My requests" });
+  r.add("GET", "/v1/member/requests/:id", (ctx) => api.listRequests({ memberId: memberFor(ctx).id }).find((x) => x.id === ctx.params.id) ?? (() => { throw notFound("request"); })(), { auth: "member", tag: "Member", summary: "One of my requests" });
+  r.add("POST", "/v1/member/requests/:id/signature", (ctx) => api.signRequest(memberFor(ctx), ctx.params.id, ctx.body), { auth: "member", tag: "Member", summary: "Sign a request (Stark signature of `signingHash`): proved, signed by NEAR, broadcast", body: { r: "0x…", s: "0x…" } });
+
+  // ---------- payees
+  r.add("GET", "/v1/vaults/:vault/payees", (ctx) => page(ctx, api.listPayees(vaultFor(ctx, "read").id)), { tag: "Payees", scope: "read", summary: "Payees" });
+  r.add("POST", "/v1/vaults/:vault/payees", (ctx) => ({ status: 201, body: api.createPayee(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Payees", scope: "manage", summary: "Add a payee", body: { name: "Inkwell", address: "0x…", chains: [8453], email: "billing@inkwell.io", reference: "INK" } });
+  r.add("PATCH", "/v1/vaults/:vault/payees/:id", (ctx) => api.updatePayee(vaultFor(ctx, "manage").id, ctx.params.id, ctx.body), { tag: "Payees", scope: "manage", summary: "Edit a payee" });
+  r.add("DELETE", "/v1/vaults/:vault/payees/:id", (ctx) => api.deletePayee(vaultFor(ctx, "manage").id, ctx.params.id), { tag: "Payees", scope: "manage", summary: "Delete a payee" });
+
+  // ---------- activity
+  r.add("GET", "/v1/vaults/:vault/events", (ctx) => {
+    const doc = vaultFor(ctx, "read");
+    const types = ctx.query.get("type")?.split(",");
+    return page(ctx, store.list("events", (e) => e.vaultId === doc.id && (!types || types.includes(e.type))));
+  }, { tag: "Activity", scope: "read", summary: "Activity feed (?type=, cursor pagination)" });
+
+  // ---------- API keys and webhooks
+  r.add("GET", "/v1/vaults/:vault/api-keys", (ctx) => page(ctx, store.list("apiKeys", (k) => k.vaultId === vaultFor(ctx, "owner").id).map(publicKey)), { tag: "Developers", scope: "owner", summary: "API keys" });
+  r.add("POST", "/v1/vaults/:vault/api-keys", (ctx) => {
+    const doc = vaultFor(ctx, "owner");
+    if (ctx.body.member) api.member(doc.id, ctx.body.member);
+    const days = ctx.body.expiresInDays;
+    const out = auth.createKey({ vaultId: doc.id, name: ctx.body.name, scopes: ctx.body.member ? ["agent"] : ctx.body.scopes, memberId: ctx.body.member, expiresAt: days ? new Date(Date.now() + Number(days) * 86_400_000).toISOString() : null, createdBy: by(ctx) });
+    events.emit(doc.id, "api_key.created", { key: out.key.id });
+    return { status: 201, body: out };
+  }, { tag: "Developers", scope: "owner", summary: "Create an API key (secret shown once)", body: { name: "Accounting export", scopes: ["read"], member: "mem_… (agent key instead of scopes)", expiresInDays: 90 } });
+  r.add("DELETE", "/v1/vaults/:vault/api-keys/:id", (ctx) => {
+    const doc = vaultFor(ctx, "owner");
+    const k = store.get("apiKeys", ctx.params.id);
+    if (!k || k.vaultId !== doc.id) throw notFound("API key");
+    store.update("apiKeys", k.id, { revokedAt: new Date().toISOString() });
+    events.emit(doc.id, "api_key.revoked", { key: k.id });
+    return publicKey(store.get("apiKeys", k.id));
+  }, { tag: "Developers", scope: "owner", summary: "Revoke an API key" });
+  r.add("GET", "/v1/vaults/:vault/webhooks", (ctx) => page(ctx, store.list("webhooks", (h) => h.vaultId === vaultFor(ctx, "manage").id && h.active).map(publicWebhook)), { tag: "Webhooks", scope: "manage", summary: "Webhooks" });
+  r.add("POST", "/v1/vaults/:vault/webhooks", (ctx) => ({ status: 201, body: events.createWebhook(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Webhooks", scope: "manage", summary: "Add an endpoint (signing secret shown once)", body: { url: "https://ops.example.com/euthyna", events: ["proposal.created", "request.refused"] } });
+  r.add("DELETE", "/v1/vaults/:vault/webhooks/:id", (ctx) => {
+    const doc = vaultFor(ctx, "manage");
+    const h = store.get("webhooks", ctx.params.id);
+    if (!h || h.vaultId !== doc.id) throw notFound("webhook");
+    store.update("webhooks", h.id, { active: false });
+    return { deleted: true };
+  }, { tag: "Webhooks", scope: "manage", summary: "Delete an endpoint" });
+  r.add("POST", "/v1/vaults/:vault/webhooks/:id/test", (ctx) => {
+    const doc = vaultFor(ctx, "manage");
+    const h = store.get("webhooks", ctx.params.id);
+    if (!h || h.vaultId !== doc.id) throw notFound("webhook");
+    const ev = events.emit(doc.id, "vault.created", { test: true });
+    return { sent: ev.id };
+  }, { tag: "Webhooks", scope: "manage", summary: "Send a test event" });
+  r.add("GET", "/v1/vaults/:vault/webhooks/:id/deliveries", (ctx) => {
+    const doc = vaultFor(ctx, "manage");
+    const h = store.get("webhooks", ctx.params.id);
+    if (!h || h.vaultId !== doc.id) throw notFound("webhook");
+    return page(ctx, store.list("deliveries", (d) => d.webhookId === h.id));
+  }, { tag: "Webhooks", scope: "manage", summary: "Recent deliveries" });
+
+  // ---------- handler
+  const handler = async (req, res) => {
+    const origin = req.headers.origin;
+    const allow = cors === "*" ? "*" : String(cors).split(",").includes(origin) ? origin : null;
+    if (allow) res.setHeader("Access-Control-Allow-Origin", allow);
+    res.setHeader("Access-Control-Allow-Headers", "authorization, content-type, idempotency-key, x-api-key, euthyna-member");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+    if (req.method === "OPTIONS") return res.writeHead(204).end();
+    const url = new URL(req.url, "http://api");
+    const m = r.match(req.method, url.pathname.replace(/\/$/, "") || "/");
+    try {
+      if (m === "method") throw new ApiError(405, "method_not_allowed", "method not allowed");
+      if (!m) throw notFound("route");
+      const { route, params } = m;
+      const ctx = { req, params, query: url.searchParams, body: req.method === "GET" || req.method === "DELETE" ? {} : await readBody(req) };
+      if (route.meta.auth !== "public") ctx.principal = auth.principal(req);
+      const ik = req.method === "POST" && ctx.principal ? idem.key(ctx.principal.id, req) : null;
+      const hit = idem.get(ik);
+      if (hit) return send(res, hit.status, hit.body, { "Idempotent-Replayed": "true" });
+      let out = await route.handler(ctx);
+      if (out && typeof out.then === "function") out = await out;
+      if (out?.data && typeof out.data.then === "function") out = { ...out, data: await out.data };
+      const wrapped = out && typeof out === "object" && Object.keys(out).length === 2 && "status" in out && "body" in out;
+      const status = wrapped ? out.status : 200;
+      const body = wrapped ? out.body : out;
+      idem.set(ik, status, body);
+      send(res, status, body);
+    } catch (e) {
+      const err = e instanceof ApiError ? e : null;
+      if (!err) api.log?.(`${req.method} ${url.pathname}: ${e.stack ?? e}`);
+      send(res, err?.status ?? 500, { error: { code: err?.code ?? "internal", message: err ? err.message : "internal error", ...(err?.details ? { details: err.details } : {}) } });
+    }
+  };
+  handler.router = r;
+  return handler;
+}
+
+export { Auth, identityOf, unauthorized };

@@ -304,8 +304,9 @@ export const roleNoteNullifier = ({ gate, roleSecret, salt }) =>
 
 /** What a vault inserts for a role (`register_role(inner, first note)`), and what the role keeps.
  *  `roleKey`: the role's Stark private key. */
-export function newRole({ gate, vault, roleKey, policy, walletSecret, roleSecret = randomSalt(), epoch = 0n, firstNote = { windowStart: 0n, spent: 0n, salt: randomSalt() } }) {
-  const publicKey = BigInt(ec.starkCurve.getStarkKey(roleKey));
+export function newRole({ gate, vault, roleKey, publicKey: givenKey, policy, walletSecret, roleSecret = randomSalt(), epoch = 0n, firstNote = { windowStart: 0n, spent: 0n, salt: randomSalt() } }) {
+  // `publicKey` alone: the member keeps the private key (it signs each request itself).
+  const publicKey = roleKey ? BigInt(ec.starkCurve.getStarkKey(roleKey)) : BigInt(givenKey);
   const inner = roleInner({ publicKey, policyCommitment: policyCommitment(policy), walletSecret, roleSecret, epoch });
   return {
     vault: BigInt(vault), roleKey, publicKey, policy, walletSecret: BigInt(walletSecret), roleSecret: BigInt(roleSecret), epoch: BigInt(epoch),
@@ -318,11 +319,12 @@ export function newRole({ gate, vault, roleKey, policy, walletSecret, roleSecret
  *  `role`: from `newRole`, with its leaf `index`; `tree`: the current `RoleTree`. `payload`: see
  *  `role_payloads.mjs` (`tx` alone: an EVM transaction). `permission`: one witness, or a list (one
  *  per Solana instruction). */
-export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, payload, note, newSalt, stateBlocks = [], permission }) {
+export function roleRequest({ chainId, gate, role, index, tree, siblings, tx, payload, note, newSalt, stateBlocks = [], permission, signature }) {
   const p = payload ?? { evm: tx };
   const { targets, digest } = payloadTargets(p);
   const leaf = roleLeaf(role.vault, roleInner({ ...role, policyCommitment: policyCommitment(role.policy) }));
-  const sig = ec.starkCurve.sign(`0x${roleRequestHash({ chainId, gate, leaf, payloadHash: digest }).toString(16)}`, role.roleKey);
+  // `signature` ({ r, s }): made by the member over `roleRequestHash` (the service never holds its key).
+  const sig = signature ? { r: BigInt(signature.r), s: BigInt(signature.s) } : ec.starkCurve.sign(`0x${roleRequestHash({ chainId, gate, leaf, payloadHash: digest }).toString(16)}`, role.roleKey);
   const path = siblings ?? tree.siblings(index);
   const permissions = permission === undefined ? [] : Array.isArray(permission) ? permission : [permission];
   return {

@@ -1,0 +1,296 @@
+// The Euthyna API end to end over HTTP, with mocked chains: owners sign in with their wallets,
+// create a hidden vault, servers propose with API keys, owners approve, roles go on chain with
+// their members, an agent asks with its API key and signs with its own key, webhooks are signed.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { keccak256, toHex } from "viem";
+import * as g from "../gate.mjs";
+import * as sh from "../shielded.mjs";
+import { precheck } from "../relayer/bundler.mjs";
+import { ShieldedService } from "../relayer/shielded_service.mjs";
+import { randomBoxKey } from "../state_box.mjs";
+import { createApp } from "../api/app.mjs";
+import { Auth, verifyStark } from "../api/auth.mjs";
+import { chainsFrom } from "../api/chains.mjs";
+import { Events, verifyWebhook } from "../api/events.mjs";
+import { Intents } from "../api/intents.mjs";
+import { Store } from "../api/store.mjs";
+import { VaultApi, diffSpecs } from "../api/vault_api.mjs";
+import { EuthynaClient, generateMemberKey } from "../api/client.mjs";
+
+const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
+const NOW = 1_800_000_000;
+const wait = async (fn, ms = 3000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error("timeout");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+async function setup() {
+  const store = Store.memory();
+  const published = [];
+  const starknet = {
+    chainId: async () => 0x534e5f5345504f4c4941n,
+    provingBlock: async () => 100,
+    blockTimestamp: async () => BigInt(NOW),
+    async publish(calldata) {
+      published.push(calldata);
+      return { transactionHash: `0xabc${published.length}`, blockNumber: 101 };
+    },
+    create: async () => ({ transactionHash: "0xc0ffee", blockNumber: 99 }),
+  };
+  let current;
+  const prover = {
+    async prove() {
+      const next = sh.nextState(current.state, current.action, { newSalt: current.newSalt ?? 7n, now: BigInt(NOW) });
+      return { proof: "p", proofFacts: [], messages: [{ payload: [1n, sh.BATCH_TAG, 1n, 7n, sh.stateCommitment(next), 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n] }] };
+    },
+  };
+  const relayer = { done: new Map(), expected: [], expect(x) { this.expected.push(x); return { key: `k${this.expected.length}` }; } };
+  const shielded = new ShieldedService({ starknet, prover, relayer, contract: 0x5e1e1dn, store: store.kv("shielded"), background: true, salt: () => 7n });
+  const exec = shielded.execute.bind(shielded);
+  shielded.execute = (id) => {
+    current = shielded.proposals.get(String(id));
+    return exec(id);
+  };
+  // The gate: leaves as the vault's proposals insert them; requests checked as the bundler would.
+  const tree = new g.RoleTree();
+  let nextIndex = 0;
+  const submitted = [];
+  const gate = {
+    address: 0x9a7en,
+    chainId: async () => 0x534e5f5345504f4c4941n,
+    async leafIndex(_tx, leaf) {
+      tree.set(nextIndex, leaf);
+      return BigInt(nextIndex++);
+    },
+    roleTree: async () => tree,
+    async submit(q) {
+      const refused = precheck(q, true, NOW);
+      if (refused) throw new Error(`refused: ${refused}`);
+      const ok = verifyStark(q.opening.publicKey, g.roleRequestHash({ chainId: 0x534e5f5345504f4c4941n, gate: 0x9a7en, leaf: q.leaf, payloadHash: q.digest }), { r: q.r, s: q.s });
+      if (!ok) throw new Error("bad member signature");
+      submitted.push(q);
+      return { provedAt: BigInt(NOW), transactionHash: `0xgate${submitted.length}` };
+    },
+  };
+  const chains = chainsFrom({ EVM_RPC_84532: "http://base-sepolia" });
+  const client = () => ({
+    getTransactionCount: async () => 3,
+    getBlock: async () => ({ baseFeePerGas: 1_000_000n }),
+    request: async () => "0x10",
+    estimateGas: async () => 50_000n,
+    getBalance: async () => 10n ** 17n,
+    readContract: async () => 5_000_000n,
+  });
+  const events = new Events({ store, now: () => NOW * 1000 });
+  const auth = new Auth({ store, secret: "s", now: () => NOW * 1000 });
+  let api;
+  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id) });
+  api = new VaultApi({
+    store, events, intents, chains, shielded, relayer, gate, boxKey: await randomBoxKey(), now: () => NOW * 1000,
+    wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
+  });
+  const server = http.createServer(createApp({ api, auth, events })).listen(0);
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return { store, api, server, baseUrl, relayer, submitted, published, shielded };
+}
+
+const owners = () => [privateKeyToAccount(generatePrivateKey()), privateKeyToAccount(generatePrivateKey())];
+const idle = (api) => api.shielded.queue;
+
+test("owners, API keys, proposals, roles, members and an agent, over HTTP", async () => {
+  const { baseUrl, server, api, relayer, submitted, store } = await setup();
+  try {
+    const [a, b] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl, account: a });
+    const B = await EuthynaClient.signIn({ baseUrl, account: b });
+    const box = await randomBoxKey();
+
+    // A vault: two owners, two signatures; hidden (only a commitment on chain).
+    const vault = await A.vaults.create({ name: "Treasury", owners: [{ address: a.address, name: "Alex" }, { address: b.address, name: "Maya" }], threshold: 2, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    assert.equal(vault.threshold, 2);
+    assert.equal(vault.owners[1].name, "Maya");
+    assert.match(vault.wallets[0].address, /^0x[0-9a-f]{40}$/);
+    assert.equal((await B.vaults.list()).data.length, 1);
+    const stranger = await EuthynaClient.signIn({ baseUrl, account: privateKeyToAccount(generatePrivateKey()) });
+    await assert.rejects(stranger.vaults.get(vault.id), (e) => e.status === 404);
+    await assert.rejects(new EuthynaClient({ baseUrl }).vaults.list(), (e) => e.status === 401);
+
+    // A server key: proposes, never approves; a read-only key cannot propose.
+    const { secret } = await A.apiKeys(vault.id).create({ name: "Back office", scopes: ["read", "propose"] });
+    const reader = (await A.apiKeys(vault.id).create({ name: "Export", scopes: ["read"] })).secret;
+    await assert.rejects(B.apiKeys(vault.id).create({ name: "x", scopes: ["agent"] }), (e) => e.status === 400);
+    const server_ = new EuthynaClient({ baseUrl, apiKey: secret });
+    const payee = await A.payees(vault.id).create({ name: "Inkwell", address: "0x41a3000000000000000000000000000000000007" });
+    const p = await server_.proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "USDC", amount: "2000", to: payee.id, note: "INK-2041" });
+    assert.equal(p.status, "pending");
+    assert.equal(p.title, "Send 2000 USDC to Inkwell");
+    assert.equal(p.details.amountRaw, "2000000000");
+    assert.equal(p.transaction.to, USDC);
+    assert.equal(p.transaction.nonce, 3);
+    assert.equal(p.waitingFor.length, 2);
+    await assert.rejects(new EuthynaClient({ baseUrl, apiKey: reader }).proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "ETH", amount: "1", to: payee.address }), (e) => e.status === 403 && /propose/.test(e.message));
+    await assert.rejects(server_.proposals(vault.id).create({ type: "transfer", chain: 1, asset: "ETH", amount: "1", to: payee.address }), (e) => e.status === 400 && /not served/.test(e.message));
+    // A second payment takes the next nonce.
+    const p2 = await server_.proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "ETH", amount: "0.01", to: payee.address });
+    assert.equal(p2.transaction.nonce, 4);
+
+    // Owners approve with their wallets; the server key relays nothing it could forge.
+    await assert.rejects(server_.proposals(vault.id).addApproval(p.id, a.address, "0x" + "11".repeat(65)), (e) => e.status === 422);
+    await A.proposals(vault.id).approve(p.id, a);
+    const done = await B.proposals(vault.id).approve(p.id, b);
+    assert.ok(["queued", "proving", "published"].includes(done.status));
+    await idle(api);
+    assert.equal((await A.proposals(vault.id).get(p.id)).status, "published");
+    assert.equal((await A.vaults.get(vault.id)).nonce, 1);
+    // The other payment was on the old state: it comes back, to approve again.
+    const old = await A.proposals(vault.id).get(p2.id);
+    assert.equal(old.status, "stale");
+    assert.ok(old.replacedBy);
+    const again = await A.proposals(vault.id).get(old.replacedBy);
+    assert.equal(again.transaction.nonce, 4);
+
+    // A role from JSON (a transfer allowance and a custom call), simulated, given to an agent.
+    const role = await A.roles(vault.id).create({
+      name: "Payments agent",
+      permissions: [
+        { type: "transfer", chain: 84532, tokens: ["USDC"], recipients: [payee.id] },
+        { type: "call", chain: 84532, to: "0x7a25000000000000000000000000000000003f01", label: "Vendor escrow", function: "deposit(address token,uint256 amount,bytes memo)", where: { memo: { maxLength: 64 } }, $spend: { token: "token", amount: "amount", tokens: ["USDC"] } },
+      ],
+      limits: { budget: { amountUsd: "100", periodDays: 1 }, maxNetworkFee: "0.01" },
+    });
+    assert.equal(role.status, "draft");
+    assert.equal(role.permissions.length, 2);
+    assert.equal(role.wallet, vault.wallets[0].address);
+    const sim = await A.roles(vault.id).simulate(role.id, { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "50", to: payee.id } });
+    assert.equal(sim.allowed, true);
+    assert.equal(sim.chargedUsd, "50");
+    const over = await A.roles(vault.id).simulate(role.id, { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "150", to: payee.id } });
+    assert.equal(over.allowed, false);
+    assert.equal(over.checks.find((c) => !c.ok).label, "Within the budget");
+    const elsewhere = await A.roles(vault.id).simulate(role.id, { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" } });
+    assert.equal(elsewhere.allowed, false);
+    await assert.rejects(A.roles(vault.id).create({ name: "bad", permissions: [{ protocol: "uniswap", chain: 84532, params: { tokensIn: ["WETH"], tokensOut: ["USDC"] } }] }), (e) => e.status === 400 && /WETH/.test(e.message));
+
+    const added = await A.members(vault.id).add(role.id, { name: "Treasury agent", apiKey: { expiresInDays: 30 } });
+    assert.ok(added.privateKey && added.apiKeySecret);
+    assert.equal(added.member.status, "pending");
+    await A.proposals(vault.id).approve(added.proposal.id, a);
+    await B.proposals(vault.id).approve(added.proposal.id, b);
+    await idle(api);
+    const member = await A.members(vault.id).get(added.member.id);
+    assert.equal(member.status, "active");
+    assert.equal(member.budget.limitUsd, "100");
+    assert.equal((await A.roles(vault.id).get(role.id)).status, "active");
+
+    // The agent: its API key authenticates, its own key signs; refused requests never reach a proof.
+    const agent = new EuthynaClient({ baseUrl, apiKey: added.apiKeySecret, memberKey: added.privateKey });
+    const me = await agent.member.me();
+    assert.equal(me.role.name, "Payments agent");
+    await assert.rejects(agent.vaults.get(vault.id), (e) => e.status === 404);
+    const refused = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" });
+    assert.equal(refused.status, "refused");
+    const sent = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "40", to: payee.id }, { note: "weekly" });
+    assert.ok(["queued", "proving", "published"].includes(sent.status));
+    await wait(() => submitted.length === 1);
+    const req = await wait(async () => {
+      const r = await agent.member.get(sent.id);
+      return r.status === "published" && r;
+    });
+    assert.equal(req.chargedUsd, "40");
+    // The transaction takes the nonce after the open owner payment (same wallet).
+    assert.equal(req.transaction.nonce, 5);
+    relayer.done.set(`k${relayer.expected.length}`, { broadcast: "0xfeed" });
+    await api.tick();
+    const executed = await agent.member.get(sent.id);
+    assert.equal(executed.status, "executed");
+    assert.equal(executed.transactionHash, "0xfeed");
+    assert.equal((await A.members(vault.id).get(added.member.id)).budget.spentUsd, "40");
+    // A wrong signature is refused.
+    const pendingReq = await agent.post("/v1/member/requests", { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "1", to: payee.id } });
+    await assert.rejects(agent.post(`/v1/member/requests/${pendingReq.id}/signature`, { r: "0x1", s: "0x2" }), (e) => e.status === 422);
+    // Paused: refused at once.
+    await A.members(vault.id).pause(added.member.id);
+    await assert.rejects(agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "1", to: payee.id }), (e) => e.status === 422 && e.code === "member_inactive");
+    await A.members(vault.id).resume(added.member.id);
+
+    // Role update: the draft differs, published as a proposal per member, applied on approval.
+    const edited = await A.roles(vault.id).update(role.id, { limits: { budget: { amountUsd: "500", periodDays: 1 }, maxNetworkFee: "0.01" } });
+    assert.equal(edited.status, "changed");
+    assert.equal(edited.changes[0].what, "limits");
+    const pub = await A.roles(vault.id).publish(role.id);
+    assert.equal(pub.proposals.length, 1);
+    // The open payment proposal is stale once this runs; approve the role update.
+    await A.proposals(vault.id).approve(pub.proposals[0].id, a);
+    await B.proposals(vault.id).approve(pub.proposals[0].id, b);
+    await idle(api);
+    const updated = await A.roles(vault.id).get(role.id);
+    assert.equal(updated.status, "active");
+    assert.equal(updated.limits.budgetUsd, "500");
+    assert.equal(store.get("members", added.member.id).leaf.epoch, 1n);
+
+    // Activity feed.
+    const feed = await A.events(vault.id, { limit: 200 });
+    for (const t of ["vault.created", "proposal.created", "proposal.executed", "member.added", "request.executed", "request.refused", "role.updated"]) assert.ok(feed.data.some((e) => e.type === t), t);
+  } finally {
+    server.close();
+  }
+});
+
+test("webhooks are signed; idempotent POSTs; OpenAPI; encrypted store; role diffs", async () => {
+  const { baseUrl, server } = await setup();
+  const got = [];
+  const sink = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      got.push({ header: req.headers["euthyna-signature"], body });
+      res.end("ok");
+    });
+  }).listen(0);
+  try {
+    const [a] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl, account: a });
+    const box = await randomBoxKey();
+    const vault = await A.vaults.create({ name: "Ops", owners: [{ address: a.address }], threshold: 1, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    const { secret, webhook } = await A.webhooks(vault.id).create({ url: `http://127.0.0.1:${sink.address().port}/hook`, events: ["payee.created"] });
+    assert.match(secret, /^whsec_/);
+    assert.equal(webhook.secret, undefined);
+    const body = { name: "Atlas", address: "0x7000000000000000000000000000000000000009" };
+    const one = await A.request("POST", `/v1/vaults/${vault.id}/payees`, body, { idempotencyKey: "abc" });
+    const two = await A.request("POST", `/v1/vaults/${vault.id}/payees`, body, { idempotencyKey: "abc" });
+    assert.equal(one.id, two.id);
+    assert.equal((await A.payees(vault.id).list()).data.length, 1);
+    await wait(() => got.length === 1);
+    assert.ok(verifyWebhook({ secret, header: got[0].header, body: got[0].body, now: NOW * 1000 }));
+    assert.ok(!verifyWebhook({ secret: "whsec_other", header: got[0].header, body: got[0].body, now: NOW * 1000 }));
+    assert.equal(JSON.parse(got[0].body).type, "payee.created");
+    const doc = await (await fetch(`${baseUrl}/v1/openapi.json`)).json();
+    assert.equal(doc.openapi, "3.1.0");
+    assert.ok(doc.paths["/v1/member/requests"].post);
+    assert.equal(doc.paths["/v1/vaults/{vault}/proposals"].post["x-scope"], "propose");
+  } finally {
+    server.close();
+    sink.close();
+  }
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const file = `${os.tmpdir()}/euthyna-store-${process.pid}.json`;
+  const key = "11".repeat(32);
+  const s = Store.open({ file, key });
+  s.put("vaults", { id: "0x1", state: { salt: 5n } });
+  assert.ok(fs.readFileSync(file, "utf8").startsWith("EUTHYNA_STORE_V1:"));
+  assert.equal(Store.open({ file, key }).get("vaults", "0x1").state.salt, 5n);
+  assert.throws(() => Store.open({ file }), /encrypted/);
+  fs.unlinkSync(file);
+  const d = diffSpecs({ name: "r", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensOut: ["USDC"] } }, { type: "call", chain: 1, to: "0x1", function: "f()" }] }, { name: "r", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensOut: ["USDC", "cbBTC"] } }, { protocol: "aave", chain: 8453 }] });
+  assert.deepEqual(d.map((x) => x.change).sort(), ["added", "modified", "removed"]);
+  assert.ok(generateMemberKey().publicKey.startsWith("0x"));
+});

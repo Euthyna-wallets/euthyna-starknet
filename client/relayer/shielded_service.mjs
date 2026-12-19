@@ -37,8 +37,11 @@ export const decodeStore = (text) =>
 export class ShieldedService {
   /** `store`: { load() -> text | null, save(text) } keeps the proposals across restarts (they hold
    *  vault states: keep it private, mode 0600). */
-  constructor({ starknet, prover, relayer, contract, log = () => {}, salt = v.randomSecret, store }) {
-    Object.assign(this, { starknet, prover, relayer, contract: BigInt(contract), log, salt, store });
+  /** `background`: approvals return at once, the proof runs in a queue (one at a time);
+   *  `onPublished(proposal, nextState)`, `onFailed(proposal)`: hooks of the API layer. */
+  constructor({ starknet, prover, relayer, contract, log = () => {}, salt = v.randomSecret, store, background = false, onPublished, onFailed }) {
+    Object.assign(this, { starknet, prover, relayer, contract: BigInt(contract), log, salt, store, background, onPublished, onFailed });
+    this.queue = Promise.resolve();
     this.proposals = new Map();
     this.next = 1;
     const saved = store?.load();
@@ -47,7 +50,7 @@ export class ShieldedService {
       this.next = next;
       for (const p of proposals) {
         // Interrupted mid-way: run again on retry.
-        if (p.status === "proving") p.status = "failed";
+        if (p.status === "proving" || p.status === "queued") p.status = "failed";
         this.proposals.set(p.id, p);
         // Published signature requests still waiting for NEAR: the watcher picks them up again.
         if (p.status === "published" && p.action.SignForeign && this.relayer && p.foreign && !p.result) this.watch(p);
@@ -73,7 +76,9 @@ export class ShieldedService {
     return this.starknet.create(sh.stateCommitment(state), blob);
   }
 
-  async propose({ state, action, recipients, foreign }) {
+  /** `newSalt` and `after`: a proposal chained after another (its `state` is the other's next state,
+   *  sealed with `newSalt`): the owners approve both at once, they run in order. `meta`: kept as is. */
+  async propose({ state, action, recipients, foreign, newSalt, after, meta }) {
     if (!recipients?.length) throw new Error("recipients: the owners' and guardians' box keys (the next state is sealed for them)");
     const commitment = sh.stateCommitment(state);
     const digest = sh.approvalDigest({ chainId: await this.starknet.chainId(), contract: this.contract, commitment, actionHash: sh.actionHash(action) });
@@ -85,10 +90,16 @@ export class ShieldedService {
     }
     const id = String(this.next++);
     const { who, list, threshold } = approversOf(state, action);
-    this.proposals.set(id, { id, state, action, recipients, foreign, commitment, digest, approvals: [], who, approvers: list, threshold, status: "pending" });
+    if (after !== undefined) {
+      const prev = this.proposals.get(String(after));
+      if (!prev || ["failed", "stale", "cancelled"].includes(prev.status)) throw new Error("cannot chain after that proposal");
+      if (newSalt === undefined) throw new Error("a chained proposal fixes its predecessor's newSalt");
+    }
+    const createdAt = new Date().toISOString();
+    this.proposals.set(id, { id, state, action, recipients, foreign, commitment, digest, approvals: [], who, approvers: list, threshold, status: "pending", createdAt, ...(newSalt !== undefined ? { newSalt: BigInt(newSalt) } : {}), ...(after !== undefined ? { after: String(after) } : {}), ...(meta ? { meta } : {}) });
     this.persist();
     this.log(`proposal ${id}: ${Object.keys(action)[0]}, ${threshold} approval(s) needed`);
-    if (threshold === 0) await this.execute(id);
+    if (threshold === 0) await this.ready(id);
     return { id, digest: hex(digest), threshold };
   }
 
@@ -121,10 +132,35 @@ export class ShieldedService {
       const who = await recoverMessageAddress({ message, signature: `0x${sig.r.slice(2).padStart(64, "0")}${sig.s.slice(2).padStart(64, "0")}${(27 + sig.yParity).toString(16)}` });
       if (BigInt(who) !== s.id) throw new Error("signature from another key");
     }
-    p.approvals.push({ signer: s, signature: signature.map(BigInt) });
+    p.approvals.push({ signer: s, signature: signature.map(BigInt), at: new Date().toISOString() });
     this.persist();
-    if (p.approvals.length >= p.threshold) await this.execute(p.id);
+    if (p.approvals.length >= p.threshold) await this.ready(p.id);
     return { approvals: p.approvals.length, threshold: p.threshold, status: p.status };
+  }
+
+  /** Approved: runs now, or after its predecessor (chained), in the background if configured. */
+  async ready(id) {
+    const p = this.proposals.get(String(id));
+    const prev = p.after && this.proposals.get(p.after);
+    if (prev && prev.status !== "published") {
+      p.status = "approved";
+      this.persist();
+      return;
+    }
+    if (!this.background) return this.execute(p.id);
+    p.status = "queued";
+    this.persist();
+    this.queue = this.queue.then(() => this.execute(p.id)).catch(() => {});
+  }
+
+  /** Off the table: by an owner (cancelled) or because the vault moved on (stale). */
+  drop(id, status, extra = {}) {
+    const p = this.proposals.get(String(id));
+    if (!p) throw new Error("unknown proposal");
+    if (!["pending", "approved", "failed"].includes(p.status)) throw new Error(`proposal ${p.status}`);
+    Object.assign(p, { status, ...extra });
+    this.persist();
+    for (const next of this.proposals.values()) if (next.after === p.id && ["pending", "approved"].includes(next.status)) this.drop(next.id, status, { reason: "its predecessor was dropped" });
   }
 
   /** A proposal whose proof or publication failed (prover restart, RPC, gas): run it again. */
@@ -134,17 +170,19 @@ export class ShieldedService {
     if (p.status !== "failed") throw new Error(`proposal ${p.status}`);
     if (p.approvals.length < p.threshold) throw new Error("not approved yet");
     delete p.error;
-    await this.execute(p.id);
+    await this.ready(p.id);
     return this.get(p.id);
   }
 
   async execute(id) {
     const p = this.proposals.get(String(id));
+    if (!["pending", "approved", "queued", "failed"].includes(p.status)) return p;
     p.status = "proving";
     try {
       const block = await this.starknet.provingBlock();
+      this.log(`proposal ${id}: proving against block ${block}`);
       const now = BigInt(await this.starknet.blockTimestamp(block));
-      const newSalt = this.salt();
+      const newSalt = p.newSalt ?? this.salt();
       const next = sh.nextState(p.state, p.action, { newSalt, now });
       const blob = await sealState({ state: next, recipients: p.recipients });
       const request = { state: p.state, action: p.action, approvals: p.approvals, newSalt, blobHash: sh.blobHash(blob) };
@@ -160,14 +198,20 @@ export class ShieldedService {
       Object.assign(p, { status: "published", transactionHash: published.transactionHash, blockNumber: published.blockNumber, next: sh.stateCommitment(next) });
       this.log(`proposal ${id} published ${published.transactionHash}`);
       if (p.action.SignForeign && this.relayer) this.watch(p);
+      p.publishedAt = new Date().toISOString();
       this.persist();
+      await this.onPublished?.(p, next);
+      // Chained proposals approved meanwhile run now.
+      for (const n of this.proposals.values()) if (n.after === p.id && n.status === "approved") await this.ready(n.id);
       return p;
     } catch (e) {
       p.status = "failed";
-      p.error = String(e.message).slice(0, 300);
+      p.error = String(e.message).slice(0, 2000);
       this.persist();
       this.log(`proposal ${id} failed: ${p.error}`);
-      throw e;
+      await this.onFailed?.(p);
+      if (!this.background) throw e;
+      return p;
     }
   }
 

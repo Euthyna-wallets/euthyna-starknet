@@ -1,0 +1,790 @@
+// The API's domain: vaults, proposals (what the owners approve), owners and recovery, roles and
+// their members, members' requests, payees. HTTP lives in app.mjs; this is plain methods, tested
+// offline with mocked chains.
+//
+// Trust: the service holds the vaults' states and the roles' hidden policies (its prover sees them
+// anyway). It cannot move funds: every action needs the owners' signatures, every member request
+// the member's own key, and the proofs check both.
+import { formatUnits } from "viem";
+import * as g from "../gate.mjs";
+import * as sh from "../shielded.mjs";
+import * as v from "../vault.mjs";
+import { checkCall } from "../permissions/evaluate.mjs";
+import { payloadTargets } from "../role_payloads.mjs";
+import { verifyStark, ownerIdentity } from "./auth.mjs";
+import { ApiError, bad, conflict, notFound } from "./http.mjs";
+import { compileRole, describe, makeContext } from "./roles.mjs";
+import { newId } from "./store.mjs";
+
+const hex = (x) => `0x${BigInt(x).toString(16)}`;
+const usd = (micro) => formatUnits(BigInt(micro ?? 0), 6);
+const iso = (s) => new Date(Number(s) * 1000).toISOString();
+const MASK = (1n << 128n) - 1n;
+const OPEN = new Set(["pending", "approved", "queued", "proving"]);
+const unprocessable = (code, message, details) => new ApiError(422, code, message, details);
+
+/** 65-byte EIP-191 signature (hex) -> the five felts the vault checks. Felts pass through. */
+export function ethSignatureFelts(signature) {
+  if (Array.isArray(signature)) return signature.map(BigInt);
+  const h = String(signature ?? "").replace(/^0x/, "");
+  if (h.length !== 130) throw bad("signature: 65 bytes hex (personal_sign of the digest)");
+  const r = BigInt(`0x${h.slice(0, 64)}`);
+  const s = BigInt(`0x${h.slice(64, 128)}`);
+  const y = parseInt(h.slice(128, 130), 16);
+  return [r & MASK, r >> 128n, s & MASK, s >> 128n, BigInt(y >= 27 ? y - 27 : y)];
+}
+
+const ethOwner = (o, what) => {
+  const address = typeof o === "string" ? o : o?.address;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address ?? "")) throw bad(`${what}: { address } (Ethereum)`);
+  return { owner: v.owner(v.OWNER_ETHEREUM, address), name: typeof o === "object" ? o.name ?? null : null, identity: `eth:${address.toLowerCase()}` };
+};
+
+export class VaultApi {
+  /**
+   * `shielded`: ShieldedService; `wallets.address(path, domain)`: NEAR-derived address;
+   * `gate`: { address, chainId(), leafIndex(txHash, leaf), roleTree(), submit(request) -> entry };
+   * `relayer`: { expect, done }; `boxKey`: the service's own box key (always a recipient, so the
+   * service can rebuild a vault from the chain); `solana`: cluster name of the vaults' Solana wallet.
+   */
+  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, solana = "solana-devnet", now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, solana, now, log });
+    shielded.onPublished = (p, next) => this.published(p, next);
+    shielded.onFailed = (p) => this.failed(p);
+    this.memberQueues = new Map();
+  }
+
+  // ------------------------------------------------------------------ vaults
+
+  vault(id) {
+    const doc = this.store.get("vaults", hex(id));
+    if (!doc) throw notFound("vault");
+    return doc;
+  }
+
+  async createVault(body, identity) {
+    const owners = (body.owners ?? []).map((o, i) => ethOwner(o, `owners[${i}]`));
+    if (!owners.length) throw bad("owners: at least one");
+    if (new Set(owners.map((o) => o.identity)).size !== owners.length) throw bad("owners: duplicates");
+    if (identity && !owners.some((o) => o.identity === identity)) throw bad("you must be one of the owners");
+    const threshold = Number(body.threshold ?? 1);
+    if (!Number.isInteger(threshold) || threshold < 1 || threshold > owners.length) throw bad(`threshold: 1 to ${owners.length}`);
+    const guardians = (body.guardians ?? []).map((o, i) => ethOwner(o, `guardians[${i}]`));
+    const guardianThreshold = Number(body.guardianThreshold ?? (guardians.length ? guardians.length : 0));
+    if (guardians.length && (guardianThreshold < 1 || guardianThreshold > guardians.length)) throw bad(`guardianThreshold: 1 to ${guardians.length}`);
+    const config = { owners: owners.map((o) => o.owner), threshold, guardians: guardians.map((o) => o.owner), guardianThreshold, adminDelay: BigInt(Math.round(Number(body.adminDelayHours ?? 0) * 3600)), recoveryDelay: BigInt(Math.round(Number(body.recoveryDelayDays ?? (guardians.length ? 7 : 0)) * 86400)) };
+    const state = { idSeed: v.randomSecret(), config, nonce: 0n, pendingKind: 0n, pendingHash: 0n, pendingAfter: 0n, salt: v.randomSecret() };
+    const recipients = this.recipientsFrom(body.boxKeys ?? []);
+    const { transactionHash } = await this.shielded.create({ state, recipients });
+    const id = hex(sh.vaultId(state.idSeed));
+    const names = Object.fromEntries([...owners, ...guardians].filter((o) => o.name).map((o) => [o.identity, o.name]));
+    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), recipients: recipients.map((r) => Buffer.from(r).toString("hex")), names, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), creationTx: transactionHash, walletIndex: 0 };
+    doc.wallets = await this.deriveWallets(state);
+    this.store.put("vaults", doc);
+    this.events.emit(id, "vault.created", { transactionHash });
+    return this.vaultView(doc);
+  }
+
+  recipientsFrom(keys) {
+    const list = keys.map((k, i) => {
+      const b = Buffer.from(String(k).replace(/^0x/, ""), "hex");
+      if (b.length !== 65 && b.length !== 32) throw bad(`boxKeys[${i}]: a public box key (hex)`);
+      return Uint8Array.from(b);
+    });
+    if (this.boxKey) list.push(this.boxKey.publicKey);
+    if (!list.length) throw bad("boxKeys: at least one owner's box key");
+    return list;
+  }
+
+  walletSecretOf(state, index = 0) {
+    return v.walletSecret({ seed: state.idSeed, chain: 1, index });
+  }
+
+  async deriveWallets(state, index = 0) {
+    const vaultId = sh.vaultId(state.idSeed);
+    const secret = this.walletSecretOf(state, index);
+    const evm = await this.wallets.address(v.walletPath({ vault: vaultId, walletSecret: secret, domain: 0n, chain: 1 }), 0n);
+    const sol = await this.wallets
+      .address(v.walletPath({ vault: vaultId, walletSecret: v.walletSecret({ seed: state.idSeed, chain: this.solana, index }), domain: 1n, chain: this.solana }), 1n)
+      .catch(() => null);
+    return { evm: evm.address ?? evm, ...(sol ? { solana: sol.address ?? sol, solanaCluster: this.solana } : {}) };
+  }
+
+  vaultView(doc) {
+    const c = doc.state.config;
+    const person = (o) => ({ address: BigInt(o.kind) === 1n ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : null, kind: ["starknet", "ethereum", "passkey", "email"][Number(o.kind)] ?? String(o.kind), name: doc.names?.[ownerIdentity(o)] ?? null });
+    const pending = BigInt(doc.state.pendingKind) === 0n ? null : { kind: BigInt(doc.state.pendingKind) === sh.PENDING.config ? "owners_change" : "recovery", appliesAt: iso(doc.state.pendingAfter), change: doc.pendingChange ?? null };
+    return {
+      id: doc.id, name: doc.name, owners: c.owners.map(person), threshold: Number(c.threshold), guardians: (c.guardians ?? []).map(person), guardianThreshold: Number(c.guardianThreshold ?? 0),
+      adminDelayHours: Number(c.adminDelay ?? 0) / 3600, recoveryDelayDays: Number(c.recoveryDelay ?? 0) / 86400, pending,
+      wallets: [{ chain: "evm", address: doc.wallets?.evm ?? null, chains: Object.keys(this.chains).map(Number) }, ...(doc.wallets?.solana ? [{ chain: doc.wallets.solanaCluster, address: doc.wallets.solana }] : [])],
+      createdAt: doc.createdAt, nonce: Number(doc.state.nonce),
+    };
+  }
+
+  rename(id, { name, names }) {
+    const doc = this.vault(id);
+    this.store.update("vaults", doc.id, (d) => ({ name: name ?? d.name, names: { ...d.names, ...(names ?? {}) } }));
+    return this.vaultView(doc);
+  }
+
+  /** An owner adds their box key: the next sealed states open with it too. */
+  addBoxKey(id, key) {
+    const doc = this.vault(id);
+    const k = Buffer.from(String(key ?? "").replace(/^0x/, ""), "hex").toString("hex");
+    if (k.length !== 130 && k.length !== 64) throw bad("boxKey: a public box key (hex)");
+    if (!doc.recipients.includes(k)) this.store.update("vaults", doc.id, (d) => ({ recipients: [...d.recipients, k] }));
+    return { recipients: doc.recipients.length };
+  }
+
+  async balances(id, { chain } = {}) {
+    const doc = this.vault(id);
+    return this.balancesOf(doc.wallets.evm, chain);
+  }
+
+  async balancesOf(address, chain) {
+    const list = chain ? [this.intents.chain(chain)] : Object.values(this.chains);
+    const erc20 = [{ type: "function", name: "balanceOf", stateMutability: "view", inputs: [{ name: "a", type: "address" }], outputs: [{ type: "uint256" }] }];
+    return Promise.all(
+      list.map(async (c) => {
+        const client = this.intents.client(c);
+        const native = await client.getBalance({ address }).catch(() => null);
+        const tokens = await Promise.all(Object.values(c.tokens).map(async (t) => ({ symbol: t.symbol, address: t.address, decimals: t.decimals, balance: await client.readContract({ address: t.address, abi: erc20, functionName: "balanceOf", args: [address] }).then((x) => formatUnits(x, t.decimals)).catch(() => null) })));
+        return { chain: c.id, name: c.name, address, native: { symbol: c.symbol, balance: native === null ? null : formatUnits(native, 18) }, tokens };
+      }),
+    );
+  }
+
+  // ------------------------------------------------------------------ proposals
+
+  rawProposal(vaultId, id) {
+    const p = this.shielded.proposals.get(String(id));
+    if (!p || hex(sh.vaultId(p.state.idSeed)) !== hex(vaultId)) throw notFound("proposal");
+    return p;
+  }
+
+  proposalView(p) {
+    const doc = this.store.get("vaults", hex(sh.vaultId(p.state.idSeed)));
+    const name = (o) => doc?.names?.[ownerIdentity(o)] ?? null;
+    const addr = (o) => (BigInt(o.kind) === 1n ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : hex(o.id));
+    const result = p.result ?? (p.requestKey ? this.relayer?.done.get(p.requestKey) : null);
+    const chain = p.foreign?.evmTx ? this.chains[Number(p.foreign.evmTx.chainId)] : null;
+    const broadcast = typeof result?.broadcast === "string" ? result.broadcast : null;
+    return {
+      id: p.id, vaultId: doc?.id ?? null, kind: p.meta?.kind ?? Object.keys(p.action)[0], title: p.meta?.title ?? Object.keys(p.action)[0], status: p.status,
+      details: p.meta?.view ?? null, note: p.meta?.note ?? null,
+      transaction: p.foreign?.evmTx ? { ...p.foreign.evmTx, value: String(p.foreign.evmTx.value), gas: String(p.foreign.evmTx.gas), maxFeePerGas: String(p.foreign.evmTx.maxFeePerGas), maxPriorityFeePerGas: String(p.foreign.evmTx.maxPriorityFeePerGas), signingHash: p.meta?.signingHash ?? null } : null,
+      digest: `0x${BigInt(p.digest).toString(16).padStart(64, "0")}`, threshold: p.threshold, approvers: p.who,
+      approvals: p.approvals.map((a) => ({ address: addr(a.signer), name: name(a.signer), at: a.at ?? null })),
+      waitingFor: p.approvers.filter((o) => !p.approvals.some((a) => BigInt(a.signer.kind) === BigInt(o.kind) && BigInt(a.signer.id) === BigInt(o.id))).map((o) => ({ address: addr(o), name: name(o) })),
+      createdBy: p.meta?.createdBy ?? null, createdAt: p.createdAt ?? null, publishedAt: p.publishedAt ?? null, after: p.after ?? null, replacedBy: p.replacedBy ?? null,
+      starknetTransaction: p.transactionHash ?? null, error: p.error ?? p.reason ?? null,
+      result: p.action.SignForeign ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
+    };
+  }
+
+  listProposals(vaultId, { status } = {}) {
+    const id = hex(vaultId);
+    return [...this.shielded.proposals.values()].filter((p) => hex(sh.vaultId(p.state.idSeed)) === id && (!status || status.split(",").includes(p.status))).map((p) => this.proposalView(p));
+  }
+
+  /** EVM nonces already promised (open proposals and requests) on a wallet and chain. */
+  nextNonce(address, chainId) {
+    let next = 0;
+    const a = String(address).toLowerCase();
+    for (const p of this.shielded.proposals.values()) {
+      const tx = p.foreign?.evmTx;
+      if (tx && Number(tx.chainId) === Number(chainId) && String(p.meta?.from ?? "").toLowerCase() === a && (OPEN.has(p.status) || (p.status === "published" && !p.result))) next = Math.max(next, Number(tx.nonce) + 1);
+    }
+    for (const r of this.store.list("requests", (x) => String(x.from).toLowerCase() === a && Number(x.transaction?.chainId) === Number(chainId) && ["awaiting_signature", "queued", "proving", "published"].includes(x.status))) next = Math.max(next, Number(r.transaction.nonce) + 1);
+    return next;
+  }
+
+  async propose(vaultId, { action, foreign, meta, after, newSalt }) {
+    const doc = this.vault(vaultId);
+    if (BigInt(doc.state.pendingKind) !== 0n && (action.ProposeConfig || action.ProposeRecovery)) throw conflict("a change of owners is already pending");
+    const state = after ? meta.predictedState : doc.state;
+    const out = await this.shielded.propose({ state, action, recipients: doc.recipients.map((k) => Uint8Array.from(Buffer.from(k, "hex"))), foreign, newSalt, after, meta: { ...meta, predictedState: undefined } });
+    const p = this.shielded.proposals.get(out.id);
+    this.events.emit(doc.id, "proposal.created", { proposal: p.id, kind: meta.kind, title: meta.title });
+    return this.proposalView(p);
+  }
+
+  /** A payment or a contract call from the vault's wallet. */
+  async proposeTransaction(vaultId, body, by) {
+    const doc = this.vault(vaultId);
+    const from = doc.wallets.evm;
+    const chainId = Number(body.chain);
+    const built = await this.intents.build(doc.id, body, { from, minNonce: this.nextNonce(from, chainId) });
+    const { tx, view, signingHash } = built;
+    const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state), domain: 0n, chain: tx.chainId, payload: signingHash.slice(2) } };
+    const title = view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
+    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { kind: view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee }, note: body.note ?? null, createdBy: by, from, signingHash } });
+  }
+
+  async approve(vaultId, id, { address, signature, signer }) {
+    const p = this.rawProposal(vaultId, id);
+    const who = signer ?? { kind: 1, id: address };
+    if (!who.id) throw bad("address: the approving owner's address");
+    try {
+      await this.shielded.approve(p.id, { signer: who, signature: ethSignatureFelts(signature) });
+    } catch (e) {
+      throw unprocessable("approval_refused", e.message);
+    }
+    this.events.emit(this.vault(vaultId).id, "proposal.approved", { proposal: p.id, by: String(who.id), approvals: p.approvals.length, threshold: p.threshold });
+    return this.proposalView(p);
+  }
+
+  cancel(vaultId, id, by) {
+    const p = this.rawProposal(vaultId, id);
+    try {
+      this.shielded.drop(p.id, "cancelled", { cancelledBy: by });
+    } catch (e) {
+      throw conflict(e.message);
+    }
+    this.events.emit(this.vault(vaultId).id, "proposal.cancelled", { proposal: p.id, by });
+    return this.proposalView(p);
+  }
+
+  async retry(vaultId, id) {
+    const p = this.rawProposal(vaultId, id);
+    try {
+      await this.shielded.retry(p.id);
+    } catch (e) {
+      throw conflict(e.message);
+    }
+    return this.proposalView(p);
+  }
+
+  /** Hook: a proposal is on chain. The vault moves to the next state; effects apply. */
+  async published(p, next) {
+    const vaultId = hex(sh.vaultId(p.state.idSeed));
+    const doc = this.store.get("vaults", vaultId);
+    if (!doc) return;
+    const old = doc.commitment;
+    const patch = { state: next, commitment: sh.stateCommitment(next) };
+    if (p.action.ProposeConfig || p.action.ProposeRecovery) patch.pendingChange = p.meta?.change ?? null;
+    if (p.action.CancelPending || p.action.ApplyPending) patch.pendingChange = null;
+    this.store.update("vaults", vaultId, patch);
+    try {
+      await this.applyEffects(p, doc);
+    } catch (e) {
+      this.log(`effects of proposal ${p.id}: ${e.message}`);
+    }
+    this.events.emit(vaultId, "proposal.executed", { proposal: p.id, kind: p.meta?.kind, starknetTransaction: p.transactionHash });
+    if (p.action.ApplyPending) this.events.emit(vaultId, "owners.changed", { proposal: p.id });
+    // Other proposals on the old state can no longer run: they come back on the new one, to approve again.
+    for (const q of [...this.shielded.proposals.values()]) {
+      if (q.id === p.id || q.commitment !== old || !["pending", "approved", "failed"].includes(q.status)) continue;
+      const chained = q.after !== undefined;
+      this.shielded.drop(q.id, "stale", { reason: "the vault changed since: approve the new proposal" });
+      if (chained || q.action.ApplyPending) continue;
+      try {
+        const again = await this.propose(vaultId, { action: q.action, foreign: q.foreign, meta: q.meta ?? { kind: Object.keys(q.action)[0], title: Object.keys(q.action)[0] } });
+        q.replacedBy = again.id;
+        this.shielded.persist();
+        this.events.emit(vaultId, "proposal.stale", { proposal: q.id, replacedBy: again.id });
+      } catch (e) {
+        this.log(`rebase of proposal ${q.id}: ${e.message}`);
+      }
+    }
+  }
+
+  failed(p) {
+    const vaultId = hex(sh.vaultId(p.state.idSeed));
+    this.events.emit(vaultId, "proposal.failed", { proposal: p.id, error: p.error });
+  }
+
+  async applyEffects(p) {
+    const m = p.meta ?? {};
+    if (m.memberId && (p.action.RegisterRole || p.action.SetRole)) {
+      const member = this.store.get("members", m.memberId);
+      if (!member) return;
+      if (m.kind === "member.remove") {
+        this.store.update("members", member.id, { status: "removed", removedAt: new Date(this.now()).toISOString() });
+        this.events.emit(member.vaultId, "member.removed", { member: member.id, role: member.roleId });
+        return;
+      }
+      const leaf = m.leaf;
+      const index = p.action.RegisterRole ? await this.gate.leafIndex(p.transactionHash, leaf.leaf) : leaf.index;
+      this.store.update("members", member.id, { status: "active", leaf: { ...leaf, index }, activatedAt: new Date(this.now()).toISOString() });
+      if (m.spec) this.store.update("roles", member.roleId, (r) => ({ live: m.spec, liveVersion: m.version, status: rolesStatus(r.draft, m.spec) }));
+      this.events.emit(member.vaultId, p.action.RegisterRole ? "member.added" : "role.updated", { member: member.id, role: member.roleId });
+    }
+  }
+
+  // ------------------------------------------------------------------ owners and recovery
+
+  async proposeOwners(vaultId, body, by) {
+    const doc = this.vault(vaultId);
+    const c = doc.state.config;
+    const owners = body.owners ? body.owners.map((o, i) => ethOwner(o, `owners[${i}]`)) : null;
+    const guardians = body.guardians ? body.guardians.map((o, i) => ethOwner(o, `guardians[${i}]`)) : null;
+    const config = {
+      owners: owners ? owners.map((o) => o.owner) : c.owners,
+      threshold: Number(body.threshold ?? c.threshold),
+      guardians: guardians ? guardians.map((o) => o.owner) : c.guardians ?? [],
+      guardianThreshold: Number(body.guardianThreshold ?? c.guardianThreshold ?? 0),
+      adminDelay: body.adminDelayHours !== undefined ? BigInt(Math.round(Number(body.adminDelayHours) * 3600)) : BigInt(c.adminDelay ?? 0),
+      recoveryDelay: body.recoveryDelayDays !== undefined ? BigInt(Math.round(Number(body.recoveryDelayDays) * 86400)) : BigInt(c.recoveryDelay ?? 0),
+    };
+    if (!config.owners.length || config.threshold < 1 || config.threshold > config.owners.length) throw bad(`threshold: 1 to ${config.owners.length}`);
+    if (config.guardians.length && (config.guardianThreshold < 1 || config.guardianThreshold > config.guardians.length)) throw bad("guardianThreshold out of range");
+    const names = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].filter((o) => o.name).map((o) => [o.identity, o.name]));
+    if (Object.keys(names).length) this.store.update("vaults", doc.id, (d) => ({ names: { ...d.names, ...names } }));
+    for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
+    return this.propose(doc.id, { action: { ProposeConfig: config }, meta: { kind: "owners.change", title: "Change owners and signatures", view: { owners: config.owners.map((o) => hex(o.id)), threshold: config.threshold, guardians: config.guardians.map((o) => hex(o.id)), guardianThreshold: config.guardianThreshold, adminDelayHours: Number(config.adminDelay) / 3600 }, change: { config }, createdBy: by } });
+  }
+
+  async proposeRecovery(vaultId, body, by) {
+    const doc = this.vault(vaultId);
+    const owners = (body.owners ?? []).map((o, i) => ethOwner(o, `owners[${i}]`));
+    const threshold = Number(body.threshold ?? 1);
+    if (!owners.length || threshold < 1 || threshold > owners.length) throw bad("owners and threshold required");
+    if (!(doc.state.config.guardians ?? []).length) throw conflict("this vault has no guardians");
+    for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
+    return this.propose(doc.id, { action: { ProposeRecovery: { owners: owners.map((o) => o.owner), threshold } }, meta: { kind: "recovery", title: "Recover the vault", view: { owners: owners.map((o) => o.identity), threshold }, change: { recovery: { owners: owners.map((o) => o.owner), threshold } }, createdBy: by } });
+  }
+
+  async cancelPending(vaultId, by) {
+    const doc = this.vault(vaultId);
+    if (BigInt(doc.state.pendingKind) === 0n) throw conflict("nothing pending");
+    return this.propose(doc.id, { action: { CancelPending: true }, meta: { kind: "owners.cancel", title: "Cancel the pending change", createdBy: by } });
+  }
+
+  /** Applies due changes (anyone may: no approval needed); called by the service loop. */
+  async applyDue() {
+    const nowS = BigInt(Math.floor(this.now() / 1000));
+    for (const doc of this.store.list("vaults", (d) => BigInt(d.state.pendingKind) !== 0n && d.pendingChange && BigInt(d.state.pendingAfter) <= nowS)) {
+      const busy = [...this.shielded.proposals.values()].some((p) => p.commitment === doc.commitment && p.action.ApplyPending && ["pending", "queued", "proving"].includes(p.status));
+      if (busy) continue;
+      const change = doc.pendingChange;
+      const config = change.config ?? { ...doc.state.config, owners: change.recovery.owners, threshold: change.recovery.threshold };
+      await this.propose(doc.id, { action: { ApplyPending: change.config ?? change.recovery }, meta: { kind: "owners.apply", title: "Apply the change of owners", view: { threshold: Number(config.threshold) } } }).catch((e) => this.log(`apply ${doc.id}: ${e.message}`));
+    }
+  }
+
+  // ------------------------------------------------------------------ roles
+
+  role(vaultId, roleId) {
+    const r = this.store.get("roles", roleId);
+    if (!r || r.vaultId !== hex(vaultId) || r.status === "deleted") throw notFound("role");
+    return r;
+  }
+
+  contextFor(doc, role, spec) {
+    return makeContext({ self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, payee: (id) => this.payee(doc.id, id).address });
+  }
+
+  compile(doc, role, spec) {
+    return compileRole(spec, this.contextFor(doc, role, spec), { now: this.now() });
+  }
+
+  async createRole(vaultId, spec, by) {
+    const doc = this.vault(vaultId);
+    let wallet;
+    if (spec.wallet === "separate") {
+      const index = (doc.walletIndex ?? 0) + 1;
+      const w = await this.deriveWallets(doc.state, index);
+      this.store.update("vaults", doc.id, { walletIndex: index });
+      wallet = { index, address: w.evm };
+    } else wallet = { index: 0, address: doc.wallets.evm };
+    const role = { id: newId("rol"), vaultId: doc.id, name: spec.name, description: spec.description ?? null, wallet, draft: clean(spec), live: null, version: 1, liveVersion: 0, status: "draft", createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    this.compile(doc, role, role.draft);
+    this.store.put("roles", role);
+    return this.roleView(role);
+  }
+
+  updateRole(vaultId, roleId, spec) {
+    const doc = this.vault(vaultId);
+    const role = this.role(doc.id, roleId);
+    const draft = clean({ ...role.draft, ...spec, wallet: undefined });
+    this.compile(doc, role, draft);
+    this.store.update("roles", role.id, (r) => ({ draft, name: draft.name, description: draft.description ?? r.description, version: r.version + 1, status: rolesStatus(draft, r.live) }));
+    return this.roleView(this.role(doc.id, roleId));
+  }
+
+  deleteRole(vaultId, roleId) {
+    const role = this.role(vaultId, roleId);
+    if (this.members(vaultId, { role: role.id }).some((m) => m.status !== "removed")) throw conflict("remove its members first");
+    this.store.update("roles", role.id, { status: "deleted" });
+    return { deleted: true };
+  }
+
+  roleView(role) {
+    const doc = this.vault(role.vaultId);
+    let compiled = null;
+    let error = null;
+    try {
+      compiled = this.compile(doc, role, role.draft);
+    } catch (e) {
+      error = e.message;
+    }
+    const members = this.members(role.vaultId, { role: role.id });
+    return {
+      id: role.id, vaultId: role.vaultId, name: role.name, description: role.description, status: role.status, version: role.version, liveVersion: role.liveVersion,
+      wallet: role.wallet.address, separateWallet: role.wallet.index !== 0,
+      draft: role.draft, live: role.live, changes: diffSpecs(role.live, role.draft),
+      permissions: compiled ? describe(compiled.permissions) : [], compileError: error,
+      limits: compiled ? { budgetUsd: usd(compiled.policy.budget.limit), periodDays: Number(compiled.policy.budget.period) / 86400, expiresAt: iso(compiled.policy.expiresAt), chains: compiled.policy.chainIds, maxValuePerTx: formatUnits(compiled.policy.maxValue, 18), maxNetworkFee: formatUnits(compiled.policy.maxGasCost, 18) } : null,
+      members: members.map((m) => this.memberView(m)), createdAt: role.createdAt, updatedAt: role.updatedAt ?? null,
+    };
+  }
+
+  listRoles(vaultId) {
+    return this.store.list("roles", (r) => r.vaultId === hex(vaultId) && r.status !== "deleted").map((r) => this.roleView(r));
+  }
+
+  /** The leaf of one member under a role spec (fresh secrets; `epoch` bumps on updates). */
+  leafFor(doc, role, spec, publicKey, prev) {
+    const { permissions, policy: base } = this.compile(doc, role, spec);
+    const tree = g.permissionTree(permissions);
+    const policy = { ...base, permissionsRoot: tree.root, permissionsDepth: tree.depth, salt: g.randomSalt() };
+    const walletSecret = this.walletSecretOf(doc.state, role.wallet.index);
+    const r = g.newRole({ gate: this.gate.address, vault: sh.vaultId(doc.state.idSeed), publicKey, policy, walletSecret, roleSecret: prev?.roleSecret ?? g.randomSalt(), epoch: prev ? BigInt(prev.epoch) + 1n : 0n });
+    return { publicKey: BigInt(publicKey), policy, permissions, walletSecret, roleSecret: r.roleSecret, epoch: r.epoch, inner: r.inner, leaf: r.leaf, note: r.note, firstNoteCommitment: r.firstNoteCommitment, ownerSalt: prev?.ownerSalt ?? v.randomSecret(), index: prev?.index };
+  }
+
+  /** Owners' proposals that put the draft on chain: one per member (chained, approved together). */
+  async publishRole(vaultId, roleId, by) {
+    const doc = this.vault(vaultId);
+    const role = this.role(doc.id, roleId);
+    const members = this.members(doc.id, { role: role.id }).filter((m) => m.status === "active");
+    if (!members.length) {
+      // Nothing on chain yet: the draft becomes the spec new members get.
+      this.store.update("roles", role.id, (r) => ({ live: r.draft, liveVersion: r.version, status: "active" }));
+      this.events.emit(doc.id, "role.updated", { role: role.id });
+      return { role: this.roleView(this.role(doc.id, roleId)), proposals: [] };
+    }
+    const proposals = [];
+    let state = doc.state;
+    let prev = null;
+    for (const m of members) {
+      const leaf = this.leafFor(doc, role, role.draft, m.publicKey, m.leaf);
+      const action = { SetRole: { index: BigInt(m.leaf.index), ownerSalt: leaf.ownerSalt, inner: leaf.inner, budgetNote: leaf.firstNoteCommitment } };
+      const newSalt = v.randomSecret();
+      const meta = { kind: "role.update", title: `Update role ${role.name}${members.length > 1 ? ` (${m.name})` : ""}`, memberId: m.id, leaf, spec: role.draft, version: role.version, createdBy: by, view: { role: role.id, member: m.id, changes: diffSpecs(role.live, role.draft) }, predictedState: state };
+      const p = await this.propose(doc.id, { action, meta, newSalt, after: prev ?? undefined });
+      proposals.push(p);
+      state = sh.nextState(state, action, { newSalt, now: 0n });
+      prev = p.id;
+    }
+    this.store.update("roles", role.id, { status: "pending" });
+    return { role: this.roleView(this.role(doc.id, roleId)), proposals };
+  }
+
+  // ------------------------------------------------------------------ members
+
+  members(vaultId, { role } = {}) {
+    return this.store.list("members", (m) => m.vaultId === hex(vaultId) && (!role || m.roleId === role));
+  }
+
+  member(vaultId, memberId) {
+    const m = this.store.get("members", memberId);
+    if (!m || m.vaultId !== hex(vaultId)) throw notFound("member");
+    return m;
+  }
+
+  memberView(m) {
+    const role = this.store.get("roles", m.roleId);
+    const note = m.leaf?.note;
+    const period = m.leaf ? BigInt(m.leaf.policy.budget.period) : 0n;
+    const nowS = BigInt(Math.floor(this.now() / 1000));
+    const inWindow = note && nowS < BigInt(note.windowStart) + period;
+    return {
+      id: m.id, vaultId: m.vaultId, roleId: m.roleId, role: role?.name ?? null, name: m.name, kind: m.kind, status: m.status, publicKey: hex(m.publicKey),
+      wallet: role?.wallet.address ?? null,
+      budget: m.leaf ? { limitUsd: usd(m.leaf.policy.budget.limit), spentUsd: inWindow ? usd(note.spent) : "0", periodDays: Number(period) / 86400, resetsAt: inWindow ? iso(BigInt(note.windowStart) + period) : null } : null,
+      expiresAt: m.leaf ? iso(m.leaf.policy.expiresAt) : null, createdAt: m.createdAt, activatedAt: m.activatedAt ?? null, lastRequestAt: m.lastRequestAt ?? null,
+    };
+  }
+
+  /** `publicKey`: the member's Stark public key (it keeps the private key: it signs its requests). */
+  async addMember(vaultId, roleId, body, by) {
+    const doc = this.vault(vaultId);
+    const role = this.role(doc.id, roleId);
+    if (!body.name) throw bad("name required");
+    if (!["agent", "person"].includes(body.kind ?? "agent")) throw bad("kind: agent or person");
+    let pub;
+    try {
+      pub = BigInt(body.publicKey);
+    } catch {
+      throw bad("publicKey: the member's Stark public key (0x…)");
+    }
+    if (this.members(doc.id).some((m) => m.status !== "removed" && BigInt(m.publicKey) === pub)) throw conflict("this key is already a member");
+    const spec = role.live ?? role.draft;
+    const leaf = this.leafFor(doc, role, spec, pub, null);
+    const member = { id: newId("mem"), vaultId: doc.id, roleId: role.id, name: body.name, kind: body.kind ?? "agent", publicKey: pub, status: "pending", leaf: null, createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    this.store.put("members", member);
+    const proposal = await this.propose(doc.id, { action: { RegisterRole: { inner: leaf.inner, budgetNote: leaf.firstNoteCommitment, ownerSalt: leaf.ownerSalt } }, meta: { kind: "member.add", title: `Give ${body.name} the role ${role.name}`, memberId: member.id, leaf, spec, version: role.live ? role.liveVersion : role.version, createdBy: by, view: { role: role.id, member: member.id, name: body.name, kind: member.kind } } });
+    this.store.update("members", member.id, { proposalId: proposal.id });
+    return { member: this.memberView(member), proposal };
+  }
+
+  async removeMember(vaultId, memberId, by) {
+    const doc = this.vault(vaultId);
+    const m = this.member(doc.id, memberId);
+    if (m.status === "pending") {
+      if (m.proposalId) this.shielded.drop(m.proposalId, "cancelled", { cancelledBy: by });
+      this.store.update("members", m.id, { status: "removed" });
+      return { member: this.memberView(m), proposal: null };
+    }
+    if (m.status === "removed") throw conflict("already removed");
+    const proposal = await this.propose(doc.id, { action: { SetRole: { index: BigInt(m.leaf.index), ownerSalt: m.leaf.ownerSalt, inner: 0n, budgetNote: 0n } }, meta: { kind: "member.remove", title: `Remove ${m.name}`, memberId: m.id, leaf: m.leaf, createdBy: by, view: { member: m.id, name: m.name } } });
+    return { member: this.memberView(m), proposal };
+  }
+
+  /** Stops the service from proving the member's requests (immediate; removal is on chain). */
+  pauseMember(vaultId, memberId, paused) {
+    const m = this.member(vaultId, memberId);
+    if (!["active", "paused"].includes(m.status)) throw conflict(`member ${m.status}`);
+    this.store.update("members", m.id, { status: paused ? "paused" : "active" });
+    this.events.emit(m.vaultId, "member.paused", { member: m.id, paused });
+    return this.memberView(m);
+  }
+
+  // ------------------------------------------------------------------ checks (simulate) and requests
+
+  /** Every check the proof makes, on a transaction, for a member (or the role's draft). */
+  check(doc, role, { tx, leaf, spec }) {
+    const compiled = leaf ? { permissions: leaf.permissions, policy: leaf.policy } : this.compile(doc, role, spec);
+    const { permissions, policy } = compiled;
+    const checks = [];
+    const add = (ok, label, detail) => checks.push({ ok, label, detail: detail ?? null });
+    const nowS = BigInt(Math.floor(this.now() / 1000));
+    add(nowS <= BigInt(policy.expiresAt), "Role valid", `until ${iso(policy.expiresAt)}`);
+    add(policy.chainIds.map(Number).includes(Number(tx.chainId)), "Chain allowed", String(tx.chainId));
+    add(BigInt(tx.value) <= BigInt(policy.maxValue), "ETH sent within the limit", `${formatUnits(BigInt(tx.value), 18)} ≤ ${formatUnits(BigInt(policy.maxValue), 18)}`);
+    const fee = BigInt(tx.gas) * BigInt(tx.maxFeePerGas);
+    add(fee <= BigInt(policy.maxGasCost), "Network fee within the limit", `${formatUnits(fee, 18)} ≤ ${formatUnits(BigInt(policy.maxGasCost), 18)} ETH`);
+    let match = null;
+    let best = null;
+    permissions.forEach((p, i) => {
+      if (match || p.kind !== "evm") return;
+      const r = checkCall(p, tx, policy.selfAddress);
+      if (r.ok) match = { index: i, permission: p, charged: r.charged };
+      else if (r.reason !== "FUNCTION_NOT_ALLOWED" && !best) best = { permission: p, reason: r.reason };
+    });
+    if (match) add(true, "Allowed by", match.permission.label);
+    else if (best) add(false, `Parameters allowed by ${best.permission.label}`, best.reason);
+    else add(false, "Function allowed", `${tx.to} ${String(tx.data).slice(0, 10)}`);
+    let charged = match?.charged ?? 0n;
+    if (match && leaf?.note) {
+      const note = leaf.note;
+      const rolled = nowS >= BigInt(note.windowStart) + BigInt(policy.budget.period);
+      const spent = (rolled ? 0n : BigInt(note.spent)) + charged;
+      add(spent <= BigInt(policy.budget.limit), "Within the budget", `$${usd(rolled ? 0n : note.spent)} + $${usd(charged)} ≤ $${usd(policy.budget.limit)}`);
+    } else if (match) add(charged <= BigInt(policy.budget.limit), "Within the budget", `$${usd(charged)} ≤ $${usd(policy.budget.limit)}`);
+    return { allowed: checks.every((c) => c.ok), checks, permission: match ? { index: match.index, label: match.permission.label } : null, chargedUsd: usd(charged), charged, finality: BigInt(policy.finalAbove ?? 0) > 0n && charged > BigInt(policy.finalAbove) };
+  }
+
+  async simulate(vaultId, roleId, body) {
+    const doc = this.vault(vaultId);
+    const role = this.role(doc.id, roleId);
+    const member = body.member ? this.member(doc.id, body.member) : null;
+    const spec = body.use === "live" && role.live ? role.live : role.draft;
+    const { tx, view } = await this.intents.build(doc.id, body.intent ?? body, { from: role.wallet.address, minNonce: 0 });
+    const r = this.check(doc, role, { tx, leaf: member?.leaf && body.use !== "draft" ? member.leaf : null, spec });
+    return { allowed: r.allowed, checks: r.checks, permission: r.permission, chargedUsd: r.chargedUsd, transaction: txJson(tx), details: view };
+  }
+
+  /** A member asks: the request is checked here (refused at once if it would fail the proof), then
+   *  waits for the member's signature (or runs, if `signature` came with it). */
+  async createRequest(member, body) {
+    const m = this.store.get("members", member.id);
+    if (m.status !== "active") throw unprocessable("member_inactive", `member ${m.status}`);
+    const doc = this.vault(m.vaultId);
+    const role = this.store.get("roles", m.roleId);
+    const intent = body.intent ?? body;
+    const from = role.wallet.address;
+    const { tx, view } = await this.intents.build(doc.id, intent, { from, minNonce: this.nextNonce(from, Number(intent.chain ?? intent.transaction?.chainId)) });
+    const r = this.check(doc, role, { tx, leaf: m.leaf });
+    const payload = { evm: tx };
+    const { digest } = payloadTargets(payload);
+    const signingHash = g.roleRequestHash({ chainId: await this.gate.chainId(), gate: this.gate.address, leaf: m.leaf.leaf, payloadHash: digest });
+    const req = {
+      id: newId("req"), vaultId: doc.id, memberId: m.id, roleId: role.id, from, transaction: txJson(tx), details: view, note: body.note ?? null,
+      checks: r.checks, permission: r.permission, chargedUsd: r.chargedUsd, charged: r.charged,
+      status: r.allowed ? "awaiting_signature" : "refused", reason: r.allowed ? null : r.checks.find((c) => !c.ok)?.label ?? "refused",
+      signingHash: hex(signingHash), createdAt: new Date(this.now()).toISOString(),
+    };
+    if (body.dryRun) return requestView(req, this.chains);
+    this.store.put("requests", req);
+    this.store.update("members", m.id, { lastRequestAt: req.createdAt });
+    this.events.emit(doc.id, r.allowed ? "request.created" : "request.refused", { request: req.id, member: m.id, reason: req.reason });
+    if (r.allowed && body.signature) return this.signRequest(m, req.id, body.signature);
+    return requestView(req, this.chains);
+  }
+
+  request(id, { vaultId, memberId } = {}) {
+    const r = this.store.get("requests", id);
+    if (!r || (vaultId && r.vaultId !== hex(vaultId)) || (memberId && r.memberId !== memberId)) throw notFound("request");
+    return r;
+  }
+
+  listRequests({ vaultId, memberId }) {
+    return this.store.list("requests", (r) => (!vaultId || r.vaultId === hex(vaultId)) && (!memberId || r.memberId === memberId)).map((r) => requestView(r, this.chains));
+  }
+
+  /** `signature`: `{ r, s }` of the member's key over `signingHash`. Then proved and published in
+   *  the member's order (budget notes chain), signed by NEAR, broadcast. */
+  async signRequest(member, id, signature) {
+    const req = this.request(id, { memberId: member.id });
+    if (req.status !== "awaiting_signature") throw conflict(`request ${req.status}`);
+    const m = this.store.get("members", member.id);
+    if (!signature || !verifyStark(m.publicKey, req.signingHash, signature)) throw unprocessable("bad_signature", "signature: { r, s } of the member's key over signingHash");
+    this.store.update("requests", req.id, { status: "queued", signature: { r: hex(signature.r), s: hex(signature.s) } });
+    const run = (this.memberQueues.get(m.id) ?? Promise.resolve()).then(() => this.runRequest(req.id)).catch(() => {});
+    this.memberQueues.set(m.id, run);
+    return requestView(this.request(req.id), this.chains);
+  }
+
+  async runRequest(id) {
+    const req = this.request(id);
+    const m = this.store.get("members", req.memberId);
+    try {
+      if (m.status !== "active") throw new Error(`member ${m.status}`);
+      const leaf = m.leaf;
+      const tx = txFromJson(req.transaction);
+      const doc = this.vault(m.vaultId);
+      const role = this.store.get("roles", m.roleId);
+      // Checked again on the latest note (an earlier request may have used the budget).
+      const r = this.check(doc, role, { tx, leaf });
+      if (!r.allowed) {
+        this.store.update("requests", req.id, { status: "refused", reason: r.checks.find((c) => !c.ok)?.label ?? "refused", checks: r.checks });
+        this.events.emit(m.vaultId, "request.refused", { request: req.id, member: m.id });
+        return;
+      }
+      this.store.update("requests", req.id, { status: "proving" });
+      const tree = g.permissionTree(leaf.permissions);
+      const newSalt = g.randomSalt();
+      const vaultId = sh.vaultId(doc.state.idSeed);
+      // Watched before it is published: the relayer must not pass its block before knowing it.
+      const path = v.walletPath({ vault: vaultId, walletSecret: leaf.walletSecret, domain: 0n, chain: tx.chainId });
+      const { key } = this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx } });
+      const q = g.roleRequest({ chainId: await this.gate.chainId(), gate: this.gate.address, role: { vault: vaultId, publicKey: leaf.publicKey, policy: leaf.policy, walletSecret: leaf.walletSecret, roleSecret: leaf.roleSecret, epoch: leaf.epoch }, index: leaf.index, tree: await this.gate.roleTree(), tx, note: leaf.note, newSalt, permission: tree.witness(r.permission.index), signature: req.signature });
+      let entry;
+      try {
+        entry = await this.gate.submit(q);
+      } catch (e) {
+        this.relayer.pending?.delete(key);
+        throw e;
+      }
+      const note = g.nextBudgetNote({ note: leaf.note, period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: r.charged, now: entry.provedAt, newSalt });
+      this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, note } }));
+      const starknetBlock = await this.gate.blockOf?.(entry.transactionHash).catch(() => null);
+      this.store.update("requests", req.id, { status: "published", starknetTransaction: entry.transactionHash, starknetBlock: starknetBlock ?? null, requestKey: key, chargedUsd: r.chargedUsd });
+    } catch (e) {
+      this.store.update("requests", req.id, { status: "failed", reason: String(e.message ?? e).slice(0, 300) });
+      this.events.emit(m.vaultId, "request.failed", { request: req.id, member: m.id, error: String(e.message ?? e).slice(0, 300) });
+    }
+  }
+
+  // ------------------------------------------------------------------ payees
+
+  payee(vaultId, id) {
+    const p = this.store.get("payees", id);
+    if (!p || p.vaultId !== hex(vaultId) || p.deletedAt) throw notFound("payee");
+    return p;
+  }
+
+  listPayees(vaultId) {
+    return this.store.list("payees", (p) => p.vaultId === hex(vaultId) && !p.deletedAt);
+  }
+
+  createPayee(vaultId, body, by) {
+    const doc = this.vault(vaultId);
+    if (!body.name) throw bad("name required");
+    if (!/^0x[0-9a-fA-F]{40}$/.test(body.address ?? "")) throw bad("address: an EVM address");
+    const p = { id: newId("pay"), vaultId: doc.id, name: body.name, address: body.address, chains: body.chains ?? null, email: body.email ?? null, reference: body.reference ?? null, createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    this.store.put("payees", p);
+    this.events.emit(doc.id, "payee.created", { payee: p.id });
+    return p;
+  }
+
+  updatePayee(vaultId, id, body) {
+    const p = this.payee(vaultId, id);
+    if (body.address !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(body.address)) throw bad("address: an EVM address");
+    const allowed = Object.fromEntries(["name", "address", "chains", "email", "reference"].filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+    this.store.update("payees", p.id, allowed);
+    this.events.emit(p.vaultId, "payee.updated", { payee: p.id });
+    return this.payee(vaultId, id);
+  }
+
+  deletePayee(vaultId, id) {
+    const p = this.payee(vaultId, id);
+    this.store.update("payees", p.id, { deletedAt: new Date(this.now()).toISOString() });
+    this.events.emit(p.vaultId, "payee.deleted", { payee: p.id });
+    return { deleted: true };
+  }
+
+  // ------------------------------------------------------------------ service loop
+
+  /** After a restart: published requests wait for their NEAR signature again; interrupted ones
+   *  are failed (the member sends them again). */
+  async resume() {
+    for (const r of this.store.list("requests", (x) => ["queued", "proving"].includes(x.status))) this.store.update("requests", r.id, { status: "failed", reason: "interrupted by a restart: send it again" });
+    for (const r of this.store.list("requests", (x) => x.status === "published")) {
+      const m = this.store.get("members", r.memberId);
+      const doc = this.store.get("vaults", r.vaultId);
+      if (!m?.leaf || !doc) continue;
+      const tx = txFromJson(r.transaction);
+      const path = v.walletPath({ vault: sh.vaultId(doc.state.idSeed), walletSecret: m.leaf.walletSecret, domain: 0n, chain: tx.chainId });
+      this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx } });
+      // The relayer looks again from the request's block.
+      const block = r.starknetBlock ?? (await this.gate.blockOf?.(r.starknetTransaction).catch(() => null));
+      if (block !== null && block !== undefined) this.relayer.cursor = Math.min(this.relayer.cursor ?? block, block);
+    }
+  }
+
+  /** Signed and broadcast results (proposals and requests), due changes, webhooks. */
+  async tick() {
+    for (const p of this.shielded.proposals.values()) {
+      if (p.action.SignForeign && p.result && !p.resultSeen) {
+        p.resultSeen = true;
+        this.shielded.persist();
+        const vaultId = hex(sh.vaultId(p.state.idSeed));
+        const hash = typeof p.result.broadcast === "string" ? p.result.broadcast : null;
+        this.events.emit(vaultId, hash ? "transaction.broadcast" : "transaction.signed", { proposal: p.id, transactionHash: hash, error: p.result.broadcast?.error ?? null });
+      }
+    }
+    for (const r of this.store.list("requests", (x) => x.status === "published" && x.requestKey)) {
+      const done = this.relayer.done.get(r.requestKey);
+      if (!done) continue;
+      const hash = typeof done.broadcast === "string" ? done.broadcast : null;
+      this.store.update("requests", r.id, { status: hash ? "executed" : "signed", transactionHash: hash, signedTransaction: done.signedTransaction ?? null, broadcastError: done.broadcast?.error ?? null });
+      this.events.emit(r.vaultId, "request.executed", { request: r.id, member: r.memberId, transactionHash: hash });
+    }
+    await this.applyDue();
+    await this.events.deliver();
+  }
+}
+
+const short = (a) => (a ? `${String(a).slice(0, 6)}…${String(a).slice(-4)}` : "?");
+const clean = (spec) => JSON.parse(JSON.stringify(spec ?? {}));
+const rolesStatus = (draft, live) => (!live ? "draft" : JSON.stringify(draft) === JSON.stringify(live) ? "active" : "changed");
+const txJson = (tx) => ({ chainId: Number(tx.chainId), nonce: Number(tx.nonce), to: tx.to, value: String(tx.value), data: tx.data, gas: String(tx.gas), maxFeePerGas: String(tx.maxFeePerGas), maxPriorityFeePerGas: String(tx.maxPriorityFeePerGas) });
+const txFromJson = (t) => ({ chainId: t.chainId, nonce: t.nonce, to: t.to, value: BigInt(t.value), data: t.data, gas: BigInt(t.gas), maxFeePerGas: BigInt(t.maxFeePerGas), maxPriorityFeePerGas: BigInt(t.maxPriorityFeePerGas) });
+
+function requestView(r, chains) {
+  const chain = chains[Number(r.transaction?.chainId)];
+  const { charged: _c, requestKey: _k, signature: _s, ...rest } = r;
+  return { ...rest, explorer: r.transactionHash && chain?.explorer ? `${chain.explorer}/tx/${r.transactionHash}` : null };
+}
+
+/** What changes between the live role and the draft, permission by permission and in the limits. */
+export function diffSpecs(live, draft) {
+  if (!draft) return [];
+  if (!live) return [{ change: "added", what: "role", detail: draft.name }];
+  const key = (p) => (p.protocol ? `${p.protocol}@${p.chain}` : `${p.type}:${p.to ?? (p.tokens ?? []).join(",")}@${p.chain}:${p.function ?? ""}`);
+  const label = (p) => p.label ?? (p.protocol ? `${p.protocol} on ${p.chain}` : p.type === "transfer" ? `transfers of ${(p.tokens ?? []).join(", ")}` : `${p.function ?? "any function"} on ${p.to}`);
+  const out = [];
+  const a = new Map((live.permissions ?? []).map((p) => [key(p), p]));
+  const b = new Map((draft.permissions ?? []).map((p) => [key(p), p]));
+  for (const [k, p] of b) if (!a.has(k)) out.push({ change: "added", what: "permission", detail: label(p) });
+  for (const [k, p] of a) if (!b.has(k)) out.push({ change: "removed", what: "permission", detail: label(p) });
+  for (const [k, p] of b) if (a.has(k) && JSON.stringify(a.get(k)) !== JSON.stringify(p)) out.push({ change: "modified", what: "permission", detail: label(p), before: a.get(k), after: p });
+  if (JSON.stringify(live.limits ?? {}) !== JSON.stringify(draft.limits ?? {})) out.push({ change: "modified", what: "limits", before: live.limits ?? {}, after: draft.limits ?? {} });
+  if (live.name !== draft.name) out.push({ change: "modified", what: "name", before: live.name, after: draft.name });
+  return out;
+}
