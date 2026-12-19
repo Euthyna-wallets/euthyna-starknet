@@ -29,6 +29,7 @@ pub mod errors {
     pub const NOT_SHARED_GATE: felt252 = 'NOT_SHARED_GATE';
     pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
     pub const BAD_CHAIN: felt252 = 'BAD_CHAIN';
+    pub const PUBLIC_VAULTS_DISABLED: felt252 = 'PUBLIC_VAULTS_DISABLED';
 }
 
 /// Max ed25519 message size forwarded to the NEAR arm (Solana packet limit).
@@ -212,6 +213,9 @@ pub mod VaultHub {
         fn create_vault(
             ref self: ContractState, config: VaultConfig, salt: felt252,
         ) -> ContractAddress {
+            // Hidden by default: a hub deployed without a public vault class (zero) creates only
+            // shielded vaults (commitments); public vaults exist for tests and legacy only.
+            assert(self.vault_class_hash.read().is_non_zero(), errors::PUBLIC_VAULTS_DISABLED);
             let mut calldata = array![];
             get_contract_address().serialize(ref calldata);
             config.serialize(ref calldata);

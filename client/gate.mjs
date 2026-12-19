@@ -78,10 +78,12 @@ export const encodePolicy = (p) => [
 
 export const OP = {
   PASS: 0, AND: 1, OR: 2, NOR: 3, EQ: 10, GT: 11, LT: 12, EQ_SELF: 13, BITMASK: 14, ALLOWANCE: 15, VALUE_LTE: 16,
-  ALLOWANCE_PRICED: 17, EQ_BYTES: 18, LEN_LTE: 19, ARRAY_SOME: 20, ARRAY_EVERY: 21,
+  ALLOWANCE_PRICED: 17, EQ_BYTES: 18, LEN_LTE: 19, ARRAY_SOME: 20, ARRAY_EVERY: 21, MATCHES: 22, VALUE_PRICED: 23,
 };
 /** Solana `param` reading the instruction's account `i`: `SOLANA_ACCOUNT + i`. */
 export const SOLANA_ACCOUNT = 0x10000;
+/** Solana `param` reading the u64 `n` bytes from the end of the data: `SOLANA_FROM_END + n`. */
+export const SOLANA_FROM_END = 0x8000;
 /** `BITMASK` value: `(word >> 8 * shift) & mask == expected` (mask and expected: 120 bits). */
 export const bitmask = ({ shift = 0, mask, expected }) => (BigInt(shift) << 240n) | (BigInt(mask) << 120n) | BigInt(expected);
 /** `ALLOWANCE_PRICED` value: a fixed price in micro-USD per whole token. */
