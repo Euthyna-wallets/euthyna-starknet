@@ -17,7 +17,7 @@ const USDC = 1_000_000n;
 const OWNERS_HASH = 0xe39169f0e46e8b0661213cb4d8e437e7d15d0f64b2cfb193901868ca3e4d7en; // = Cairo owners_hash([CAROL], 1)
 
 test("policy, tx, request and budget hashes match Cairo", () => {
-  assert.equal(g.policyCommitment(policy), 0x33bad2b3b92eb68b627ab20366b44e75fdd69fd1cbf84d8af7f336fdb92084bn);
+  assert.equal(g.policyCommitment(policy), 0x78804097eda09fb49fe98499e047fbdf58f8c1e1cb65386fcdf3c784efbe3c9n);
   assert.equal(BigInt(hash.computePoseidonHashOnElements(g.encodeTx(tx))), 0x20a81025e40f645e8a1a654396bc14d21f96dbe750336e19b0d49466a49ade6n);
   assert.equal(g.ethSigningHash(tx), 0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7n);
   const agentId = s("agent-treasury-1");
@@ -70,11 +70,11 @@ test("split amounts are uneven and sum up", () => {
 });
 
 test("vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
-  const evm = { SignForeign: { pathId: s("evm/treasury"), domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
+  const evm = { SignForeign: { walletSecret: s("evm/treasury"), domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } };
   const solMessage = Buffer.from("a Solana message longer than thirty-one bytes!");
   const expected = [
     [evm, 0x16efbff6d63a10ce1db883782191b842c727c52ef3bed9804071b6314a969d8n],
-    [{ SignForeign: { pathId: s("sol/ops"), domain: 1n, chain: "solana", payload: solMessage } }, 0x11ef96a2f38abc42406c38d44a4239a50e51d86d0458b98df2f71d45be16e0cn],
+    [{ SignForeign: { walletSecret: s("sol/ops"), domain: 1n, chain: "solana", payload: solMessage } }, 0x11ef96a2f38abc42406c38d44a4239a50e51d86d0458b98df2f71d45be16e0cn],
     [{ Call: [{ to: 0x1234n, selector: 0x99n, calldata: [1n, 2n] }] }, 0x5461e1c4435b7bc620c847bf1ecd762d5ca3f4c176580aa8b4e86568a3abdcdn],
     [{ AddOwner: v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An) }, 0x29e6615894e73e47f3e71bcceae931ab3712c745d9593f7e33819359613a3d7n],
     [{ SetThreshold: 2 }, 0x5f4f7d2cce4ac473d815ab03b707b1bb79cb4fdf0ef1b10eb30cb9fc05ab361n],
@@ -99,8 +99,8 @@ test("Ethereum owner approval recovers to the owner (personal_sign)", async () =
   assert.equal((calldata[5] << 128n) | calldata[4], r);
 });
 
-test("vault wallet path matches the NEAR signer arm format", () => {
-  assert.equal(v.walletPath(0x5661756c74n, 0x70617468n), `euthyna/${"0".repeat(54)}5661756c74/${"0".repeat(56)}70617468`);
+test("wallet derivation path matches the NEAR signer arm format", () => {
+  assert.equal(v.derivationPath(0x70617468n), `euthyna/${"0".repeat(56)}70617468`);
   assert.equal(v.base58Encode(Buffer.from([0, 0, 1])), "112");
 });
 
@@ -127,16 +127,35 @@ test("passkey assertion: id, layout and P-256 signature (Cairo checks the same v
   assert.notEqual(pk.passkeyId(x, y), 0n);
 });
 
-test("wallets: one random path per chain, one curve per path (cairo/tests/test_client_vectors.cairo)", () => {
-  // Same values in Cairo: `chain_path` of the hub, and the path ids the client derives.
-  assert.equal(v.chainPath(s("evm/ops"), 8453), 0x7c5dcc1bc4c18c06fbdccb109f0276fd43cf948724d9daa35c8b18a29ea0901n);
-  assert.equal(v.walletPathId({ seed: 0x5eedn, chain: "bitcoin", index: 2 }), 0x45270309eac87b492515f78cfcdd5650f42a83b36dfdc6c9e002e62d47f21e0n);
-  assert.equal(v.rolePathId({ seed: 0x5eedn, index: 1 }), 0x6a4e635b34762013a26c14f2ce437a59c418ae058309bc10e762cb8332683d8n);
-  // Distinct per chain and per index; nothing readable in the id.
+test("wallets, role leaves and the role tree match Cairo (cairo/tests/test_client_vectors.cairo)", () => {
+  assert.equal(v.walletPath({ vault: 0x1234n, walletSecret: s("evm/ops"), domain: 0n, chain: 8453 }), 0x7c9ca654b7269ce845d0c9e9a4e4529fb3afe3b2b6baf599a520a20a9cdea08n);
+  assert.equal(v.walletSecret({ seed: 0x5eedn, chain: "bitcoin", index: 2 }), 0x4234223623382fb3b5e1ee1e6d7332d6e1edae2d9122c0eff4c92139bedb0e1n);
+  const inner = g.roleInner({ publicKey: 0x11n, policyCommitment: 0x22n, walletSecret: 0x33n, roleSecret: 0x44n, epoch: 1n });
+  assert.equal(inner, 0x6828e9ef2680f78f0ea369e6507e525332e97f7719efa2538804abc66cd1d18n);
+  assert.equal(g.roleLeaf(0x1234n, inner), 0x23f130cc1302c541059dc7834a287140f1a95c300c813bd37ba77f7486f4042n);
+  const tree = new g.RoleTree();
+  tree.set(0, 0xaan); tree.set(1, 0xbbn); tree.set(2, 0xccn);
+  assert.equal(tree.root, 0x2242a72837655c8d400ba0188b5003a4b3974ccbfd82741bf3ecba242fb2f4cn);
+  assert.equal(g.merkleRoot(0xccn, 2, tree.siblings(2)), tree.root);
+  tree.set(1, 0n);
+  assert.equal(tree.root, 0x6b683f12f26a0e38eeefd34b2766c58772e63a11ec53ab1971dc01c6e9bc15n);
+  assert.equal(g.RoleTree.fromEvents([{ index: 0, leaf: 0xaan }, { index: 1, leaf: 0xbbn }, { index: 2, leaf: 0xccn }, { index: 1, leaf: 0n }]).root, tree.root);
+});
+
+test("wallets: one path per wallet, curve and chain; nothing readable in it", () => {
   const seed = v.randomWalletSeed();
-  const ids = ["bitcoin", "solana", 8453, 42161].flatMap((chain) => [0, 1].map((index) => v.walletPathId({ seed, chain, index })));
-  assert.equal(new Set(ids).size, ids.length);
-  assert.notEqual(v.walletPathId({ seed, chain: 8453 }), v.walletPathId({ seed: seed + 1n, chain: 8453 }));
+  const vault = 0x1234n;
+  const paths = ["bitcoin", "solana", 8453, 42161].flatMap((chain) =>
+    [0, 1].map((index) => v.walletPath({ vault, walletSecret: v.walletSecret({ seed, chain, index }), chain })),
+  );
+  assert.equal(new Set(paths).size, paths.length);
+  // The same secret on another chain or curve, or in another vault, is another wallet.
+  const secret = v.walletSecret({ seed, chain: 8453 });
+  const base = v.walletPath({ vault, walletSecret: secret, domain: 0n, chain: 8453 });
+  assert.notEqual(base, v.walletPath({ vault, walletSecret: secret, domain: 0n, chain: "bitcoin" }));
+  assert.notEqual(base, v.walletPath({ vault, walletSecret: secret, domain: 1n, chain: 8453 }));
+  assert.notEqual(base, v.walletPath({ vault: 0x9999n, walletSecret: secret, domain: 0n, chain: 8453 }));
+  assert.equal(v.derivationPath(0xabn), `euthyna/${"0".repeat(62)}ab`);
   // Chains: EVM ids as numbers, the others as short strings; a request without chain is refused.
   assert.equal(v.chainTag(8453), 8453n);
   assert.equal(v.chainTag("0x2105"), 8453n);
@@ -144,6 +163,53 @@ test("wallets: one random path per chain, one curve per path (cairo/tests/test_c
   assert.throws(() => v.chainTag(undefined), /names its chain/);
   assert.equal(v.domainOf("solana-devnet"), v.DOMAIN_ED25519);
   assert.equal(v.domainOf("bitcoin"), v.DOMAIN_SECP256K1);
-  assert.equal(v.domainOf(8453), v.DOMAIN_SECP256K1);
-  assert.throws(() => v.actionHash({ SignForeign: { pathId: 1n, domain: 0n, payload: "00".repeat(32) } }), /names its chain/);
+  assert.throws(() => v.actionHash({ SignForeign: { walletSecret: 1n, domain: 0n, payload: "00".repeat(32) } }), /names its chain/);
+});
+
+test("shielded vault encoders match Cairo (cairo/tests/test_client_vectors.cairo)", async () => {
+  const sh = await import("../shielded.mjs");
+  const owners = [v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An), v.owner(2, 0x55n)];
+  const config = { owners, threshold: 1, guardians: [v.owner(0, 0x66n)], guardianThreshold: 1, adminDelay: 172800, recoveryDelay: 604800 };
+  const state = { idSeed: 0x5eedn, config, nonce: 3, pendingKind: 1, pendingHash: 0x77n, pendingAfter: 1800000000, salt: 0x88n };
+  assert.equal(sh.stateCommitment(state), 0x36dd1affc1fc027ead9fcd184805ec48daf12799157fcfaebca08369e30931n);
+  assert.equal(sh.stateNullifier(0x5eedn, 3), 0x747ffe144614233b64d91da418965de82eae19e60a8f603dd75d8dbb0fab179n);
+  assert.equal(sh.vaultId(0x5eedn), 0x1f74f3111267bf747098f847e41a8cf76ceed48a8d723e7d857ddce3c2f0743n);
+  assert.equal(sh.configHash(config), 0x79100d047ebb1e43195bccde89fb345d182075482ac7cd2d7559b3de94b141cn);
+  assert.equal(sh.recoveryHash(owners, 1), 0xedb37bbe998216b78a7d7ba95300a1a557e012809a2f75a47b0adb118ecc26n);
+  const actions = [
+    { SignForeign: { walletSecret: 0x11n, domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } },
+    { RegisterRole: { inner: 0x22n, budgetNote: 0x33n, ownerSalt: 0x44n } },
+    { SetRole: { index: 5, ownerSalt: 0x44n, inner: 0n, budgetNote: 0n } },
+    { ProposeConfig: config }, { ProposeRecovery: { owners, threshold: 1 } }, { CancelPending: true }, { ApplyPending: config },
+  ];
+  const expected = [0x324a4c80cd1ef253682774e5f0759debb2bddf921a082e65935703b73b750d5n, 0x7018c7ce041fdc6d82ba122598bba7e6789c07ca3709cbf97c084afaba9ea59n, 0x51f90af95ed8a04c0609e29f9a120ddb4bf1f67da59864c91ca1b7703623996n, 0x32dbd870a9867765370c8270b7af03083afd9336c2f0d979462eb65a2e482c2n, 0x6ebfeafbf4f79abb84439b6eb45c09394e34002a7c040baca8da46d262225fbn, 0x54cc3b7c0ba849623da8f063f4daa76f632e3c10d3b64a27b9240dcb8d936cen, 0xf8a4ba546f50955cd9aff1ebd6c573731cc7b52d27560ef878d44072d5fcf5n];
+  actions.forEach((a, i) => assert.equal(sh.actionHash(a), expected[i]));
+  assert.equal(sh.approvalDigest({ chainId: s("SN_SEPOLIA"), contract: 0x1234n, commitment: 0x99n, actionHash: 0xaan }), 0x73722b5ec69b9010e2fb88a52b024286ef5c4fce24407d9d19e2a0c9faba52cn);
+  assert.equal(sh.leafOwnerTag(0x5eedn, 0x44n), 0x2b114a50fb34d1f3406edb8849c962d53e0ad2f1ef6eb5022f5eeed751892b7n);
+  // The state the owners keep after each action.
+  const next = sh.nextState({ ...state, pendingKind: 0, pendingHash: 0n, pendingAfter: 0 }, { ProposeConfig: config }, { newSalt: 9n, now: 100n });
+  assert.equal(next.nonce, 4n);
+  assert.equal(next.pendingKind, sh.PENDING.config);
+  assert.equal(next.pendingAfter, 172900n);
+  const entries = sh.decodeBatchMessage([1n, sh.BATCH_TAG, 1n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n]);
+  assert.deepEqual(sh.publishBatchCalldata(entries, [[1n, 2n]]), [1n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 1n, 2n, 1n, 2n]);
+});
+
+test("Zodiac-style permissions: leaf and tree match Cairo (cairo/tests/test_conditions.cairo)", () => {
+  const perm = { chainId: 8453, target: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238n, selector: 0x095ea7b3, anyFunction: false, maxValue: 0n, conditions: [
+    { parent: 0, op: g.OP.AND }, { parent: 0, op: g.OP.EQ, param: 0, value: 0x2222222222222222222222222222222222222222n }, { parent: 0, op: g.OP.ALLOWANCE, param: 1, value: 6n },
+  ] };
+  const anyFn = { chainId: 8453, target: 0x3333333333333333333333333333333333333333n, anyFunction: true, maxValue: 10n ** 15n };
+  assert.equal(g.permissionLeaf(perm), 0xb9c320a4bff67cf04e822f1d35f9f28a1ee465983bb5c56e05f59292362b49n);
+  const tree = g.permissionTree([perm, anyFn, perm]);
+  assert.equal(tree.root, 0x3101a48676fad17e97614bd56e4b3c59fcb9c106868bffd8a3464bcc3595fa2n);
+  assert.equal(tree.depth, 2);
+  const w = tree.witness(2);
+  let node = g.permissionLeaf(w.permission);
+  let position = 2;
+  for (const sibling of w.siblings) {
+    node = position % 2 === 0 ? g.hashPair(node, sibling) : g.hashPair(sibling, node);
+    position >>= 1;
+  }
+  assert.equal(node, tree.root);
 });

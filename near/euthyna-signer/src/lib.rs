@@ -1,11 +1,13 @@
 //! Euthyna signer arm (NEAR): the hands of the Euthyna vault on Starknet.
 //!
 //! Every wallet of a vault on another chain is a NEAR MPC key derived from (this account,
-//! `euthyna/<vault>/<path_id>`). This contract signs with it only after the MPC network verified, on
-//! Starknet, a `SignRequested { vault, path_id, domain, payload_hash }` event emitted by the
-//! Euthyna `VaultHub`. The hub emits it only for a vault's own multisig decision or for an agent
-//! authorization proven by a role gate that vault registered. So the vault (owners, roles, hidden
-//! policies) decides everything on Starknet, and this contract decides nothing.
+//! `euthyna/<path>`), where `path = wallet_path(vault, wallet secret, curve, chain)` is a Poseidon
+//! hash computed on Starknet: it names no vault. This contract signs with it only after the MPC
+//! network verified, on Starknet, a `SignRequested { path, domain, payload_hash }` event emitted by
+//! the Euthyna `VaultHub`. The hub emits it only for a vault's own multisig decision (the hub
+//! computes the path from the calling vault) or for a role request proven against a leaf that
+//! vault inserted. So the vault (owners, roles, hidden policies) decides everything on Starknet,
+//! and this contract decides nothing.
 //!
 //! No owner, no admin method, no upgrade: once deployed, the account's full-access keys are
 //! deleted. Changing the hub means deploying a new signer arm (new derived addresses).
@@ -50,7 +52,6 @@ pub trait MpcContract {
 #[near(serializers = [json, borsh])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignRequest {
-    pub vault: [u8; 32],
     pub path_id: [u8; 32],
     pub curve: u64,
     /// secp256k1: the 32-byte hash to sign; ed25519: keccak256 of the message (big-endian).
@@ -58,10 +59,9 @@ pub struct SignRequest {
 }
 
 impl SignRequest {
-    /// Replay key: one signature per (vault, path, curve, payload).
+    /// Replay key: one signature per (path, curve, payload).
     pub fn id(&self) -> [u8; 32] {
-        let mut bytes = Vec::with_capacity(104);
-        bytes.extend_from_slice(&self.vault);
+        let mut bytes = Vec::with_capacity(72);
         bytes.extend_from_slice(&self.path_id);
         bytes.extend_from_slice(&self.curve.to_be_bytes());
         bytes.extend_from_slice(&self.payload_hash);
@@ -109,9 +109,9 @@ pub fn parse_felt(hex_str: &str) -> [u8; 32] {
     bytes.try_into().unwrap()
 }
 
-/// Wallet derivation path of a vault: `euthyna/<vault>/<path_id>` (32-byte hex each).
-pub fn derivation_path(vault: &[u8; 32], path_id: &[u8; 32]) -> String {
-    format!("euthyna/{}/{}", hex::encode(vault), hex::encode(path_id))
+/// Wallet derivation path: `euthyna/<path>` (32-byte hex). The path is a hash: no vault in it.
+pub fn derivation_path(path_id: &[u8; 32]) -> String {
+    format!("euthyna/{}", hex::encode(path_id))
 }
 
 /// Cairo serializes a u256 as two felts (low, high); each half fits in 16 bytes.
@@ -149,15 +149,15 @@ impl EuthynaSigner {
             env::panic_str("expected a Starknet log value")
         };
         require!(log.from_address.0 == self.hub, "log not emitted by the vault hub");
+        // keys = [selector, path], data = [curve, hash.low, hash.high]
         require!(log.keys.len() == 2, "unexpected keys");
         require!(log.keys[0].0 == self.sign_requested_selector, "not a SignRequested event");
-        require!(log.data.len() == 4, "unexpected data");
-        let StarknetFelt(vault) = log.keys[1].clone();
-        let StarknetFelt(path_id) = log.data[0].clone();
-        let curve = felt_to_u64(&log.data[1].0);
+        require!(log.data.len() == 3, "unexpected data");
+        let StarknetFelt(path_id) = log.keys[1].clone();
+        let curve = felt_to_u64(&log.data[0].0);
         require!(curve == CURVE_SECP256K1 || curve == CURVE_ED25519, "unknown curve");
-        let payload_hash = u256_from_felts(&log.data[2].0, &log.data[3].0);
-        SignRequest { vault, path_id, curve, payload_hash }
+        let payload_hash = u256_from_felts(&log.data[1].0, &log.data[2].0);
+        SignRequest { path_id, curve, payload_hash }
     }
 
     /// MPC payload for the request: the hash itself (secp256k1) or the message bound by its
@@ -220,8 +220,8 @@ impl EuthynaSigner {
 
     /// Path to pass to the MPC `derived_public_key` (predecessor = this account) to get a vault
     /// wallet address.
-    pub fn get_derivation_path(&self, vault: String, path_id: String) -> String {
-        derivation_path(&parse_felt(&vault), &parse_felt(&path_id))
+    pub fn get_derivation_path(&self, path_id: String) -> String {
+        derivation_path(&parse_felt(&path_id))
     }
 
     pub fn is_signed(&self, request: SignRequest) -> bool {
@@ -267,7 +267,7 @@ impl EuthynaSigner {
             response.payload_hash.0 == expected_payload_hash,
             "MPC verified another payload"
         );
-        let path = derivation_path(&request.vault, &request.path_id);
+        let path = derivation_path(&request.path_id);
         let domain = if request.curve == CURVE_SECP256K1 {
             self.secp256k1_domain
         } else {

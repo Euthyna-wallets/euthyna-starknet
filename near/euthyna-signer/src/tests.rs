@@ -8,7 +8,7 @@ use near_sdk::testing_env;
 const HUB: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd";
 // starknet.js: hash.getSelectorFromName("SignRequested")
 const SIGN_REQUESTED: &str = "0x385f889dc5b6607b24034841348de44cfe69e38401ac84106a0cef70cdb1c5b";
-const VAULT: &str = "0x5661756c74";
+const PATH: &str = "0x70617468";
 const HASH_HEX: &str = "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7";
 // viem: keccak256(toHex("solana transfer message bytes"))
 const SOL_MESSAGE: &str = "736f6c616e61207472616e73666572206d657373616765206279746573";
@@ -48,16 +48,15 @@ fn payload_with(
                 block_number: 42,
                 data,
                 from_address: felt(from),
-                keys: vec![felt(selector), felt(VAULT)],
+                keys: vec![felt(selector), felt(PATH)],
             },
         ))],
     })
 }
 
-/// [path_id, curve, hash.low, hash.high]
+/// [curve, hash.low, hash.high] (the path is the event key)
 fn request_data(curve: &str, hash_hex: &str) -> Vec<StarknetFelt> {
     vec![
-        felt("0x70617468"),
         felt(curve),
         felt(&hash_hex[32..]),
         felt(&hash_hex[..32]),
@@ -74,15 +73,13 @@ fn selector_matches_cairo() {
 }
 
 #[test]
-fn parses_vault_request_of_the_hub() {
+fn parses_wallet_request_of_the_hub() {
     let request = signer().parse_request(&evm_payload());
     assert_eq!(hex::encode(request.payload_hash), HASH_HEX);
-    assert_eq!(request.vault, parse_felt(VAULT));
+    assert_eq!(request.path_id, parse_felt(PATH));
     assert_eq!(request.curve, CURVE_SECP256K1);
-    assert_eq!(
-        derivation_path(&request.vault, &request.path_id),
-        format!("euthyna/{}/{}", "0".repeat(54) + "5661756c74", "0".repeat(56) + "70617468")
-    );
+    // The derivation path is the wallet path alone: no vault in it.
+    assert_eq!(derivation_path(&request.path_id), format!("euthyna/{}", "0".repeat(56) + "70617468"));
     assert_eq!(
         EuthynaSigner::mpc_payload(&request, None),
         Payload::from_legacy_ecdsa(parse_felt(HASH_HEX))
@@ -162,7 +159,7 @@ fn rejects_other_finality() {
 #[should_panic(expected = "invalid u256 low")]
 fn rejects_malformed_hash() {
     let mut data = request_data("0x0", HASH_HEX);
-    data[2] = felt("0x01000000000000000000000000000000000000000000000000000000000000");
+    data[1] = felt("0x01000000000000000000000000000000000000000000000000000000000000");
     signer().parse_request(&payload_with(HUB, SIGN_REQUESTED, StarknetFinality::AcceptedOnL2, data));
 }
 
@@ -181,7 +178,7 @@ fn replay_key_depends_on_every_field() {
     let mut b = a.clone();
     b.curve = CURVE_ED25519;
     let mut c = a.clone();
-    c.vault[31] ^= 1;
+    c.path_id[31] ^= 1;
     assert_ne!(a.id(), b.id());
     assert_ne!(a.id(), c.id());
 }
@@ -207,4 +204,13 @@ fn deserializes_live_client_payload() {
     );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.parse_request(&payload)));
     assert!(result.is_err());
+}
+
+#[test]
+#[should_panic(expected = "unexpected data")]
+fn rejects_the_previous_event_layout() {
+    // [path, curve, low, high] with the vault as key: the hub before wallet paths named no vault.
+    let mut data = request_data("0x0", HASH_HEX);
+    data.insert(0, felt("0x70617468"));
+    signer().parse_request(&payload_with(HUB, SIGN_REQUESTED, StarknetFinality::AcceptedOnL2, data));
 }

@@ -30,10 +30,11 @@ const { payload, event } = await buildSignPayload({
   txHash: args["request-tx"],
   match: isSignRequestedFrom(args.hub),
 });
-const [vault] = [event.keys[1]];
-const [pathId, domain, low, high] = event.data.map(BigInt);
+// keys = [selector, path], data = [domain, hash.low, hash.high]: the event names no vault.
+const pathId = BigInt(event.keys[1]);
+const [domain, low, high] = event.data.map(BigInt);
 const requested = (high << 128n) | low;
-console.log("vault", vault, "wallet", hex32(pathId), "curve", domain, "hash", hex32(requested));
+console.log("wallet path", hex32(pathId), "curve", domain, "hash", hex32(requested));
 
 let tx;
 let message = null;
@@ -58,7 +59,7 @@ const outcome = await account.callFunctionRaw({
 if (outcome.status.SuccessValue === undefined) throw new Error(`sign failed: ${JSON.stringify(outcome.status)}`);
 console.log(`NEAR sign ${outcome.transaction.hash} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
 const sig = JSON.parse(Buffer.from(outcome.status.SuccessValue, "base64").toString());
-const { address: wallet } = await vaultWallet({ provider, mpc: MPC, signer: args.signer, vault, pathId, domain });
+const { address: wallet } = await vaultWallet({ provider, mpc: MPC, signer: args.signer, path: pathId, domain });
 
 if (domain === 0n) {
   const r = `0x${sig.big_r.affine_point.slice(2)}`;

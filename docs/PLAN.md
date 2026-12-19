@@ -60,14 +60,12 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 
 ### 1. No link between chains (S)
 
-- [x] Hub: a path is bound to the curve and the chain of its first request (`get_path_binding`,
-      `PATH_BINDING_MISMATCH`); a request names its chain (`SignForeign(path, curve, chain,
-      payload)`, `publish(agent, chain, ...)`, batch entries carry the chain).
-- [x] A role has one wallet per chain, `chain_path(role path, chain)`; its budget stays shared
-      across chains.
-- [x] Client: random path ids, `walletPathId(seed, chain, index)` and `rolePathId(seed, index)`,
-      never labels; `vaultWallet` returns one wallet on one curve; a request without chain is
-      refused.
+- [x] A request names its chain (`SignForeign(secret, curve, chain, payload)`, `publish(agent,
+      chain, ...)`, batch entries carry the chain); the wallet depends on curve and chain (phase 1
+      bound paths in storage; phase 2 puts curve and chain inside the path hash).
+- [x] A role has one wallet per chain; its budget stays shared across chains.
+- [x] Client: random wallet secrets per chain (`walletSecret(seed, chain, index)`), never labels;
+      `vaultWallet` returns one wallet on one curve; a request without chain is refused.
 - [ ] NEAR vault (Euthyna repo): new vaults get a Bitcoin key of their own.
 - [ ] Redeploy on Sepolia (hub, shared gate, signer arm v6) and rerun the live scripts.
 
@@ -77,16 +75,22 @@ in phase 2.
 
 ### 2. Addresses that cannot be traced to the organisation (M)
 
-- Roles become leaves of a Merkle tree (agent key, policy commitment, path secret); a revocation zeroes
-  the leaf; recent roots are accepted.
-- `path_id = poseidon(vault secret, chain, index)`, recomputed inside the proof.
-- `SignRequested(path, domain, hash)` without vault; batch entries without role or vault;
-  `get_role` without path.
-- NEAR signer arm v6: derivation `euthyna/<path>`, replay key `(path, domain, hash)`.
-- An attack script: given one address and all public data (Starknet, NEAR, target chains), find its
-  organisation or its other addresses. It must fail.
+- [x] Roles are leaves of a Merkle tree (depth 20): `leaf = H(vault, H(role key, policy commitment,
+      wallet secret, role secret, epoch))`, the vault set by the gate from the caller; update and
+      revoke in place; proofs accepted on roots retired less than `proof_validity_blocks` ago.
+- [x] `wallet_path(vault, wallet secret, curve, chain)`, computed inside the proof for roles.
+- [x] `SignRequested(path, curve, hash)` without vault; batch entries `(root, path, chain, hash,
+      nullifier, new note)`: no vault, no role.
+- [x] NEAR signer arm: derivation `euthyna/<path>`, replay key `(path, curve, hash)`.
+- [x] Attack test (`test_nothing_published_names_a_vault_or_a_role`): the proven message, the
+      publication's calldata and every event of a publication hold no vault, role key, leaf,
+      policy commitment or secret. And a vault that copies another vault's wallet secret gets its
+      own wallet (`test_a_vault_cannot_reach_another_vaults_wallet`).
+- [ ] The same attack against live data (Sepolia + NEAR testnet + Base Sepolia), after redeployment.
 
-Owners' own signatures (`SignForeign`) stay linked to the vault until phase 4.
+Known limits: owners' own signatures (`SignForeign`) of a public `EuthynaVault` stay linked to it
+(a shielded vault fixes that, phase 4);
+revocation takes effect within `proof_validity_blocks` (450 on Sepolia, about 13 minutes).
 
 ### 3. Usage and relayer, without the pool (M)
 
@@ -100,19 +104,27 @@ Done when the attack script also fails on funding, timing and amounts.
 
 ### 4. Hidden multisig (L)
 
-- The vault becomes a commitment in a shared contract, not a deployed contract.
-- Owners' signatures (Starknet, Ethereum, passkey) and the threshold are checked inside the proof.
-- Admin delay: a pending-change note the owners can cancel.
-- Guardians inside the commitment.
-- Vault state published encrypted for owners and guardians (a lost state is a lost vault).
+- [x] `ShieldedVaults`: the vault is a commitment in a shared contract; its id is a hash.
+- [x] Owners' signatures (Starknet, Ethereum, passkey) and the threshold are checked inside the
+      proof; approvals bind the state and the action.
+- [x] Admin delay: a pending change the owners can cancel; recovery by guardians after its delay.
+- [x] Guardians inside the commitment.
+- [x] Role leaves inserted and replaced by a shielded vault without naming it (owner tags).
+- [x] Each publication carries a blob for the owners (bound by the proof).
+- [ ] The console encrypts the state into that blob (to the owners' keys) and syncs from it.
+- [ ] Live run on Sepolia (`client/scripts/shielded_live.mjs`).
 
 Done when nobody can tell from public data how many owners a vault has, who they are, or who approved
-what.
+what: checked by `test_two_owners_sign_and_nothing_public_names_the_vault`. Owners' signatures of a
+public `EuthynaVault` stay public; organisations that want privacy use a shielded vault.
 
 ### 5. Zodiac-level roles, and parity with the NEAR vault (L)
 
-- The OmniRoles condition tree (`omniroles-conditions`) in Cairo; permissions as a Merkle tree, so a
-  proof opens only the permission it uses.
+- [x] Zodiac-style permissions in Cairo (`conditions`): target, function, conditions on static
+      parameters (`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF`, `VALUE_LTE`, `ALLOWANCE` charged
+      to the rolling budget); permissions as a Merkle tree, so a request opens only the one it uses.
+- [ ] The rest of the OmniRoles condition tree: dynamic parameters (bytes, arrays, tuples:
+      `Matches`, `ArraySome`, `ArrayEvery`), `Bitmask`, `WithinRatio`, typed signatures.
 - Hidden roles for Solana (instruction parsing) and Bitcoin (sighash / PSBT).
 - Parity with v23: typed signatures (EIP-712, personal_sign, BIP-322), Hyperliquid, NEAR calls and
   tokens, the euro IBAN (`bank-signer` answers Starknet-attested orders), sponsored gas, agent quotas.

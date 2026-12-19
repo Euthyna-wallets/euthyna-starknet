@@ -1,4 +1,4 @@
-// The test networks' wallet seed: path ids are derived from it (`walletPathId`, `rolePathId`), never
+// The test networks' wallet seed: wallet secrets are derived from it (`walletSecret`), never
 // labels. Kept in the scripts' state file, created once.
 import { randomWalletSeed } from "../vault.mjs";
 

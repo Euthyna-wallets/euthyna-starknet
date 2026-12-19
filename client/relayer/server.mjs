@@ -9,9 +9,9 @@
 //   POST /v1/propose  { vault, action, signer?, signature? }      -> { transactionHash, id, actionHash }
 //   POST /v1/approve  { vault, id, signer, signature }            -> { transactionHash }
 //   POST /v1/execute  { vault, id, action, foreign? }              -> { transactionHash, signedTransaction?, broadcast? }
-//   POST /v1/expect   { vault, pathId, domain?, foreign }          -> { key, payloadHash }   (agent requests)
+//   POST /v1/expect   { path, domain?, foreign }                  -> { key, payloadHash }   (role requests)
 //   GET  /v1/requests/<key>                                        -> result once signed
-//   GET  /v1/wallets/<vault>/<pathId>[/<domain>]                   -> { address, publicKey, path, domain }
+//   GET  /v1/wallets/<path>[/<domain>]                             -> { address, publicKey, path, domain }
 //   GET  /v1/digest/<vault>/propose/<actionHash> | /approve/<id>   -> digest the owner signs
 // `foreign`: { evmTx: {chainId, nonce, to, value, data, gas, maxFeePerGas, maxPriorityFeePerGas} }
 //            or { solanaMessage: "<hex>" }.
@@ -45,7 +45,7 @@ export function createServer({ relayer, adapters }) {
       const parts = url.pathname.split("/").filter(Boolean);
       if (req.method === "POST") {
         const body = await readBody(req);
-        const vault = big(body.vault);
+        const vault = body.vault === undefined ? undefined : big(body.vault);
         if (url.pathname === "/v1/propose") {
           return json(res, 200, await relayer.propose({ vault, action: parseAction(body.action), signer: parseSigner(body.signer), signature: body.signature?.map(big) }));
         }
@@ -56,14 +56,14 @@ export function createServer({ relayer, adapters }) {
           return json(res, 200, await relayer.execute({ vault, id: big(body.id), action: parseAction(body.action), foreign: parseForeign(body.foreign) }));
         }
         if (url.pathname === "/v1/expect") {
-          return json(res, 200, relayer.expect({ vault, pathId: big(body.pathId), domain: big(body.domain ?? 0), foreign: parseForeign(body.foreign) }));
+          return json(res, 200, relayer.expect({ path: big(body.path), domain: big(body.domain ?? 0), foreign: parseForeign(body.foreign) }));
         }
       }
       if (req.method === "GET" && parts[1] === "requests") {
         const result = relayer.done.get(parts[2]);
         return json(res, result ? 200 : 404, result ?? { status: relayer.pending.has(parts[2]) ? "pending" : "unknown" });
       }
-      if (req.method === "GET" && parts[1] === "wallets") return json(res, 200, await adapters.near.wallet(big(parts[2]), big(parts[3]), big(parts[4] ?? 0)));
+      if (req.method === "GET" && parts[1] === "wallets") return json(res, 200, await adapters.near.wallet(big(parts[2]), big(parts[3] ?? 0)));
       if (req.method === "GET" && parts[1] === "digest") {
         const [vault, kind, arg] = parts.slice(2);
         const entrypoint = kind === "propose" ? "propose_digest" : "approval_digest";
