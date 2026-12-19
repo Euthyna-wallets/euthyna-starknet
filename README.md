@@ -25,15 +25,22 @@ a new signer arm, hence new addresses).
 | `client/` | JS: vault actions and approvals (`vault.mjs`), gate encoders, budget notes, MPC payloads, vault wallets, `sign.mjs`, 1Click routes, Satellite reads, live scripts |
 | `scripts/vectors/` | Ethereum reference vectors (pyrlp / eth-utils, cross-checked with viem) |
 
+
+**Hidden by default.** Every vault is a shielded vault: owners, threshold, guardians and approvals
+stay inside proofs; a hub deployed without a public vault class refuses `create_vault`
+(`PUBLIC_VAULTS_DISABLED`). The public `EuthynaVault` remains for tests and legacy only. Roles are
+registered by shielded vaults (`RegisterRole`), their rules hidden behind a commitment. Protocols a
+role can use: `docs/PROTOCOLS.md`.
+
 ## Tests
 
 | Suite | Command | Toolchain | Result |
 |---|---|---|---|
-| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 166 / 166 |
+| Cairo unit/integration | `cd cairo && snforge test` | Scarb 2.22.0, snforge 0.65.0 | 180 / 180 |
 | STRK20 (Euthyna in StarkWare's pool) | `cd strk20-integration && ./run.sh` | Scarb 2.18.0, snforge 0.63.0 (upstream pins) | 14 / 14 |
 | STRK20 upstream e2e (toolchain sanity) | `SUITE=upstream-e2e ./run.sh` | same | 20 / 20 |
 | NEAR signer arm | `cd near/euthyna-signer && cargo test` | Rust stable, near-sdk 5.31.0 | 14 / 14 |
-| Client offline | `cd client && npm test` | Node 22 | 65 / 65 |
+| Client offline | `cd client && npm test` | Node 22 | 78 / 78 |
 | Client live (read-only) | `cd client && npm run test:live` | public endpoints (NEAR, Starknet, 1Click, DNS) | 6 / 6 |
 
 Live run on Sepolia, 2026-12-18 (phases 2 to 5 contracts, this machine: i7-1360P, prover built
@@ -81,6 +88,10 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   `final_above` = 1 USD transferred 1 test USDC; the entry was published with `final_l1`, the hub
   emitted `SignRequestedFinal` (`0x6af8dd58…2be6`), the relayer waited for L1 acceptance and the
   locked NEAR arm signed at `AcceptedOnL1`, 33 minutes after publication.
+- Shielded-vault service, live (`client/scripts/shielded_service_live.mjs`, `relayer/shielded_service.mjs`):
+  three Ethereum owners, threshold 2; the service took the proposal, checked two owners' approvals,
+  proved, published (`0x7e4485f0…aefd`) with the next state sealed for the owners, had the arm sign
+  and broadcast: Base Sepolia transfer mined (`0xdc254d1d…dedc`).
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 

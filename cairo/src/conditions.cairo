@@ -22,7 +22,8 @@
 //! - `VALUE_LTE`: the native value is at most `value` (EVM calls);
 //! - dynamic ABI parameters: `EQ_BYTES` (keccak256 of a `bytes` / `string` equals `value`),
 //!   `LEN_LTE` (length of a dynamic parameter), `ARRAY_SOME` / `ARRAY_EVERY` (some / every element
-//!   of a static-element array satisfies the node's children, which then compare the element).
+//!   of a static-element array satisfies the node's children, which then compare the element),
+//!   `MATCHES` (the children read inside a dynamic tuple).
 use core::poseidon::poseidon_hash_span;
 use starknet::EthAddress;
 use crate::eth_tx::{Eip1559Tx, keccak_be, read_word};
@@ -33,6 +34,9 @@ pub const MAX_CONDITIONS: u32 = 64;
 pub const MAX_ARRAY: u32 = 64;
 /// Solana `param` at or above this reads an account key.
 pub const SOLANA_ACCOUNT: u32 = 0x10000;
+/// Solana `param` with this bit reads the u64 at that many bytes from the end of the data
+/// (fields after a variable-length vector, e.g. Jupiter's `in_amount`).
+pub const SOLANA_FROM_END: u32 = 0x8000;
 
 pub const OP_PASS: u8 = 0;
 pub const OP_AND: u8 = 1;
@@ -50,6 +54,12 @@ pub const OP_EQ_BYTES: u8 = 18;
 pub const OP_LEN_LTE: u8 = 19;
 pub const OP_ARRAY_SOME: u8 = 20;
 pub const OP_ARRAY_EVERY: u8 = 21;
+/// A dynamic tuple (a struct holding `bytes` or arrays): its children read the tuple's own words
+/// (Zodiac's Matches); static tuples are flattened into consecutive parameters instead.
+pub const OP_MATCHES: u8 = 22;
+/// Charges the native value (18 decimals) at `value` micro-USD per whole coin (ETH sent to Lido,
+/// a bridge...).
+pub const OP_VALUE_PRICED: u8 = 23;
 
 pub mod errors {
     pub const PERMISSION_NOT_IN_ROLE: felt252 = 'PERMISSION_NOT_IN_ROLE';
@@ -236,6 +246,10 @@ fn read(source: Source, param: u32) -> u256 {
                 let i = param - SOLANA_ACCOUNT;
                 assert(i < accounts.len(), errors::CALLDATA_TOO_SHORT);
                 *accounts[i]
+            } else if param >= SOLANA_FROM_END {
+                let back = param - SOLANA_FROM_END;
+                assert(back >= 8 && data.len() >= back, errors::CALLDATA_TOO_SHORT);
+                le_u64(data, data.len() - back)
             } else {
                 le_u64(data, param)
             }
@@ -280,7 +294,12 @@ pub fn priced(amount: u256, price: u256, decimals: u32) -> u256 {
 }
 
 fn is_logic(op: u8) -> bool {
-    op == OP_AND || op == OP_OR || op == OP_NOR || op == OP_ARRAY_SOME || op == OP_ARRAY_EVERY
+    op == OP_AND
+        || op == OP_OR
+        || op == OP_NOR
+        || op == OP_ARRAY_SOME
+        || op == OP_ARRAY_EVERY
+        || op == OP_MATCHES
 }
 
 /// Children of `i` combined: (AND: all, OR: any, NOR: none); charges of the taken branches.
@@ -340,6 +359,18 @@ fn eval(
     if node.op == OP_AND || node.op == OP_OR || node.op == OP_NOR {
         return children(conditions, i, node.op, source, self_word, element, ref charged);
     }
+    if node.op == OP_MATCHES {
+        let inner = match source {
+            Source::Abi((data, base, value)) => {
+                let offset: u32 = word_at(data, base + 32 * node.param)
+                    .try_into()
+                    .expect(errors::CALLDATA_TOO_SHORT);
+                Source::Abi((data, base + offset, value))
+            },
+            Source::Solana(_) => core::panic_with_felt252(errors::BAD_CONDITIONS),
+        };
+        return children(conditions, i, OP_AND, inner, self_word, element, ref charged);
+    }
     if node.op == OP_ARRAY_SOME || node.op == OP_ARRAY_EVERY {
         let (data, start, len) = dynamic(source, node.param);
         assert(len <= MAX_ARRAY, errors::PARAMETER_NOT_ALLOWED);
@@ -364,6 +395,13 @@ fn eval(
             k += 1;
         }
         return result;
+    }
+    if node.op == OP_VALUE_PRICED {
+        match source {
+            Source::Abi((_, _, value)) => { charged += priced(value, node.value, 18); },
+            Source::Solana(_) => core::panic_with_felt252(errors::BAD_CONDITIONS),
+        }
+        return true;
     }
     if node.op == OP_VALUE_LTE {
         return match source {

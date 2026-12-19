@@ -757,3 +757,43 @@ fn test_false_properties_and_old_states_cannot_be_proven() {
         property_error(s, state, 'a', array![(PROP_THRESHOLD_GTE, 2)].span()), 'STATE_SPENT',
     );
 }
+
+#[test]
+#[feature("safe_dispatcher")]
+fn test_a_hub_without_a_public_vault_class_creates_no_public_vault() {
+    start_cheat_block_timestamp_global(NOW);
+    let (hub, _) = declare("VaultHub")
+        .unwrap()
+        .contract_class()
+        .deploy(
+            @array![
+                0, (*declare("SharedGate").unwrap().contract_class().class_hash).into(),
+                (*declare("ShieldedVaults").unwrap().contract_class().class_hash).into(),
+                VALIDITY.into(), 0,
+            ],
+        )
+        .unwrap();
+    let config = VaultConfig {
+        owners: array![Owner { kind: OWNER_ETHEREUM, id: 1 }].span(),
+        threshold: 1,
+        guardians: array![].span(),
+        guardian_threshold: 0,
+        admin_delay: 0,
+        recovery_delay: 0,
+    };
+    let err = IVaultHubSafeDispatcher { contract_address: hub }
+        .create_vault(
+            euthyna_starknet::vault::VaultConfig {
+                owners: config.owners,
+                threshold: 1,
+                admin_delay: 0,
+                guardians: array![].span(),
+                guardian_threshold: 0,
+                recovery_delay: 0,
+            },
+            'x',
+        )
+        .unwrap_err();
+    assert_eq!(*err.at(0), 'PUBLIC_VAULTS_DISABLED');
+    assert!(IVaultHubDispatcher { contract_address: hub }.get_shielded_vaults().is_non_zero());
+}

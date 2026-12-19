@@ -1,5 +1,5 @@
 {
-  "name": "euthyna-starknet-client",
+  "name": "@euthyna/private-vault",
   "private": true,
   "type": "module",
   "dependencies": {
