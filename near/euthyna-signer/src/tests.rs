@@ -214,3 +214,25 @@ fn rejects_the_previous_event_layout() {
     data.insert(0, felt("0x70617468"));
     signer().parse_request(&payload_with(HUB, SIGN_REQUESTED, StarknetFinality::AcceptedOnL2, data));
 }
+
+#[test]
+fn final_requests_need_l1_finality() {
+    let s = signer();
+    let final_selector = format!("0x{}", hex::encode(starknet_selector("SignRequestedFinal")));
+    let request = s.parse_request(&payload_with(
+        HUB,
+        &final_selector,
+        StarknetFinality::AcceptedOnL1,
+        request_data("0x0", HASH_HEX),
+    ));
+    assert_eq!(hex::encode(request.payload_hash), HASH_HEX);
+    let early = std::panic::catch_unwind(|| {
+        signer().parse_request(&payload_with(
+            HUB,
+            &final_selector,
+            StarknetFinality::AcceptedOnL2,
+            request_data("0x0", HASH_HEX),
+        ))
+    });
+    assert!(early.is_err());
+}

@@ -15,9 +15,11 @@ use euthyna_starknet::shielded_vaults::{
     IShieldedVaultsSafeDispatcher, IShieldedVaultsSafeDispatcherTrait,
     IVirtualShieldedAccountDispatcher, IVirtualShieldedAccountDispatcherTrait,
     IVirtualShieldedAccountSafeDispatcher, IVirtualShieldedAccountSafeDispatcherTrait,
-    PENDING_CONFIG, PENDING_NONE, PENDING_RECOVERY, ShieldedAction, ShieldedEntry, ShieldedRequest,
-    VaultConfig, VaultState, action_hash, approval_digest, config_hash, leaf_owner_tag,
-    recovery_hash, state_commitment, state_nullifier, vault_id,
+    PENDING_CONFIG, PENDING_NONE, PENDING_RECOVERY, PROPERTY_TAG, PROP_ADMIN_DELAY_GTE,
+    PROP_IS_GUARDIAN, PROP_IS_OWNER, PROP_NO_PENDING, PROP_OWNERS_LTE, PROP_RECOVERY_DELAY_GTE,
+    PROP_THRESHOLD_GTE, ShieldedAction, ShieldedEntry, ShieldedRequest, VaultConfig, VaultState,
+    action_hash, approval_digest, config_hash, disclosure_tag, leaf_owner_tag, owner_hash,
+    property_statement, recovery_hash, state_commitment, state_nullifier, vault_id,
 };
 use euthyna_starknet::vault::{OWNER_ETHEREUM, Owner, eth_personal_sign_hash};
 use euthyna_starknet::vault_hub::{
@@ -457,6 +459,7 @@ fn agent_policy() -> GatePolicy {
         permissions_root: 0,
         permissions_depth: 0,
         self_address: 0.try_into().unwrap(),
+        final_above: 0,
         salt: 'policy-salt',
     }
 }
@@ -518,7 +521,7 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
             index: 0,
             siblings: siblings.span(),
         },
-        tx: tx.clone(),
+        payload: euthyna_starknet::payloads::RolePayload::Evm(tx.clone()),
         policy: agent_policy(),
         permission: array![].span(),
         witness: BudgetWitness {
@@ -531,6 +534,9 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
     let mut spy = spy_messages_to_l1();
     let mut calldata = array![];
     array![role_request].span().serialize(ref calldata);
+    let no_dummies: Array<euthyna_starknet::shared_gate::DummyRequest> = array![];
+    no_dummies.span().serialize(ref calldata);
+    array![false].span().serialize(ref calldata);
     zero_fees(s.gate);
     IVirtualBatchAccountDispatcher { contract_address: s.gate }
         .__execute__(
@@ -552,10 +558,12 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
                 BatchEntry {
                     root: *payload[3],
                     path_id: wallet,
-                    chain_id: BASE,
+                    domain: 0,
+                    chain: BASE.into(),
                     payload_hash: signing_hash(@tx),
-                    budget_nullifier: 0,
-                    new_budget_note: 0,
+                    budget_nullifier: *payload[9],
+                    new_budget_note: *payload[10],
+                    final_l1: false,
                 },
             ]
                 .span(),
@@ -674,4 +682,78 @@ fn test_guardians_recover_unless_the_owners_cancel() {
     dave_owns.pending_hash = 0;
     dave_owns.pending_after = 0;
     act(s, dave_owns, sign_foreign(9), array![s.dave], 's5');
+}
+
+// ---------------------------------------------------------------- property proofs (phase 7)
+
+fn property_calls(
+    s: Setup, state: VaultState, challenge: felt252, properties: Span<(u8, felt252)>,
+) -> Array<Call> {
+    let mut calldata = array![];
+    state.serialize(ref calldata);
+    challenge.serialize(ref calldata);
+    properties.serialize(ref calldata);
+    array![
+        Call { to: s.vaults, selector: selector!("prove_properties"), calldata: calldata.span() }
+    ]
+}
+
+#[feature("safe_dispatcher")]
+fn property_error(
+    s: Setup, state: VaultState, challenge: felt252, properties: Span<(u8, felt252)>,
+) -> felt252 {
+    zero_fees(s.vaults);
+    let err = IVirtualShieldedAccountSafeDispatcher { contract_address: s.vaults }
+        .__execute__(property_calls(s, state, challenge, properties))
+        .unwrap_err();
+    *err.at(0)
+}
+
+#[test]
+fn test_an_auditor_gets_proven_properties_and_nothing_else() {
+    let s = setup();
+    let state = first_state(s);
+    let properties = array![
+        (PROP_THRESHOLD_GTE, 2), (PROP_OWNERS_LTE, 3), (PROP_ADMIN_DELAY_GTE, (2 * DAY).into()),
+        (PROP_RECOVERY_DELAY_GTE, (7 * DAY).into()),
+        (PROP_IS_GUARDIAN, owner_hash(@owner(s.guardian))), (PROP_NO_PENDING, 0),
+    ]
+        .span();
+    let mut spy = spy_messages_to_l1();
+    zero_fees(s.vaults);
+    IVirtualShieldedAccountDispatcher { contract_address: s.vaults }
+        .__execute__(property_calls(s, state, 'audit-1', properties));
+    let messages = spy.get_messages().messages;
+    let (_, message) = messages.at(0);
+    let payload = message.payload.span();
+    let tag = disclosure_tag(vault_id(SEED), 'audit-1');
+    assert_eq!(*payload[1], PROPERTY_TAG);
+    assert_eq!(*payload[2], tag);
+    // Nothing else about the vault: no owner, no seed, no id.
+    for o in config(s).owners {
+        assert!(!contains(payload, *o.id));
+    }
+    assert!(!contains(payload, SEED) && !contains(payload, vault_id(SEED)));
+    attach(s.vaults, message_hash(s.vaults, payload));
+    vaults_d(s).attest_properties(tag, NOW, properties);
+    assert_eq!(vaults_d(s).attested_at(property_statement(tag, NOW, properties)), BLOCK);
+    // Another challenge or another claim was never attested.
+    assert_eq!(vaults_d(s).attested_at(property_statement(tag + 1, NOW, properties)), 0);
+}
+
+#[test]
+fn test_false_properties_and_old_states_cannot_be_proven() {
+    let s = setup();
+    let state = first_state(s);
+    assert_eq!(
+        property_error(s, state, 'a', array![(PROP_THRESHOLD_GTE, 3)].span()), 'PROPERTY_FALSE',
+    );
+    assert_eq!(
+        property_error(s, state, 'a', array![(PROP_IS_OWNER, owner_hash(@owner(s.dave)))].span()),
+        'PROPERTY_FALSE',
+    );
+    let _ = act(s, state, sign_foreign(1), array![s.alice, s.bob], 's1');
+    assert_eq!(
+        property_error(s, state, 'a', array![(PROP_THRESHOLD_GTE, 2)].span()), 'STATE_SPENT',
+    );
 }

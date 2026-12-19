@@ -10,9 +10,12 @@ import { hash } from "starknet";
 import { keccak256, recoverAddress, serializeTransaction } from "viem";
 import { buildSignPayload } from "../payload.mjs";
 import * as v from "../vault.mjs";
+import { isUniform } from "../privacy.mjs";
+import { assembleBitcoinTx, bip143Sighashes, bitcoinTxid } from "../role_payloads.mjs";
 
 const PROPOSED = BigInt(hash.getSelectorFromName("Proposed"));
 const SIGN_REQUESTED = BigInt(hash.getSelectorFromName("SignRequested"));
+const SIGN_REQUESTED_FINAL = BigInt(hash.getSelectorFromName("SignRequestedFinal"));
 const hex = (x) => `0x${BigInt(x).toString(16)}`;
 
 /** JSON (strings) -> vault action with bigints. */
@@ -56,15 +59,18 @@ export const parseSignRequested = (event) => ({
 
 export class Relayer {
   /**
-   * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock } , rpcUrl }
+   * @param starknet { invoke(calls) -> {transactionHash, receipt}, receipt(txHash), events({ address, keys, fromBlock }) -> { events, lastBlock }, finality(txHash) -> "ACCEPTED_ON_L2" | "ACCEPTED_ON_L1", rpcUrl }
    * @param near { sign(signPayload, messageHex|null) -> MPC signature, wallet(path, domain) -> { address } }
    * @param evm { broadcast(chainId, rawTx) -> txHash | null } (null: no RPC for that chain)
    */
-  constructor({ starknet, near, evm, hub, buildPayload = buildSignPayload, log = () => {} }) {
-    Object.assign(this, { starknet, near, evm, hub: BigInt(hub), buildPayload, log });
+  /** `broadcastDelayMs()`: wait before each broadcast (phase 3: a random delay, so the time a
+   *  transaction appears does not point at the Starknet publication that authorized it). */
+  constructor({ starknet, near, evm, bitcoin, hub, buildPayload = buildSignPayload, log = () => {}, broadcastDelayMs = () => 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), requireUniform = false }) {
+    Object.assign(this, { starknet, near, evm, bitcoin, hub: BigInt(hub), buildPayload, log, broadcastDelayMs, sleep, requireUniform });
     this.pending = new Map(); // requestKey -> { foreign, resolve }
     this.done = new Map(); // requestKey -> result
     this.cursor = null;
+    this.awaitingL1 = new Map(); // requestKey -> transaction hash of a `SignRequestedFinal`
   }
 
   /** Signed proposal (gasless owner) or, without signature, a proposal by the relayer account
@@ -109,6 +115,7 @@ export class Relayer {
   checkForeign({ domain, payloadHash }, foreign) {
     if (BigInt(domain) === v.DOMAIN_SECP256K1) {
       if (!foreign?.evmTx) throw new Error("evmTx required for a secp256k1 request");
+      if (this.requireUniform && !isUniform(foreign.evmTx)) throw new Error("transaction parameters are not uniform (privacy.mjs uniformEvmTx)");
       if (evmTxHash(foreign.evmTx) !== BigInt(payloadHash)) throw new Error("evmTx does not match the approved hash");
     } else {
       if (!foreign?.solanaMessage) throw new Error("solanaMessage required for an ed25519 request");
@@ -120,6 +127,7 @@ export class Relayer {
    *  fulfills it when the hub emits the matching `SignRequested`. `path` is the role's wallet on
    *  the transaction's chain (`walletPath`). */
   expect({ path, domain = 0n, foreign }) {
+    if (this.requireUniform && BigInt(domain) === 0n && !isUniform(foreign.evmTx)) throw new Error("transaction parameters are not uniform (privacy.mjs uniformEvmTx)");
     const payloadHash = BigInt(domain) === 0n ? evmTxHash(foreign.evmTx) : v.requestPayloadHash(1, foreign.solanaMessage);
     const request = { path: BigInt(path), domain: BigInt(domain), payloadHash };
     const key = requestKey(request);
@@ -127,44 +135,123 @@ export class Relayer {
     return { key, payloadHash };
   }
 
+  /** A signature only (EIP-712 typed data, personal message): `hash` is the digest the role's
+   *  request named; the result carries the 65-byte signature. */
+  expectSignature({ path, hash }) {
+    const request = { path: BigInt(path), domain: 0n, payloadHash: BigInt(hash), kind: "signature" };
+    const key = requestKey(request);
+    this.pending.set(key, request);
+    return { key };
+  }
+
+  /** A Bitcoin transaction (`role_payloads.mjs` bitcoin payload): one signature per input; once
+   *  all are in, the relayer assembles the segwit transaction and broadcasts it
+   *  (`bitcoin.broadcast(network, rawHex)`). */
+  expectBitcoin({ path, payload }) {
+    const hashes = bip143Sighashes(payload, payload.pubkeyHash);
+    const group = { payload, signatures: Array(hashes.length).fill(null), path: BigInt(path) };
+    const keys = hashes.map((h, input) => {
+      const request = { path: BigInt(path), domain: 0n, payloadHash: h, kind: "bitcoin", group, input };
+      const key = requestKey(request);
+      this.pending.set(key, request);
+      return key;
+    });
+    return { keys, txid: bitcoinTxid(payload) };
+  }
+
+  /** A padding entry of a batch (bundler `onDummies`): signed on NEAR like a payment, so NEAR
+   *  traffic does not tell dummies apart; never broadcast. */
+  expectDummy({ path, payloadHash }) {
+    const request = { path: BigInt(path), domain: 0n, payloadHash: BigInt(payloadHash), dummy: true };
+    const key = requestKey(request);
+    this.pending.set(key, request);
+    return { key };
+  }
+
   /** One polling round over `SignRequested` events of the hub. */
   async poll() {
-    const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED)]], fromBlock: this.cursor });
+    const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED), hex(SIGN_REQUESTED_FINAL)]], fromBlock: this.cursor });
     for (const event of events) {
       const key = requestKey(parseSignRequested(event));
       const pending = this.pending.get(key);
       if (!pending || this.done.has(key)) continue;
-      try {
-        await this.fulfill(pending, event.transaction_hash);
-      } catch (e) {
-        this.log(`request ${key} failed: ${e.message}`);
+      if (BigInt(event.keys[0]) === SIGN_REQUESTED_FINAL) {
+        // Large payment: the NEAR arm signs it only once its block is accepted on L1.
+        pending.final = true;
+        this.awaitingL1.set(key, event.transaction_hash);
+        continue;
       }
+      await this.tryFulfill(key, pending, event.transaction_hash);
+    }
+    for (const [key, txHash] of this.awaitingL1) {
+      const status = await this.starknet.finality?.(txHash);
+      if (status !== "ACCEPTED_ON_L1") continue;
+      this.awaitingL1.delete(key);
+      const pending = this.pending.get(key);
+      if (pending) await this.tryFulfill(key, pending, txHash);
     }
     if (lastBlock !== undefined) this.cursor = lastBlock + 1;
+  }
+
+  async tryFulfill(key, pending, txHash) {
+    try {
+      await this.fulfill(pending, txHash);
+    } catch (e) {
+      this.log(`request ${key} failed: ${e.message}`);
+    }
   }
 
   async fulfill(request, starknetTxHash) {
     const key = requestKey(request);
     if (this.done.has(key)) return this.done.get(key);
+    const selector = request.final ? SIGN_REQUESTED_FINAL : SIGN_REQUESTED;
     const { payload } = await this.buildPayload({
       rpcUrl: this.starknet.rpcUrl,
       txHash: starknetTxHash,
+      finality: request.final ? "AcceptedOnL1" : "AcceptedOnL2",
       match: (e) =>
         BigInt(e.from_address) === this.hub &&
-        BigInt(e.keys[0]) === SIGN_REQUESTED &&
+        BigInt(e.keys[0]) === selector &&
         requestKey(parseSignRequested(e)) === key,
     });
     const isEvm = BigInt(request.domain) === v.DOMAIN_SECP256K1;
     const message = isEvm ? null : Buffer.from(request.foreign.solanaMessage).toString("hex");
     const sig = await this.near.sign(payload, message);
-    const { address: wallet } = await this.near.wallet(request.path, request.domain);
+    if (request.dummy) {
+      const result = { dummy: true };
+      this.done.set(key, result);
+      this.pending.delete(key);
+      return result;
+    }
+    const walletInfo = await this.near.wallet(request.path, request.domain);
+    const { address: wallet } = walletInfo;
     let result;
-    if (isEvm) {
+    if (request.kind === "signature" || request.kind === "bitcoin") {
+      const signature = { r: BigInt(`0x${sig.big_r.affine_point.slice(2)}`), s: BigInt(`0x${sig.s.scalar}`), yParity: sig.recovery_id };
+      const signer = await recoverAddress({ hash: v.hex32(request.payloadHash), signature: { r: v.hex32(signature.r), s: v.hex32(signature.s), yParity: signature.yParity } });
+      if (signer.toLowerCase() !== wallet.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallet}`);
+      if (request.kind === "signature") {
+        result = { wallet, signature: `${v.hex32(signature.r)}${v.hex32(signature.s).slice(2)}${(27 + signature.yParity).toString(16)}` };
+      } else {
+        const { group, input } = request;
+        group.signatures[input] = signature;
+        result = { wallet, input };
+        if (group.signatures.every(Boolean)) {
+          const raw = assembleBitcoinTx(group.payload, group.signatures, walletInfo.publicKey);
+          const delay = this.broadcastDelayMs();
+          if (delay > 0) await this.sleep(delay);
+          const broadcast = this.bitcoin ? await this.bitcoin.broadcast(group.payload.network, raw).catch((e) => ({ error: String(e.message).slice(0, 200) })) : null;
+          Object.assign(result, { chain: group.payload.network, signedTransaction: raw, txid: bitcoinTxid(group.payload), broadcast });
+        }
+      }
+    } else if (isEvm) {
       const signature = { r: `0x${sig.big_r.affine_point.slice(2)}`, s: `0x${sig.s.scalar}`, yParity: sig.recovery_id };
       const signer = await recoverAddress({ hash: v.hex32(request.payloadHash), signature });
       if (signer.toLowerCase() !== wallet.toLowerCase()) throw new Error(`signature from ${signer}, vault wallet is ${wallet}`);
       const tx = request.foreign.evmTx;
       const raw = serializeTransaction({ type: "eip1559", accessList: [], ...tx }, signature);
+      const delay = this.broadcastDelayMs();
+      if (delay > 0) await this.sleep(delay);
       // Broadcast failures (unfunded wallet, nonce...) do not lose the signature: it is returned.
       const broadcast = await this.evm.broadcast(tx.chainId, raw).catch((e) => ({ error: String(e.details ?? e.shortMessage ?? e.message).slice(0, 200) }));
       result = { chain: `eip155:${tx.chainId}`, wallet, signedTransaction: raw, broadcast };
@@ -177,3 +264,6 @@ export class Relayer {
     return result;
   }
 }
+
+/** A random delay in [minMs, maxMs] (crypto randomness): `new Relayer({ broadcastDelayMs: randomDelay(5e3, 600e3) })`. */
+export const randomDelay = (minMs, maxMs) => () => minMs + (crypto.getRandomValues(new Uint32Array(1))[0] % Math.max(maxMs - minMs + 1, 1));

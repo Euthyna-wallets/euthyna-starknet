@@ -131,8 +131,13 @@ sequenceDiagram
   The attacker test `test_two_owners_sign_and_nothing_public_names_the_vault` checks the proven
   message, the calldata and the events for owners, seed, id, wallet secret, state and config.
 - **Ordering**: an action spends the state it opens; a batch can chain actions of one vault.
-- **Kept by the owners**: the state. Losing every copy loses the vault: each publication carries
-  the next state, encrypted to the owners by the client (the console's job).
+- **Kept by the owners, and on chain sealed for them**: each publication carries the next state in
+  a blob (`client/state_box.mjs`): 16 X25519 slots (owners, guardians, the rest wraps to throwaway
+  keys, shuffled) and a fixed-size AES-GCM body holding the state and the owners' private data
+  (labels, wallet secrets, policies in clear). Any owner or guardian recovers the vault from the
+  chain alone (`syncVault` keeps the latest unspent state whose commitment matches).
+- **Public per action, still**: the effect's kind (a signature, a role change, or none for config
+  changes and recovery).
 - **Seen by the prover**: everything, while proving (Euthyna runs it today).
 
 ## 1. Hidden roles, unlinkable payments (`SharedGate`)
@@ -174,17 +179,45 @@ sequenceDiagram
 
 `RoleGate` (one gate per vault, public agent records) remains as the earlier, non-private variant.
 
+### Every chain a role signs for
+
+A request carries a payload (`payloads.cairo`): an EVM transaction, EIP-712 typed data, a personal
+message, a Solana message or a Bitcoin transaction. Each gives the signatures it needs (curve,
+chain, hash) from the role's wallet on that curve and chain, and the digest the role's key signs.
+Typed data, messages, Solana and Bitcoin always open permissions (`AnyPermission`); only EVM
+transactions can also pass the simple rules. Entries publish the curve and the chain (as NEAR's
+`sign` calls do anyway).
+
+- EIP-712: the payload is the domain separator and `encodeData`; the proof computes the digest and
+  checks the type hash and the conditions on the fields.
+- Solana: the proof parses the message; every instruction needs a permission of its program.
+- Bitcoin: every input spends the role's P2WPKH output; the proof computes each BIP143 hash (one
+  entry per input) and checks the outputs (allowed scripts, change, caps, fee).
+
+### Batches that hide timing and volume (phase 3)
+
+A batch can be padded to a fixed size with dummy entries (`DummyRequest { seed, root, chain }`,
+placed by a `layout` the proof does not publish). A dummy publishes `dummy_entry(seed)`: a recent
+root, a path no wallet can have (`H(DUMMY_PATH_TAG, seed)`, not a `wallet_path`), a 256-bit hash,
+a nullifier and a note, the same shape as a payment. The relayer has NEAR sign them too and never
+broadcasts them. Roles without a budget also publish a nullifier and a note. The bundler closes
+batches on a fixed clock (idle periods publish dummies only) and the relayer waits a random delay
+before broadcasting. `client/privacy.mjs` adds the destination-chain rules (uniform transaction
+parameters, split amounts, solver funding, one wallet per counterparty) and `client/attack.mjs` the
+attacks they defeat.
+
 ### Zodiac-style permissions
 
 Besides allowed targets and ERC-20 transfer rules, a role's policy can hold permissions
 (`conditions` module, Zodiac Roles' shape): `{ chain, target, selector | any function, max native
 value, conditions }`, where conditions are a flattened tree over the call's static parameters:
-`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF` (the role's own wallet), `VALUE_LTE`, and
-`ALLOWANCE` (charges the parameter to the rolling budget; only the taken branch is charged).
+`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF` (the role's own wallet), `BITMASK`, `VALUE_LTE`,
+`ALLOWANCE` / `ALLOWANCE_PRICED` (charge the parameter to the rolling budget; only the taken branch
+is charged), and on dynamic parameters `EQ_BYTES`, `LEN_LTE`, `ARRAY_SOME`, `ARRAY_EVERY`.
 
 The permissions are the leaves of a Merkle tree; the policy keeps its root and depth. A request
 that uses one sends only that permission and its path: the proof (and the prover) sees one
-permission, never the role's whole rule set. Dynamic parameters (bytes, arrays) are not read yet.
+permission, never the role's whole rule set.
 
 ### Rolling budget across chains
 
@@ -233,6 +266,20 @@ on Starknet, so the passage goes through STRK. Split and delay amounts against c
 
 An accountant or auditor gets an account's viewing key: they decrypt incoming channels and notes
 from public storage, but cannot spend (spending needs the account signature).
+
+## 5. Recovery by email, disclosure, L1 finality (phase 7)
+
+- **Email guardians**: `Owner { kind: 3, id }`, `id = H(address, provider DKIM key, salt)`. The
+  guardian approves by sending an email whose subject holds the approval digest; the proof checks
+  the DKIM signature (RSA-2048, `s^65537 mod n` verified step by step from a witness), that the
+  signed `from:` line is the address and the `subject:` line holds the digest. Inside a shielded
+  vault's proof nothing of it is published. The provider's key is pinned in the id: a key rotation
+  needs the guardian set again (owners' proposal).
+- **Property proofs**: `prove_properties(state, challenge, properties)` (virtual) and
+  `attest_properties` (real, with the proof) record `H(tag, time, properties)` where
+  `tag = H(vault id, challenge)`; an auditor who was given the vault id checks `attested_at`.
+- **Viewing keys and receipts**: `client/disclosure.mjs`.
+- **L1 finality**: roles' `final_above`; `SignRequestedFinal`; NEAR arm at `AcceptedOnL1`.
 
 ## Trust and limits
 

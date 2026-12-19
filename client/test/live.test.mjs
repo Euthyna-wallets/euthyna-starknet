@@ -28,7 +28,7 @@ test("1Click routes chain A -> Starknet -> chain B (dry quotes)", { skip: !live 
 });
 
 test("MPC derives distinct wallets per vault, path and curve", { skip: !live }, async () => {
-  const provider = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
+  const provider = new JsonRpcProvider({ url: "https://test.rpc.fastnear.com" });
   const args = { provider, mpc: "v1.signer-prod.testnet", signer: process.env.EUTHYNA_SIGNER ?? "euthyna-sn-relay-470256.testnet" };
   const evm = (vault, secret) => vaultWallet({ ...args, path: walletPath({ vault, walletSecret: secret, domain: 0n, chain: 8453 }), domain: DOMAIN_SECP256K1 });
   const a = await evm(0xa11cen, 1n);

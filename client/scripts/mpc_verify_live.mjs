@@ -10,7 +10,7 @@ import { buildSignPayload } from "../payload.mjs";
 const [nearAccount, txHash, logIndexArg] = process.argv.slice(2);
 const STARKNET = "https://starknet-sepolia-rpc.publicnode.com";
 const creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".near-credentials", "testnet", `${nearAccount}.json`), "utf8"));
-const provider = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
+const provider = new JsonRpcProvider({ url: "https://test.rpc.fastnear.com" });
 const account = new Account(nearAccount, provider, new KeyPairSigner(KeyPair.fromString(creds.private_key)));
 
 const wanted = Number(logIndexArg ?? 0);

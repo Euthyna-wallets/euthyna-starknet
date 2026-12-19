@@ -15,8 +15,10 @@
 //! Flow of `sign(sign_payload, message)`:
 //! 1. Anyone passes the MPC foreign-tx payload (Starknet tx id, finality, one `Log` extractor and the
 //!    log values) and, for ed25519, the message whose keccak256 the vault bound in the event.
-//! 2. The contract checks the log comes from the hub with the `SignRequested` selector and asks the
-//!    MPC network to verify it (`verify_foreign_transaction`): nodes read Starknet themselves.
+//! 2. The contract checks the log comes from the hub with the `SignRequested` selector (at the
+//!    configured finality) or `SignRequestedFinal` (only at L1 finality: large role payments) and
+//!    asks the MPC network to verify it (`verify_foreign_transaction`): nodes read Starknet
+//!    themselves.
 //! 3. On success it requests the signature on the vault path: secp256k1 (EVM, Bitcoin) or ed25519
 //!    (Solana).
 use near_mpc_sdk::foreign_chain::starknet::{
@@ -136,7 +138,6 @@ impl EuthynaSigner {
         let ForeignChainRpcRequest::Starknet(request) = &payload.request else {
             env::panic_str("not a Starknet request")
         };
-        require!(request.finality == self.finality, "unexpected finality");
         require!(request.extractors.len() == 1, "expected exactly one extractor");
         require!(
             matches!(request.extractors[0], StarknetExtractor::Log { .. }),
@@ -151,7 +152,17 @@ impl EuthynaSigner {
         require!(log.from_address.0 == self.hub, "log not emitted by the vault hub");
         // keys = [selector, path], data = [curve, hash.low, hash.high]
         require!(log.keys.len() == 2, "unexpected keys");
-        require!(log.keys[0].0 == self.sign_requested_selector, "not a SignRequested event");
+        // `SignRequested` at the configured finality; `SignRequestedFinal` (large role payments)
+        // only once its block is accepted on L1.
+        if log.keys[0].0 == self.sign_requested_selector {
+            require!(request.finality == self.finality, "unexpected finality");
+        } else {
+            require!(
+                log.keys[0].0 == starknet_selector("SignRequestedFinal"),
+                "not a SignRequested event"
+            );
+            require!(request.finality == StarknetFinality::AcceptedOnL1, "unexpected finality");
+        }
         require!(log.data.len() == 3, "unexpected data");
         let StarknetFelt(path_id) = log.keys[1].clone();
         let curve = felt_to_u64(&log.data[0].0);

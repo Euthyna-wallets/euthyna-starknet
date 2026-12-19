@@ -134,6 +134,10 @@ if (cmd === "run") {
       const [known] = await provider.callContract({ contractAddress: b3.gate, entrypoint: "is_known_root", calldata: [num.toHex(root)] });
       return BigInt(known) === 1n;
     },
+    async currentRoot() {
+      const [root] = await provider.callContract({ contractAddress: b3.gate, entrypoint: "get_root", calldata: [] });
+      return BigInt(root);
+    },
     provingBlock: async () => (await provider.getBlockNumber()) - 5,
     blockTimestamp: async (block) => (await provider.getBlockWithTxHashes(block)).timestamp,
     async publish(calldata, { proof, proofFacts }) {
@@ -146,7 +150,7 @@ if (cmd === "run") {
       return { transactionHash: transaction_hash, receipt };
     },
   };
-  const bundler = new Bundler({ prover, starknet, gate: b3.gate, maxBatch: size, windowMs: 60_000, log: (m) => console.log("  bundler:", m) });
+  const bundler = new Bundler({ prover, starknet, gate: b3.gate, maxBatch: size, windowMs: 60_000, batchSize: Number(process.env.BATCH_SIZE ?? 0), log: (m) => console.log("  bundler:", m) });
   // SIGN=1: real Base Sepolia transactions from the vault wallet, signed by the NEAR arm and broadcast.
   const sign = process.env.SIGN === "1";
   const SIGNER = process.env.NEAR_SIGNER ?? "signer-v5.euthyna-sn-relay-470256.testnet";
@@ -155,7 +159,7 @@ if (cmd === "run") {
   let walletNonce = 0;
   let fees = { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000n };
   if (sign) {
-    adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: SIGNER, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
+    adapters = await makeAdapters({ ...process.env, NEAR_ACCOUNT: process.env.NEAR_ACCOUNT ?? "euthyna-sn-relay-470256.testnet", NEAR_SIGNER: SIGNER, EVM_RPC_84532: "https://sepolia.base.org", STARKNET_RPC: RPC });
     base = createPublicClient({ transport: viemHttp("https://sepolia.base.org") });
     const wallet = (await adapters.near.wallet(v.walletPath({ vault: b3.vault, walletSecret: ROLE_WALLET, domain: 0n, chain: 84532 }))).address;
     const [nonce, block, tip] = await Promise.all([base.getTransactionCount({ address: wallet }), base.getBlock(), base.request({ method: "eth_maxPriorityFeePerGas" }).then(BigInt)]);

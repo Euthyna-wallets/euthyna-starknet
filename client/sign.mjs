@@ -21,7 +21,7 @@ const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, cur, i, all) => (cur.startsWith("--") ? [...acc, [cur.slice(2), all[i + 1]]] : acc), []),
 );
 const MPC = args.mpc ?? "v1.signer-prod.testnet";
-const provider = new JsonRpcProvider({ url: args["near-rpc"] ?? "https://rpc.testnet.near.org" });
+const provider = new JsonRpcProvider({ url: args["near-rpc"] ?? "https://test.rpc.fastnear.com" });
 const creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".near-credentials", "testnet", `${args["near-account"]}.json`), "utf8"));
 const account = new Account(args["near-account"], provider, new KeyPairSigner(KeyPair.fromString(creds.private_key)));
 

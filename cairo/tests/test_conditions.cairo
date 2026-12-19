@@ -1,8 +1,8 @@
 // Zodiac-style permissions in the hidden policy: one permission opened per request, conditions on
 // the call's parameters, charges to the rolling budget.
 use euthyna_starknet::conditions::{
-    Condition, OP_ALLOWANCE, OP_AND, OP_EQ, OP_EQ_SELF, OP_GT, OP_LT, OP_NOR, OP_OR, OP_VALUE_LTE,
-    Permission, PermissionWitness, permission_leaf,
+    AnyPermission, Condition, OP_ALLOWANCE, OP_AND, OP_EQ, OP_EQ_SELF, OP_GT, OP_LT, OP_NOR, OP_OR,
+    OP_VALUE_LTE, Permission, PermissionWitness, permission_leaf,
 };
 use euthyna_starknet::eth_tx::Eip1559Tx;
 use euthyna_starknet::gate_policy::{BudgetRule, GatePolicy, check_eth_tx_with};
@@ -64,8 +64,9 @@ fn any_call() -> Permission {
 /// it).
 fn tree() -> (felt252, Array<felt252>) {
     let leaves = array![
-        permission_leaf(@approve_router()), permission_leaf(@any_call()),
-        permission_leaf(@approve_router()), 0,
+        permission_leaf(@AnyPermission::Evm(approve_router())),
+        permission_leaf(@AnyPermission::Evm(any_call())),
+        permission_leaf(@AnyPermission::Evm(approve_router())), 0,
     ];
     let l = hash_pair(*leaves[0], *leaves[1]);
     let r = hash_pair(*leaves[2], *leaves[3]);
@@ -87,6 +88,7 @@ fn policy() -> GatePolicy {
         permissions_root: root,
         permissions_depth: 2,
         self_address: me(),
+        final_above: 0,
         salt: 'salt',
     }
 }
@@ -100,7 +102,9 @@ fn witness(permission: Permission, index: u64) -> PermissionWitness {
     } else {
         array![*leaves[3], hash_pair(*leaves[0], *leaves[1])]
     };
-    PermissionWitness { permission, index, siblings: siblings.span() }
+    PermissionWitness {
+        permission: AnyPermission::Evm(permission), index, siblings: siblings.span(),
+    }
 }
 
 fn call(to: EthAddress, selector: u32, words: Array<u256>, value: u256) -> Eip1559Tx {
@@ -130,11 +134,11 @@ fn check(permission: Permission, index: u64, tx: Eip1559Tx) -> u256 {
 fn test_js_permission_tree_matches_cairo() {
     // `node client/scripts/vault_vectors.mjs` (client/gate.mjs permissionTree).
     assert_eq!(
-        permission_leaf(@approve_router()),
-        0xb9c320a4bff67cf04e822f1d35f9f28a1ee465983bb5c56e05f59292362b49,
+        permission_leaf(@AnyPermission::Evm(approve_router())),
+        0x7bd9b8c82daf2390700b1c181a0898a56eee50f7f71c3e044995960bf254913,
     );
     let (root, _) = tree();
-    assert_eq!(root, 0x3101a48676fad17e97614bd56e4b3c59fcb9c106868bffd8a3464bcc3595fa2);
+    assert_eq!(root, 0x17be1159e5e3c45c24b75607cacabec8f6ed2c94087438e5358ee0e470adec2);
 }
 
 #[test]
@@ -205,9 +209,14 @@ fn single(conditions: Array<Condition>) -> (GatePolicy, PermissionWitness) {
         conditions: conditions.span(),
     };
     let mut policy = policy();
-    policy.permissions_root = permission_leaf(@permission);
+    policy.permissions_root = permission_leaf(@AnyPermission::Evm(permission));
     policy.permissions_depth = 0;
-    (policy, PermissionWitness { permission, index: 0, siblings: array![].span() })
+    (
+        policy,
+        PermissionWitness {
+            permission: AnyPermission::Evm(permission), index: 0, siblings: array![].span(),
+        },
+    )
 }
 
 fn passes(conditions: Array<Condition>, words: Array<u256>, value: u256) -> bool {
@@ -276,7 +285,7 @@ fn test_only_the_taken_branch_is_charged() {
         ],
     );
     let tx = call(usdc(), APPROVE, array![router(), 3_000_000, 9_000_000], 0);
-    assert_eq!(check_eth_tx_with(@policy, @tx, NOW, array![witness].span()), 3_000_000);
+    assert_eq!(check_eth_tx_with(@policy, @tx, NOW, array![witness.clone()].span()), 3_000_000);
     let other = call(usdc(), APPROVE, array![0x6666, 3_000_000, 9_000_000], 0);
     assert_eq!(check_eth_tx_with(@policy, @other, NOW, array![witness].span()), 9_000_000);
 }

@@ -74,11 +74,12 @@ fn test_js_encoders_match_cairo() {
         permissions_root: 0,
         permissions_depth: 0,
         self_address: 0.try_into().unwrap(),
+        final_above: 0,
         salt: 'secret-salt-123',
     };
     assert_eq!(
         gate_policy_commitment(@policy),
-        0x78804097eda09fb49fe98499e047fbdf58f8c1e1cb65386fcdf3c784efbe3c9,
+        0x1edfc839cdeb1d3be037137b8775ae763c364b5977bc174ad67aa204abf50f6,
     );
 
     let tx = Eip1559Tx {
@@ -367,5 +368,52 @@ fn test_js_shielded_encoders_match_cairo() {
     assert_eq!(
         sh::leaf_owner_tag(0x5eed, 0x44),
         0x2b114a50fb34d1f3406edb8849c962d53e0ad2f1ef6eb5022f5eeed751892b7
+    );
+}
+
+#[test]
+fn test_js_dummy_entry_matches_cairo() {
+    // client/gate.mjs dummyEntry({ seed: "pad-1", root: 5, chainId: 8453 })
+    let e = euthyna_starknet::shared_gate::dummy_entry(
+        @euthyna_starknet::shared_gate::DummyRequest {
+            seed: 'pad-1', root: 5, domain: 0, chain: 8453,
+        },
+    );
+    assert_eq!(e.path_id, 0x7b66537c14cc50c2425897ab3e5c747156a7b671d48114bc20743ce95631fa7);
+    assert_eq!(e.payload_hash, 0xa5962188069d15a331a26338463b3e901b80cfca09147200c9219eca9b00cc67);
+    assert_eq!(
+        e.budget_nullifier, 0x358c124148c8368a5fe7a7f91304c3587c89194f857befa53f2ff43152e7f6e,
+    );
+    assert_eq!(
+        e.new_budget_note, 0x42a2a5666f9070f5ea054cec36ffbdb795740069af45e33f5939be282319a59,
+    );
+}
+
+#[test]
+fn test_js_disclosure_matches_cairo() {
+    // client/disclosure.mjs propertyStatement(5, 1800000000, [[1, 2], [7, 9]]), disclosureTag(3, 4)
+    assert_eq!(
+        euthyna_starknet::shielded_vaults::property_statement(
+            5, 1800000000, array![(1, 2), (7, 9)].span(),
+        ),
+        0x3968ecc9f114e0764f0aa78dd32a1d7b49759535307e0a11b2a0f96ddb8208b,
+    );
+    assert_eq!(
+        euthyna_starknet::shielded_vaults::disclosure_tag(3, 4),
+        0x59912208dab10234e968767036f57a172e822e00095b320e554c8fba735b9c5
+    );
+}
+
+#[test]
+fn test_js_role_disclosure_matches_cairo() {
+    // client/disclosure.mjs roleStatement(5, 9, [[1, 2]]), roleDisclosureTag(1, 2, 3)
+    let body = euthyna_starknet::shared_gate::role_properties_body(5, 9, array![(1, 2)].span());
+    assert_eq!(
+        core::poseidon::poseidon_hash_span(body.span()),
+        0x40c10c02d664bcc593cd2b048315564067beeb5227f354e9cde01ad2f6b32c2
+    );
+    assert_eq!(
+        euthyna_starknet::shared_gate::role_disclosure_tag(1, 2, 3),
+        0x6d8c9e2fe77c0b51a3fbd12c38530c505ea166e93a56cf43da066bff24900e
     );
 }

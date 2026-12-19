@@ -10,7 +10,7 @@ use core::poseidon::poseidon_hash_span;
 use starknet::EthAddress;
 use crate::eth_tx::{Eip1559Tx, decode_erc20_transfer};
 
-pub const GATE_POLICY_TAG: felt252 = 'EUTHYNA_GATE_POLICY_V3';
+pub const GATE_POLICY_TAG: felt252 = 'EUTHYNA_GATE_POLICY_V4';
 /// Budget amounts are counted in USD with 6 decimals (1 USDC = 1_000_000).
 pub const BUDGET_DECIMALS: u8 = 6;
 
@@ -76,6 +76,9 @@ pub struct GatePolicy {
     pub permissions_depth: u8,
     /// The role's own wallet on EVM chains (for `EQ_SELF`, e.g. "the recipient is ourselves").
     pub self_address: EthAddress,
+    /// Requests charging at least this much (budget units) are signed only once their Starknet
+    /// block is accepted on L1 (hours, not seconds); 0: never.
+    pub final_above: u256,
     pub salt: felt252,
 }
 
@@ -154,16 +157,15 @@ pub fn check_eth_tx_with(
     // A request that opens a permission is checked against it alone.
     if !permission.is_empty() {
         assert(permission.len() == 1 && *policy.permissions_root != 0, errors::TARGET_NOT_ALLOWED);
-        let witness = permission[0];
-        let leaf = crate::conditions::permission_leaf(witness.permission);
-        assert(
-            crate::conditions::permission_root(
-                leaf, *witness.index, *witness.siblings, *policy.permissions_depth,
-            ) == *policy
-                .permissions_root,
-            crate::conditions::errors::PERMISSION_NOT_IN_ROLE,
+        let opened = crate::conditions::open_permission(
+            permission[0], *policy.permissions_root, *policy.permissions_depth,
         );
-        return crate::conditions::check_permission(witness.permission, tx, *policy.self_address);
+        return match opened {
+            crate::conditions::AnyPermission::Evm(p) => crate::conditions::check_permission(
+                p, tx, *policy.self_address,
+            ),
+            _ => core::panic_with_felt252(crate::conditions::errors::WRONG_PERMISSION_KIND),
+        };
     }
     if contains_address(*policy.allowed_targets, *tx.to) {
         return 0;

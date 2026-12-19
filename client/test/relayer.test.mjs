@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { hash, shortString } from "starknet";
 import { privateKeyToAccount, sign as viemSign } from "viem/accounts";
-import { Relayer, evmTxHash, parseAction } from "../relayer/core.mjs";
+import { Relayer, evmTxHash, parseAction, randomDelay } from "../relayer/core.mjs";
+import * as g from "../gate.mjs";
+import * as rp from "../role_payloads.mjs";
 import { createServer } from "../relayer/server.mjs";
 import * as v from "../vault.mjs";
 
@@ -65,7 +67,7 @@ function mocks() {
     return lastEvent;
   };
   const relayer = new Relayer({ starknet, near, evm, hub: HUB, buildPayload });
-  return { relayer, calls, broadcasts, signRequests, emit, starknet, near };
+  return { relayer, calls, broadcasts, signRequests, emit, starknet, near, evm };
 }
 
 test("gasless proposal: the relayer submits the owner's signature", async () => {
@@ -152,4 +154,75 @@ test("parseAction reads the chain of a SignForeign, and requires it", () => {
   const action = parseAction({ SignForeign: { walletSecret: "0x1", domain: "1", chain: "solana", payload: "0xab" } });
   assert.equal(action.SignForeign.chain, BigInt(shortString.encodeShortString("solana")));
   assert.throws(() => parseAction({ SignForeign: { walletSecret: "0x1", domain: "0", payload: "0xab" } }), /names its chain/);
+});
+
+test("phase 3: dummies are signed on NEAR, never broadcast; broadcasts wait a random delay", async () => {
+  const m = mocks();
+  const dummy = g.dummyEntry({ seed: 0x99n, root: 1n, chainId: 84532 });
+  m.relayer.expectDummy(dummy);
+  m.emit({ path: dummy.path, domain: 0n, payloadHash: dummy.payloadHash });
+  await m.relayer.poll();
+  assert.equal(m.signRequests.length, 1);
+  assert.equal(m.broadcasts.length, 0);
+  assert.equal(m.relayer.pending.size, 0);
+
+  const slept = [];
+  const relayer = new Relayer({ ...m, hub: HUB, buildPayload: m.relayer.buildPayload, broadcastDelayMs: () => 1234, sleep: async (ms) => slept.push(ms) });
+  relayer.expect({ path: PATH, foreign: { evmTx: tx } });
+  m.emit({ path: PATH, domain: 0n, payloadHash: evmTxHash(tx) });
+  await relayer.poll();
+  assert.deepEqual(slept, [1234]);
+  assert.equal(m.broadcasts.length, 1);
+  const d = randomDelay(10, 20);
+  for (let i = 0; i < 100; i++) assert.ok(d() >= 10 && d() <= 20);
+});
+
+test("phase 5: typed signatures and Bitcoin transactions through the relayer", async () => {
+  const m = mocks();
+  const pub = privateKeyToAccount(MPC_KEY).publicKey;
+  m.near.wallet = async () => ({ address: mpcWallet, publicKey: pub });
+  const broadcasts = [];
+  const relayer = new Relayer({ ...m, hub: HUB, buildPayload: m.relayer.buildPayload, bitcoin: { broadcast: async (network, raw) => (broadcasts.push({ network, raw }), "btc-ok") } });
+  // Typed data: the 65-byte signature comes back.
+  const digest = 0x1179ee322f818dd9747d8cefb12da25a12debddd5ec1306d7f14033dc4e616a8n;
+  const { key } = relayer.expectSignature({ path: PATH, hash: digest });
+  m.emit({ path: PATH, domain: 0n, payloadHash: digest });
+  await relayer.poll();
+  assert.match(relayer.done.get(key).signature, /^0x[0-9a-f]{130}$/);
+  // Bitcoin: two inputs, two NEAR signatures, one transaction.
+  const wallet = rp.p2wpkh(pub, "bitcoin-testnet");
+  const payload = {
+    network: "bitcoin-testnet", version: 2, locktime: 0, pubkeyHash: wallet.pubkeyHash,
+    inputs: [{ txid: "11".repeat(32), vout: 0, amount: 50_000 }, { txid: "22".repeat(32), vout: 1, amount: 20_000 }],
+    outputs: [{ amount: 60_000, script: `0014${"33".repeat(20)}` }],
+  };
+  const { keys, txid } = relayer.expectBitcoin({ path: PATH, payload });
+  for (const h of rp.bip143Sighashes(payload, wallet.pubkeyHash)) {
+    m.emit({ path: PATH, domain: 0n, payloadHash: h });
+    await relayer.poll();
+  }
+  const last = relayer.done.get(keys[1]);
+  assert.equal(last.txid, txid);
+  assert.equal(last.broadcast, "btc-ok");
+  assert.equal(broadcasts.length, 1);
+  assert.equal(broadcasts[0].network, "bitcoin-testnet");
+});
+
+test("phase 7: a SignRequestedFinal waits for L1 acceptance, then is signed at L1 finality", async () => {
+  const m = mocks();
+  let status = "ACCEPTED_ON_L2";
+  const finalities = [];
+  m.starknet.finality = async () => status;
+  const relayer = new Relayer({ ...m, hub: HUB, buildPayload: async (args) => (finalities.push(args.finality), m.relayer.buildPayload(args)) });
+  relayer.expect({ path: PATH, foreign: { evmTx: tx } });
+  const event = m.emit({ path: PATH, domain: 0n, payloadHash: evmTxHash(tx) });
+  event.keys[0] = hash.getSelectorFromName("SignRequestedFinal");
+  await relayer.poll();
+  assert.equal(m.signRequests.length, 0);
+  assert.equal(relayer.awaitingL1.size, 1);
+  status = "ACCEPTED_ON_L1";
+  await relayer.poll();
+  assert.equal(m.signRequests.length, 1);
+  assert.deepEqual(finalities, ["AcceptedOnL1"]);
+  assert.equal(relayer.awaitingL1.size, 0);
 });

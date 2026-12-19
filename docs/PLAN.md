@@ -55,8 +55,11 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 - [ ] One proven `publish` on Starknet mainnet (0.14.4, same as Sepolia): the virtual OS program is
       accepted there.
 - [ ] The proofs hide their inputs (zero knowledge), not only prove them.
-- [ ] Proving time on a larger machine (221 s on 2 vCPU today).
+- [x] Proving time: 14 to 22 s per batch on a 16-thread i7 (221 s on 2 vCPU before).
 - [ ] NEAR Intents: can a deposit and a withdrawal be linked from `intents.near`'s public data?
+      Found (live, 2026-12-18): 1Click quotes are `"confidentiality": "public"` by default;
+      `"basic"` / `"advanced"` confidential intents exist and need a 1Click account (401
+      without). `fundingQuote` uses `advanced` when given a token. Needs a 1Click account to test.
 
 ### 1. No link between chains (S)
 
@@ -67,7 +70,8 @@ Sizes are orders of magnitude (S: days, M: one to two weeks, L: several weeks).
 - [x] Client: random wallet secrets per chain (`walletSecret(seed, chain, index)`), never labels;
       `vaultWallet` returns one wallet on one curve; a request without chain is refused.
 - [ ] NEAR vault (Euthyna repo): new vaults get a Bitcoin key of their own.
-- [ ] Redeploy on Sepolia (hub, shared gate, signer arm v6) and rerun the live scripts.
+- [x] Redeploy on Sepolia (hub, shared gate, shielded vaults, signer arm v6) and rerun the live
+      scripts (README, 2026-12-18).
 
 Done when: no key and no path serves two chains, so no computation gives an address on another
 chain from one address. The public link through the vault (in events and NEAR paths) is removed
@@ -86,7 +90,8 @@ in phase 2.
       publication's calldata and every event of a publication hold no vault, role key, leaf,
       policy commitment or secret. And a vault that copies another vault's wallet secret gets its
       own wallet (`test_a_vault_cannot_reach_another_vaults_wallet`).
-- [ ] The same attack against live data (Sepolia + NEAR testnet + Base Sepolia), after redeployment.
+- [x] The same attack against live data (`client/scripts/attack_live.mjs`): nothing private in any
+      publication.
 
 Known limits: owners' own signatures (`SignForeign`) of a public `EuthynaVault` stay linked to it
 (a shielded vault fixes that, phase 4);
@@ -94,13 +99,25 @@ revocation takes effect within `proof_validity_blocks` (450 on Sepolia, about 13
 
 ### 3. Usage and relayer, without the pool (M)
 
-- Wallets funded by solvers (NEAR Intents), never by another wallet of the organisation.
-- One wallet per counterparty; no transfer between the organisation's own wallets.
-- Batches published at fixed times, padded with dummy entries; random delay before broadcast.
-- Split amounts; the same transaction parameters for every organisation; gas always paid by the
-  relayer (`EuthynaExecutor` on EVM).
+- [x] Wallets funded by solvers (NEAR Intents 1Click: `privacy.mjs` `fundingQuote`, `fundingPlan`
+      splits and spreads the funding), never by another wallet of the organisation.
+- [x] One wallet per counterparty; no transfer between the organisation's own wallets
+      (`WalletBook`).
+- [x] Batches published on a fixed clock (`Bundler` `intervalMs`, idle batches of dummies only),
+      padded to a fixed size with dummy entries at random places (`dummy_entry` in the gate: same
+      shape as a payment, signed on NEAR like one, never broadcast); random delay before broadcast
+      (`Relayer` `broadcastDelayMs`).
+- [x] Roles without a budget publish a nullifier and a note too: an entry does not tell whether its
+      role has a budget.
+- [x] Split amounts (`splitAmount`: round parts); the same transaction parameters for every
+      organisation (`uniformEvmTx`, enforced by the relayer with `requireUniform`).
+- [ ] Gas always paid by the relayer on the destination chain (`EuthynaExecutor` on EVM): needs a
+      contract per EVM chain; today each wallet holds its own gas, funded by solvers.
 
-Done when the attack script also fails on funding, timing and amounts.
+Done when the attack script also fails on funding, timing and amounts: `client/attack.mjs`, run on
+simulated activity by `test/attack.test.mjs` (timing, funding graph, amounts, parameters: each
+links the wallets without the rules and finds nothing with them). Against live data: after the
+Sepolia redeployment.
 
 ### 4. Hidden multisig (L)
 
@@ -111,8 +128,13 @@ Done when the attack script also fails on funding, timing and amounts.
 - [x] Guardians inside the commitment.
 - [x] Role leaves inserted and replaced by a shielded vault without naming it (owner tags).
 - [x] Each publication carries a blob for the owners (bound by the proof).
-- [ ] The console encrypts the state into that blob (to the owners' keys) and syncs from it.
-- [ ] Live run on Sepolia (`client/scripts/shielded_live.mjs`).
+- [x] The state sealed into that blob for owners and guardians (`client/state_box.mjs`: X25519
+      wraps in 16 fixed slots, AES-GCM body of fixed size, so the blob hides how many keys open it),
+      and synced from the chain alone (`syncVault`: checked against the commitment, latest unspent).
+      Owners' box keys come from a signature (Ethereum) or a passkey PRF: nothing new to keep.
+- [ ] The console uses it (onboarding, journal).
+- [x] Live run on Sepolia (`client/scripts/shielded_live.mjs`): two owners, sealed state synced
+      from the chain, Base Sepolia transfers mined.
 
 Done when nobody can tell from public data how many owners a vault has, who they are, or who approved
 what: checked by `test_two_owners_sign_and_nothing_public_names_the_vault`. Owners' signatures of a
@@ -123,30 +145,71 @@ public `EuthynaVault` stay public; organisations that want privacy use a shielde
 - [x] Zodiac-style permissions in Cairo (`conditions`): target, function, conditions on static
       parameters (`AND`, `OR`, `NOR`, `EQ`, `GT`, `LT`, `EQ_SELF`, `VALUE_LTE`, `ALLOWANCE` charged
       to the rolling budget); permissions as a Merkle tree, so a request opens only the one it uses.
-- [ ] The rest of the OmniRoles condition tree: dynamic parameters (bytes, arrays, tuples:
-      `Matches`, `ArraySome`, `ArrayEvery`), `Bitmask`, `WithinRatio`, typed signatures.
-- Hidden roles for Solana (instruction parsing) and Bitcoin (sighash / PSBT).
-- Parity with v23: typed signatures (EIP-712, personal_sign, BIP-322), Hyperliquid, NEAR calls and
-  tokens, the euro IBAN (`bank-signer` answers Starknet-attested orders), sponsored gas, agent quotas.
-- Trading sessions: one proof opens a bounded session (Hyperliquid agent key, EIP-7702 session key).
+- [x] More of the OmniRoles condition tree: dynamic parameters (`EQ_BYTES` on `bytes` / `string`,
+      `LEN_LTE`, `ARRAY_SOME` / `ARRAY_EVERY` over static-element arrays; static tuples are
+      consecutive words), `BITMASK`, `ALLOWANCE_PRICED` (non-stable tokens at a price the owners
+      set).
+- [x] Typed signatures: EIP-712 (`TypedPermission`: one domain, one primary type, conditions on
+      the `encodeData` words; checked against viem's `hashTypedData`) and personal_sign (one
+      message, or any).
+- [x] Hidden roles for Solana: the message is parsed in the proof (legacy and v0 without lookup
+      tables), one permission per instruction (program, data prefix, conditions on little-endian
+      data fields and on accounts), ed25519 signature of the wallet on that cluster.
+- [x] Hidden roles for Bitcoin: segwit transactions from the role's P2WPKH wallet, BIP143 hashes
+      computed in the proof (one signature per input, so the fee is exact), allowed output scripts,
+      change back to the wallet, caps on amount and fee, budget at a fixed price. The relayer
+      assembles and broadcasts the signed transaction (`role_payloads.mjs`).
+- [ ] `WithinRatio` (needs prices proven on Starknet), nested dynamic types (arrays of tuples,
+      `Matches` on dynamic tuples), BIP-322, Taproot (needs Schnorr signatures from NEAR MPC).
+- [ ] Parity with v23: NEAR calls and tokens, the euro IBAN (`bank-signer` answers
+      Starknet-attested orders), sponsored gas, agent quotas; a live Hyperliquid run.
+- [x] Trading sessions: one proof opens a bounded session: Hyperliquid `approveAgent` for one
+      session key (`hyperliquidApproveAgent`: typed payload + permission, digest = viem's), or an
+      EIP-7702 authorization of the role's wallet to one session-key account on one chain
+      (`Delegation` payload and permission; chain 0 refused).
 
 Done when every role the v23 console can write has a hidden equivalent.
 
 ### 6. Hardened prover at Euthyna (S)
 
-- No logs, no retention: a request's witness is dropped after its proof; the vault secret is sent per
-  request, never stored.
-- Inputs encrypted in transit; documentation to self-host prover and node (Pathfinder).
+- [x] No logs, no retention: the gateway (`client/prover/gateway.mjs`) logs metadata only, zeroes
+      plaintext buffers, keeps no request after its answer; secrets travel inside each request,
+      never stored (the bundler holds requests in memory until published).
+- [x] Inputs encrypted in transit: requests and answers sealed to the gateway's X25519 key
+      (`sealRequest`, `gatewayProver`), whatever terminates TLS.
+- [x] Only virtual transactions of the shared gate and the shielded vaults are proved; one proof at
+      a time, size cap, timeout.
+- [x] Self-hosting the prover and the node (Pathfinder): `docs/SELF_HOSTING.md`.
+- [ ] A prover in a TEE (attested enclave) so Euthyna itself cannot read requests: depends on
+      StarkWare's prover running in one.
 
 ### 7. Recovery, disclosure, mainnet (L)
 
-- ZK Email guardians inside the proof.
-- Viewing keys per scope (all, one wallet, one period); property proofs (threshold, delay, an agent's
-  cap); payment receipts.
-- Mainnet: L1 finality above an amount; an escape path if Starknet halts; a migration plan for the
-  signer arm; NEAR vault users migrated; external audit (Cairo, NEAR arm, client).
+- [x] ZK Email guardians inside the proof (proved live on Sepolia: `email_recovery_live.mjs`) (`email.cairo`: DKIM RSA-2048 / SHA-256 over the signed
+      header block, `from:` must be the guardian's address, subject must hold the approval digest;
+      the guardian's id hides address, provider key and salt). `client/email_guardian.mjs` builds
+      the witness from a raw email (relaxed canonicalization, checked against mailauth) and fetches
+      a provider's key over DNS-over-HTTPS.
+- [x] Viewing keys per scope (all future states: a recipient of the sealed state; one period:
+      `discloseStates`; one wallet: `walletDisclosure`); property proofs attested on chain
+      (threshold, owners, delays, guardians, membership, nothing pending; `prove_properties` /
+      `attest_properties`); payment receipts (`paymentReceipt`).
+- [x] Property proofs about a role (budget cap, expiry, max value, L1 finality, single chain) in
+      the shared gate, for an auditor who knows the vault and the role's key
+      (`prove_role_properties` / `attest_role_properties`).
+- [x] Mainnet: L1 finality above an amount (`final_above`, `SignRequestedFinal`, NEAR arm at
+      `AcceptedOnL1`, relayer waits); live on Sepolia: signed 33 min after publication.
+- [ ] Mainnet: an escape path if Starknet halts, the signer arm's migration, NEAR vault users
+      migrated, external audit: designs and scope in `docs/MAINNET.md`.
 
 ## Console track (alongside phases 2 to 5)
+
+- [x] Browser SDK for the console: `client/browser.mjs` (roles and requests, shielded vaults,
+      sealed state and sync, payloads of every chain, disclosure, privacy rules); no Node built-in,
+      no Buffer (`test/browser.test.mjs` bundles it with esbuild and runs it with Buffer forbidden).
+- [ ] The screens below: they need the design handoff for the private vault (onboarding with a
+      shielded vault, roles editor for every payload kind, recovery by email) and a Sepolia
+      deployment to talk to.
 
 The console (`apps/console` in the Euthyna repo, look from `design-handoff/`) keeps its objects and
 routes; its data comes from this vault instead of the NEAR one. Each screen ships with the phase

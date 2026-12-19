@@ -17,7 +17,7 @@ const USDC = 1_000_000n;
 const OWNERS_HASH = 0xe39169f0e46e8b0661213cb4d8e437e7d15d0f64b2cfb193901868ca3e4d7en; // = Cairo owners_hash([CAROL], 1)
 
 test("policy, tx, request and budget hashes match Cairo", () => {
-  assert.equal(g.policyCommitment(policy), 0x78804097eda09fb49fe98499e047fbdf58f8c1e1cb65386fcdf3c784efbe3c9n);
+  assert.equal(g.policyCommitment(policy), 0x1edfc839cdeb1d3be037137b8775ae763c364b5977bc174ad67aa204abf50f6n);
   assert.equal(BigInt(hash.computePoseidonHashOnElements(g.encodeTx(tx))), 0x20a81025e40f645e8a1a654396bc14d21f96dbe750336e19b0d49466a49ade6n);
   assert.equal(g.ethSigningHash(tx), 0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7n);
   const agentId = s("agent-treasury-1");
@@ -200,9 +200,9 @@ test("Zodiac-style permissions: leaf and tree match Cairo (cairo/tests/test_cond
     { parent: 0, op: g.OP.AND }, { parent: 0, op: g.OP.EQ, param: 0, value: 0x2222222222222222222222222222222222222222n }, { parent: 0, op: g.OP.ALLOWANCE, param: 1, value: 6n },
   ] };
   const anyFn = { chainId: 8453, target: 0x3333333333333333333333333333333333333333n, anyFunction: true, maxValue: 10n ** 15n };
-  assert.equal(g.permissionLeaf(perm), 0xb9c320a4bff67cf04e822f1d35f9f28a1ee465983bb5c56e05f59292362b49n);
+  assert.equal(g.permissionLeaf(perm), 0x7bd9b8c82daf2390700b1c181a0898a56eee50f7f71c3e044995960bf254913n);
   const tree = g.permissionTree([perm, anyFn, perm]);
-  assert.equal(tree.root, 0x3101a48676fad17e97614bd56e4b3c59fcb9c106868bffd8a3464bcc3595fa2n);
+  assert.equal(tree.root, 0x17be1159e5e3c45c24b75607cacabec8f6ed2c94087438e5358ee0e470adec2n);
   assert.equal(tree.depth, 2);
   const w = tree.witness(2);
   let node = g.permissionLeaf(w.permission);
@@ -212,4 +212,11 @@ test("Zodiac-style permissions: leaf and tree match Cairo (cairo/tests/test_cond
     position >>= 1;
   }
   assert.equal(node, tree.root);
+});
+
+test("padding: dummy entries match Cairo (test_js_dummy_entry_matches_cairo)", () => {
+  const e = g.dummyEntry({ seed: 0x7061642d31n, root: 5n, chainId: 8453 });
+  assert.equal(e.path, 0x7b66537c14cc50c2425897ab3e5c747156a7b671d48114bc20743ce95631fa7n);
+  assert.equal(e.payloadHash, 0xa5962188069d15a331a26338463b3e901b80cfca09147200c9219eca9b00cc67n);
+  assert.equal(e.budgetNullifier, 0x358c124148c8368a5fe7a7f91304c3587c89194f857befa53f2ff43152e7f6en);
 });

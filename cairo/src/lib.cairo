@@ -19,9 +19,11 @@
 //! - `role_tree`: roles as Merkle leaves, and wallet paths that name no vault.
 //! - `shielded_vaults`: multisigs that are only commitments; owners' approvals checked in proofs.
 pub mod conditions;
+pub mod email;
 pub mod eth_tx;
 pub mod fact_registry;
 pub mod gate_policy;
+pub mod payloads;
 pub mod policy;
 pub mod pool_types;
 pub mod private_role_account;

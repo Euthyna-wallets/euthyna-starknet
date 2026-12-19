@@ -3,14 +3,15 @@
 use core::num::traits::Zero;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
 use euthyna_starknet::gate_policy::{BudgetRule, Erc20Limit, GatePolicy, gate_policy_commitment};
+use euthyna_starknet::payloads::RolePayload;
 use euthyna_starknet::role_gate::{BudgetNote, BudgetWitness};
-use euthyna_starknet::role_tree::{ROLE_TREE_DEPTH, role_inner, role_leaf, wallet_path};
+use euthyna_starknet::role_tree::{ROLE_TREE_DEPTH, hash_pair, role_inner, role_leaf, wallet_path};
 use euthyna_starknet::shared_gate::{
-    BatchEntry, ISharedGateDispatcher, ISharedGateDispatcherTrait, ISharedGateSafeDispatcher,
-    ISharedGateSafeDispatcherTrait, IVirtualBatchAccountDispatcher,
+    BatchEntry, DummyRequest, ISharedGateDispatcher, ISharedGateDispatcherTrait,
+    ISharedGateSafeDispatcher, ISharedGateSafeDispatcherTrait, IVirtualBatchAccountDispatcher,
     IVirtualBatchAccountDispatcherTrait, IVirtualBatchAccountSafeDispatcher,
-    IVirtualBatchAccountSafeDispatcherTrait, RoleOpening, RoleRequest, role_note_commitment,
-    role_note_nullifier, role_request_hash,
+    IVirtualBatchAccountSafeDispatcherTrait, RoleOpening, RoleRequest, dummy_entry,
+    role_note_commitment, role_note_nullifier, role_request_hash,
 };
 use euthyna_starknet::vault::{
     Action, IEuthynaVaultDispatcher, IEuthynaVaultDispatcherTrait, OWNER_STARKNET, Owner,
@@ -93,6 +94,7 @@ fn policy(salt: felt252) -> GatePolicy {
         permissions_root: 0,
         permissions_depth: 0,
         self_address: 0.try_into().unwrap(),
+        final_above: 0,
         salt,
     }
 }
@@ -254,7 +256,7 @@ fn request(
     let (r, sig_s) = role.key.sign(hash).unwrap();
     RoleRequest {
         role: opening(s, role),
-        tx,
+        payload: RolePayload::Evm(tx),
         policy: policy(role.policy_salt),
         permission: array![].span(),
         witness: BudgetWitness { note, new_salt },
@@ -265,8 +267,20 @@ fn request(
 }
 
 fn batch_calls(s: Setup, requests: Array<RoleRequest>) -> Array<Call> {
+    let mut layout = array![];
+    for _ in 0..requests.len() {
+        layout.append(false);
+    }
+    batch_calls_with(s, requests, array![], layout)
+}
+
+fn batch_calls_with(
+    s: Setup, requests: Array<RoleRequest>, dummies: Array<DummyRequest>, layout: Array<bool>,
+) -> Array<Call> {
     let mut calldata = array![];
     requests.span().serialize(ref calldata);
+    dummies.span().serialize(ref calldata);
+    layout.span().serialize(ref calldata);
     array![Call { to: s.gate, selector: selector!("authorize_batch"), calldata: calldata.span() }]
 }
 
@@ -284,10 +298,13 @@ fn zero_fees(gate: ContractAddress) {
 fn prove_full(
     s: Setup, requests: Array<RoleRequest>,
 ) -> (felt252, Span<felt252>, Span<BatchEntry>) {
+    prove_calls(s, batch_calls(s, requests))
+}
+
+fn prove_calls(s: Setup, calls: Array<Call>) -> (felt252, Span<felt252>, Span<BatchEntry>) {
     let mut spy = spy_messages_to_l1();
     zero_fees(s.gate);
-    IVirtualBatchAccountDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests));
+    IVirtualBatchAccountDispatcher { contract_address: s.gate }.__execute__(calls);
     let messages = spy.get_messages().messages;
     assert_eq!(messages.len(), 1);
     let (_, message) = messages.at(0);
@@ -298,20 +315,24 @@ fn prove_full(
     while !body.is_empty() {
         let root = *body.pop_front().unwrap();
         let path_id = *body.pop_front().unwrap();
-        let chain_id: u64 = (*body.pop_front().unwrap()).try_into().unwrap();
+        let domain: u64 = (*body.pop_front().unwrap()).try_into().unwrap();
+        let chain = *body.pop_front().unwrap();
         let low: u128 = (*body.pop_front().unwrap()).try_into().unwrap();
         let high: u128 = (*body.pop_front().unwrap()).try_into().unwrap();
         let budget_nullifier = *body.pop_front().unwrap();
         let new_budget_note = *body.pop_front().unwrap();
+        let final_l1 = *body.pop_front().unwrap() == 1;
         entries
             .append(
                 BatchEntry {
                     root,
                     path_id,
-                    chain_id,
+                    domain,
+                    chain,
                     payload_hash: u256 { low, high },
                     budget_nullifier,
                     new_budget_note,
+                    final_l1,
                 },
             );
     }
@@ -323,11 +344,15 @@ fn prove(s: Setup, requests: Array<RoleRequest>) -> (felt252, Span<BatchEntry>) 
     (msg, entries)
 }
 
-#[feature("safe_dispatcher")]
 fn virtual_error(s: Setup, requests: Array<RoleRequest>) -> felt252 {
+    virtual_calls_error(s, batch_calls(s, requests))
+}
+
+#[feature("safe_dispatcher")]
+fn virtual_calls_error(s: Setup, calls: Array<Call>) -> felt252 {
     zero_fees(s.gate);
     let err = IVirtualBatchAccountSafeDispatcher { contract_address: s.gate }
-        .__execute__(batch_calls(s, requests))
+        .__execute__(calls)
         .unwrap_err();
     *err.at(0)
 }
@@ -450,8 +475,8 @@ fn test_a_role_has_one_wallet_per_chain_and_one_budget() {
         request(s, s.r1, arbitrum.clone(), after, 'n2'),
     ];
     let (msg, entries) = prove(s, requests);
-    assert_eq!(*entries[0].chain_id, BASE);
-    assert_eq!(*entries[1].chain_id, ARBITRUM);
+    assert_eq!(*entries[0].chain, BASE.into());
+    assert_eq!(*entries[1].chain, ARBITRUM.into());
     assert_ne!(*entries[0].path_id, *entries[1].path_id);
     attach_proof(s, msg);
     gate_d(s).publish_batch(entries);
@@ -652,7 +677,7 @@ fn test_only_the_role_vault_manages_its_leaf() {
     // Only the shared gate can ask the hub for shared signatures.
     cheat_caller_address(s.hub, 'STRANGER'.try_into().unwrap(), CheatSpan::TargetCalls(1));
     let err = IVaultHubSafeDispatcher { contract_address: s.hub }
-        .request_shared_signature(wallet_of(s.r1, BASE), BASE.into(), 1)
+        .request_shared_signature(wallet_of(s.r1, BASE), 0, 8453, 1, false)
         .unwrap_err();
     assert_eq!(*err.at(0), 'NOT_SHARED_GATE');
 }
@@ -718,7 +743,11 @@ fn approve_permission() -> euthyna_starknet::conditions::Permission {
 
 fn permission_policy() -> GatePolicy {
     let mut p = policy('perm-salt');
-    p.permissions_root = euthyna_starknet::conditions::permission_leaf(@approve_permission());
+    p
+        .permissions_root =
+            euthyna_starknet::conditions::permission_leaf(
+                @euthyna_starknet::conditions::AnyPermission::Evm(approve_permission()),
+            );
     p.permissions_depth = 0;
     p
 }
@@ -760,11 +789,13 @@ fn permission_request(
         .unwrap();
     RoleRequest {
         role: opening(s, role),
-        tx,
+        payload: RolePayload::Evm(tx),
         policy,
         permission: array![
             euthyna_starknet::conditions::PermissionWitness {
-                permission: approve_permission(), index: 0, siblings: array![].span(),
+                permission: euthyna_starknet::conditions::AnyPermission::Evm(approve_permission()),
+                index: 0,
+                siblings: array![].span(),
             },
         ]
             .span(),
@@ -806,4 +837,423 @@ fn test_a_role_calls_a_function_under_conditions_within_its_budget() {
     other.data = transfer(2, supplier(), 1).data;
     let refused = array![permission_request(s, role, other, after, 'n2')];
     assert_eq!(virtual_error(s, refused), 'FUNCTION_NOT_ALLOWED');
+}
+
+// ---------------------------------------------------------------- padding (phase 3)
+
+#[test]
+fn test_dummies_pad_a_batch_and_look_like_payments() {
+    let s = setup();
+    let (requests, hashes) = three_requests(s);
+    let mut two = array![];
+    let mut it = requests.into_iter();
+    two.append(it.next().unwrap());
+    two.append(it.next().unwrap());
+    let root = gate_d(s).get_root();
+    let dummies = array![
+        DummyRequest { seed: 'pad-1', root, domain: 0, chain: BASE.into() },
+        DummyRequest { seed: 'pad-2', root, domain: 0, chain: BASE.into() },
+    ];
+    // dummy, real, dummy, real
+    let (msg, _, entries) = prove_calls(
+        s, batch_calls_with(s, two, dummies.clone(), array![true, false, true, false]),
+    );
+    assert_eq!(entries.len(), 4);
+    assert_eq!(*entries[0], dummy_entry(dummies[0]));
+    assert_eq!(*entries[2], dummy_entry(dummies[1]));
+    assert_eq!(*entries[1].payload_hash, *hashes[0]);
+    assert_eq!(*entries[3].payload_hash, *hashes[1]);
+    for entry in entries {
+        // Same shape as a payment: a nullifier, a note, a full 256-bit hash.
+        assert!(*entry.budget_nullifier != 0 && *entry.new_budget_note != 0);
+        assert!((*entry.payload_hash).high > 0x1000000000000000000000000);
+    }
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let hub = IVaultHubDispatcher { contract_address: s.hub };
+    assert!(hub.is_requested(*entries[0].path_id, 0, *entries[0].payload_hash));
+}
+
+#[test]
+fn test_a_bad_layout_stale_dummy_or_reused_seed_fails() {
+    let s = setup();
+    let root = gate_d(s).get_root();
+    let d = DummyRequest { seed: 'pad', root, domain: 0, chain: BASE.into() };
+    assert_eq!(
+        virtual_calls_error(s, batch_calls_with(s, array![], array![d], array![true, true])),
+        'BAD_LAYOUT',
+    );
+    let stale = DummyRequest { seed: 'pad', root: 'not-a-root', domain: 0, chain: BASE.into() };
+    assert_eq!(
+        virtual_calls_error(s, batch_calls_with(s, array![], array![stale], array![true])),
+        'STALE_ROOT',
+    );
+    assert_eq!(
+        virtual_calls_error(s, batch_calls_with(s, array![], array![d, d], array![true, true])),
+        'BUDGET_NOTE_SPENT',
+    );
+    // A batch of dummies only is valid (an idle period still publishes).
+    let (msg, _, entries) = prove_calls(s, batch_calls_with(s, array![], array![d], array![true]));
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+}
+
+// ---------------------------------------------------------------- Solana and Bitcoin roles (phase
+// 5)
+
+fn sol_transfer_msg() -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    b.append_word(0x01000103aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, 31);
+    b.append_word(0xaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, 31);
+    b.append_word(0xbbbbbbbbbbbb00000000000000000000000000000000000000000000000000, 31);
+    b.append_word(0x00000000000000111111111111111111111111111111111111111111111111, 31);
+    b.append_word(0x111111111111111101020200010c020000000065cd1d00000000, 26);
+    b
+}
+
+fn btc_script(word: felt252) -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    b.append_word(word, 25);
+    b
+}
+
+fn multi_permissions() -> Array<euthyna_starknet::conditions::AnyPermission> {
+    let mut prefix: ByteArray = Default::default();
+    prefix.append_word(0x02000000, 4);
+    array![
+        euthyna_starknet::conditions::AnyPermission::Solana(
+            euthyna_starknet::conditions::SolanaPermission {
+                cluster: 'solana',
+                program: 0,
+                data_prefix: prefix,
+                self_key: 0,
+                conditions: array![
+                    euthyna_starknet::conditions::Condition {
+                        parent: 0,
+                        op: euthyna_starknet::conditions::OP_ALLOWANCE_PRICED,
+                        param: 4,
+                        value: 150_000_000 * 256 + 9,
+                    },
+                ]
+                    .span(),
+            },
+        ),
+        euthyna_starknet::conditions::AnyPermission::Bitcoin(
+            euthyna_starknet::conditions::BitcoinPermission {
+                network: 'bitcoin',
+                self_pubkey_hash: 0x1d0f172a0ecb48aee1be1f2687d2963ae33f71a1,
+                recipients: array![].span(),
+                max_amount: 400_000_000,
+                max_fee: 900_000_000,
+                price: 1_000_000 // 1 USD per bitcoin: keeps the numbers small
+            },
+        ),
+    ]
+}
+
+fn multi_policy() -> GatePolicy {
+    let leaves = multi_permissions();
+    let mut p = policy('multi-salt');
+    p
+        .permissions_root =
+            hash_pair(
+                euthyna_starknet::conditions::permission_leaf(leaves[0]),
+                euthyna_starknet::conditions::permission_leaf(leaves[1]),
+            );
+    p.permissions_depth = 1;
+    p.budget = BudgetRule { period: 86400, limit: 100 * USDC };
+    p
+}
+
+fn multi_request(
+    s: Setup,
+    role: Role,
+    payload: RolePayload,
+    which: u32,
+    digest: u256,
+    note: BudgetNote,
+    new_salt: felt252,
+) -> RoleRequest {
+    let policy = multi_policy();
+    let leaves = multi_permissions();
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@policy),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let leaf = role_leaf(role.vault.into(), inner);
+    let (r, sig_s) = role
+        .key
+        .sign(role_request_hash(starknet::get_tx_info().chain_id, s.gate, leaf, digest))
+        .unwrap();
+    let other = if which == 0 {
+        1
+    } else {
+        0
+    };
+    RoleRequest {
+        role: opening(s, role),
+        payload,
+        policy,
+        permission: array![
+            euthyna_starknet::conditions::PermissionWitness {
+                permission: leaves[which].clone(),
+                index: which.into(),
+                siblings: array![euthyna_starknet::conditions::permission_leaf(leaves[other])]
+                    .span(),
+            },
+        ]
+            .span(),
+        witness: BudgetWitness { note, new_salt },
+        state_blocks: array![].span(),
+        r,
+        s: sig_s,
+    }
+}
+
+#[test]
+fn test_one_role_signs_on_solana_and_bitcoin_in_one_batch() {
+    let s = setup();
+    let role = new_role(s.gate, s.vault_a, 'ALICE', 'multichain', 3);
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@multi_policy()),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let mut calldata = array![];
+    inner.serialize(ref calldata);
+    role_note_commitment(s.gate, role.role_secret, 0, @first_note(role)).serialize(ref calldata);
+    gate_call(s, role, selector!("register_role"), calldata);
+
+    let sol = RolePayload::Solana(
+        euthyna_starknet::payloads::SolanaPayload {
+            cluster: 'solana', message: sol_transfer_msg(),
+        },
+    );
+    let btc = RolePayload::Bitcoin(
+        euthyna_starknet::payloads::BitcoinPayload {
+            network: 'bitcoin',
+            version: 1,
+            inputs: array![
+                euthyna_starknet::payloads::BtcInput {
+                    txid: 0xfff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f,
+                    vout: 0,
+                    amount: 625000000,
+                    sequence: 0xffffffee,
+                },
+                euthyna_starknet::payloads::BtcInput {
+                    txid: 0xef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a,
+                    vout: 1,
+                    amount: 600000000,
+                    sequence: 0xffffffff,
+                },
+            ]
+                .span(),
+            outputs: array![
+                euthyna_starknet::payloads::BtcOutput {
+                    amount: 112340000,
+                    script: btc_script(0x76a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac),
+                },
+                euthyna_starknet::payloads::BtcOutput {
+                    amount: 223450000,
+                    script: btc_script(0x76a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac),
+                },
+            ]
+                .span(),
+            locktime: 17,
+        },
+    );
+    // 0.5 SOL at 150 USD = 75 USD; then 12.25 BTC at 1 USD = 12.25 USD. Budget 100 USD a day.
+    let after_sol = BudgetNote { window_start: NOW, spent: 75_000_000, salt: 's1' };
+    let requests = array![
+        multi_request(
+            s,
+            role,
+            sol,
+            0,
+            0x2bd2a2e7348824f71baf53f7046ae8635725bcd795b1263f7119fef203455d85,
+            first_note(role),
+            's1'
+        ),
+        multi_request(
+            s,
+            role,
+            btc,
+            1,
+            0xc94659727f9c6395117d61dd69db66d1ea9edb80d6d8f0397469200f1d5d27b1,
+            after_sol,
+            's2'
+        ),
+    ];
+    let root = gate_d(s).get_root();
+    let dummy = DummyRequest { seed: 'pad', root, domain: 1, chain: 'solana' };
+    let (msg, _, entries) = prove_calls(
+        s, batch_calls_with(s, requests, array![dummy], array![false, true, false]),
+    );
+    assert_eq!(entries.len(), 4);
+    let sol_wallet = wallet_path(s.vault_a.into(), role.wallet_secret, 1, 'solana');
+    let btc_wallet = wallet_path(s.vault_a.into(), role.wallet_secret, 0, 'bitcoin');
+    assert_eq!(*entries[0].path_id, sol_wallet);
+    assert_eq!((*entries[0].domain, *entries[0].chain), (1, 'solana'));
+    assert_eq!(*entries[1], dummy_entry(@dummy));
+    assert_eq!(*entries[2].path_id, btc_wallet);
+    assert_eq!(*entries[3].path_id, btc_wallet);
+    assert_eq!(
+        *entries[3].payload_hash,
+        0xc37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670,
+    );
+    // Every entry has its own nullifier.
+    assert!(*entries[2].budget_nullifier != *entries[3].budget_nullifier);
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let hub = IVaultHubDispatcher { contract_address: s.hub };
+    assert!(
+        hub
+            .is_requested(
+                sol_wallet, 1, 0x2bd2a2e7348824f71baf53f7046ae8635725bcd795b1263f7119fef203455d85
+            )
+    );
+    assert!(hub.is_requested(btc_wallet, 0, *entries[2].payload_hash));
+}
+
+// ---------------------------------------------------------------- L1 finality (phase 7)
+
+fn custom_request(
+    s: Setup, role: Role, policy: GatePolicy, tx: Eip1559Tx, note: BudgetNote, new_salt: felt252,
+) -> RoleRequest {
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@policy),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let leaf = role_leaf(role.vault.into(), inner);
+    let (r, sig_s) = role
+        .key
+        .sign(role_request_hash(starknet::get_tx_info().chain_id, s.gate, leaf, signing_hash(@tx)))
+        .unwrap();
+    RoleRequest {
+        role: opening(s, role),
+        payload: RolePayload::Evm(tx),
+        policy,
+        permission: array![].span(),
+        witness: BudgetWitness { note, new_salt },
+        state_blocks: array![].span(),
+        r,
+        s: sig_s,
+    }
+}
+
+#[test]
+fn test_large_payments_wait_for_l1_finality() {
+    let s = setup();
+    let mut final_policy = policy('final-salt');
+    final_policy.final_above = 6 * USDC;
+    let role = new_role(s.gate, s.vault_a, 'ALICE', 'final', 3);
+    let inner = role_inner(
+        role.key.public_key,
+        gate_policy_commitment(@final_policy),
+        role.wallet_secret,
+        role.role_secret,
+        role.epoch,
+    );
+    let mut calldata = array![];
+    inner.serialize(ref calldata);
+    role_note_commitment(s.gate, role.role_secret, 0, @first_note(role)).serialize(ref calldata);
+    gate_call(s, role, selector!("register_role"), calldata);
+    let small = transfer(1, supplier(), 5 * USDC);
+    let large = transfer(2, supplier(), 7 * USDC);
+    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'f1' };
+    let (msg, entries) = prove(
+        s,
+        array![
+            custom_request(s, role, final_policy, small, first_note(role), 'f1'),
+            custom_request(s, role, final_policy, large.clone(), after, 'f2'),
+        ],
+    );
+    assert!(!*entries[0].final_l1);
+    assert!(*entries[1].final_l1);
+    let mut spy = spy_events();
+    attach_proof(s, msg);
+    gate_d(s).publish_batch(entries);
+    let wallet = wallet_of(role, BASE);
+    spy
+        .assert_emitted(
+            @array![
+                (
+                    s.hub,
+                    VaultHub::Event::SignRequestedFinal(
+                        VaultHub::SignRequestedFinal {
+                            path_id: wallet, domain: 0, payload_hash: signing_hash(@large),
+                        },
+                    ),
+                ),
+            ],
+        );
+    assert!(
+        IVaultHubDispatcher { contract_address: s.hub }
+            .is_requested(wallet, 0, signing_hash(@large))
+    );
+}
+
+// ---------------------------------------------------------------- role property proofs (phase 7)
+
+fn role_property_calls(
+    s: Setup, role: Role, policy: GatePolicy, challenge: felt252, properties: Span<(u8, felt252)>,
+) -> Array<Call> {
+    let mut calldata = array![];
+    opening(s, role).serialize(ref calldata);
+    policy.serialize(ref calldata);
+    challenge.serialize(ref calldata);
+    properties.serialize(ref calldata);
+    array![
+        Call {
+            to: s.gate, selector: selector!("prove_role_properties"), calldata: calldata.span()
+        },
+    ]
+}
+
+#[test]
+fn test_an_auditor_gets_an_agents_caps_proven() {
+    let s = setup();
+    let role = s.r1;
+    let properties = array![
+        (euthyna_starknet::shared_gate::RPROP_BUDGET_LTE, (15 * USDC).try_into().unwrap()),
+        (euthyna_starknet::shared_gate::RPROP_EXPIRES_BEFORE, (NOW + 30 * DAY).into()),
+    ]
+        .span();
+    let calls = role_property_calls(s, role, policy(role.policy_salt), 'audit', properties);
+    let mut spy = spy_messages_to_l1();
+    zero_fees(s.gate);
+    IVirtualBatchAccountDispatcher { contract_address: s.gate }.__execute__(calls);
+    let messages = spy.get_messages().messages;
+    let (_, message) = messages.at(0);
+    let payload = message.payload.span();
+    let tag = euthyna_starknet::shared_gate::role_disclosure_tag(
+        role.vault.into(), role.key.public_key, 'audit',
+    );
+    assert_eq!(*payload[2], tag);
+    assert!(!contains(payload, role.vault.into()) && !contains(payload, role.key.public_key));
+    attach_proof(s, message_hash(s.gate, payload));
+    gate_d(s).attest_role_properties(tag, NOW, properties);
+    let statement = core::poseidon::poseidon_hash_span(
+        euthyna_starknet::shared_gate::role_properties_body(tag, NOW, properties).span(),
+    );
+    assert_eq!(gate_d(s).role_attested_at(statement), BLOCK);
+    // A tighter cap than the real one cannot be proven.
+    let lie = array![
+        (euthyna_starknet::shared_gate::RPROP_BUDGET_LTE, (14 * USDC).try_into().unwrap())
+    ]
+        .span();
+    let calls = role_property_calls(s, role, policy(role.policy_salt), 'a', lie);
+    assert_eq!(virtual_calls_error(s, calls), 'PROPERTY_FALSE');
+    // Two chains: "only Base" is false.
+    let only = array![(euthyna_starknet::shared_gate::RPROP_ONLY_CHAIN, BASE.into())].span();
+    let calls = role_property_calls(s, role, policy(role.policy_salt), 'a', only);
+    assert_eq!(virtual_calls_error(s, calls), 'PROPERTY_FALSE');
 }

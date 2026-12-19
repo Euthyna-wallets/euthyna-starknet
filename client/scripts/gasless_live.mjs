@@ -66,7 +66,7 @@ function predict() {
   return { vaultClass, hubClass, hub: num.toHex64(hub), vault: num.toHex64(vault) };
 }
 
-const near = new JsonRpcProvider({ url: "https://rpc.testnet.near.org" });
+const near = new JsonRpcProvider({ url: "https://test.rpc.fastnear.com" });
 const base = createPublicClient({ transport: http(BASE_RPC) });
 const [cmd, arg] = process.argv.slice(2);
 // Once deployed, the recorded addresses win (later code changes move the predicted ones).
