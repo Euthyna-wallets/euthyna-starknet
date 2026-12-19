@@ -99,6 +99,11 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   with `recipient = self`, WETH charged at 3000 USD to a 100 USD daily budget); the role wrapped
   ETH, approved and swapped on Base Sepolia's Uniswap: three proofs (17 to 21 s), three NEAR
   signatures, three transactions mined, the USDC landed in the role's own wallet.
+- **Bridge, kept in the vault** (`client/scripts/bridge_live.mjs`): a shielded vault's role with the
+  catalog's Across preset on Base Sepolia. A deposit to someone else's address on Arbitrum Sepolia
+  was refused by the proof (`PARAMETER_NOT_ALLOWED`); the allowed one (recipient = the role's own
+  wallet on Arbitrum Sepolia) was proved (24 s), signed by NEAR, mined on Base Sepolia and filled on
+  Arbitrum Sepolia into that wallet. Proofs run with 4 threads here (memory: up to ~26 GB with 16).
 - Funding: Starknet Foundation faucet (agent API with proof of work: 5 STRK per address; GitHub
   tier for the rest), NEAR faucet (`near account create-account sponsor-by-faucet-service`).
 
