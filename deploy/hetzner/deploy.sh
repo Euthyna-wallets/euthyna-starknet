@@ -38,8 +38,10 @@ scp -q "$ENV" root@"$API":/etc/euthyna/env && rm -f "$ENV"
 scp -q "$HOME/.starknet-credentials/sepolia-deployer.json" root@"$API":/etc/euthyna/sepolia-deployer.json
 scp -q "$HOME/.near-credentials/testnet/$NEAR_ACCOUNT.json" root@"$API":/etc/euthyna/near.json
 $SSH root@"$API" 'chmod 600 /etc/euthyna/*'
-scp -q ../../client/prover/restart_idle.sh prover-setup.sh root@"$PROVER":/tmp/
-$SSH root@"$PROVER" "bash /tmp/prover-setup.sh $PROVER_PRIVATE"
+if [ -z "${SKIP_PROVER:-}" ]; then
+  scp -q ../../client/prover/restart_idle.sh prover-setup.sh root@"$PROVER":/tmp/
+  $SSH root@"$PROVER" "bash /tmp/prover-setup.sh $PROVER_PRIVATE"
+fi
 scp -q api-setup.sh root@"$API":/tmp/
 $SSH root@"$API" "bash /tmp/api-setup.sh $DOMAIN"
 echo; echo "API: https://$DOMAIN/v1/health  (console: VITE_PRIVATE_SERVICE=https://$DOMAIN)"
