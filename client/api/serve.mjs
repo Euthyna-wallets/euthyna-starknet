@@ -54,7 +54,7 @@ const events = new Events({ store, log });
 const auth = new Auth({ store, secret: env.SESSION_SECRET });
 const boxKey = env.SERVICE_BOX_SEED ? await boxKeyFromSeed(Uint8Array.from(Buffer.from(env.SERVICE_BOX_SEED, "hex"))) : null;
 let api;
-const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id) });
+const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address.toLowerCase() === a.toLowerCase()) });
 api = new VaultApi({
   store, events, intents, chains, shielded, relayer, boxKey, solana: env.SOLANA_CLUSTER ?? "solana-devnet", log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },

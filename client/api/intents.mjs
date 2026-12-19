@@ -25,10 +25,12 @@ const units = (x, decimals, what) => {
 
 export class Intents {
   /** `chains`: from chains.mjs; `client(chain)`: viem public client (injected in tests). */
-  constructor({ chains, client, payees }) {
+  /** `payees(vaultId, id)`: a payee by id; `payeeAt(vaultId, address)`: by address (named in views). */
+  constructor({ chains, client, payees, payeeAt }) {
     this.chains = chains;
     this.client = client ?? ((c) => createPublicClient({ transport: http(c.rpc) }));
     this.payees = payees ?? (() => null);
+    this.payeeAt = payeeAt ?? (() => null);
   }
 
   chain(id) {
@@ -55,7 +57,9 @@ export class Intents {
       if (!p) throw bad(`payee ${to} not found`);
       return { address: p.address, payee: { id: p.id, name: p.name } };
     }
-    return { address: addr(to, "to") };
+    const address = addr(to, "to");
+    const known = this.payeeAt(vaultId, address);
+    return { address, ...(known ? { payee: { id: known.id, name: known.name } } : {}) };
   }
 
   /** The unsigned call of an intent (no nonce / fees yet) and its decoded view. */

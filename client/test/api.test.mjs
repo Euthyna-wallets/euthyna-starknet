@@ -93,7 +93,7 @@ async function setup() {
   const events = new Events({ store, now: () => NOW * 1000 });
   const auth = new Auth({ store, secret: "s", now: () => NOW * 1000 });
   let api;
-  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id) });
+  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address.toLowerCase() === a.toLowerCase()) });
   api = new VaultApi({
     store, events, intents, chains, shielded, relayer, gate, boxKey: await randomBoxKey(), now: () => NOW * 1000,
     wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
@@ -142,6 +142,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     // A second payment takes the next nonce.
     const p2 = await server_.proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "ETH", amount: "0.01", to: payee.address });
     assert.equal(p2.transaction.nonce, 4);
+    assert.equal(p2.title, "Send 0.01 ETH to Inkwell"); // a payee's address is named
 
     // Owners approve with their wallets; the server key relays nothing it could forge.
     await assert.rejects(server_.proposals(vault.id).addApproval(p.id, a.address, "0x" + "11".repeat(65)), (e) => e.status === 422);
