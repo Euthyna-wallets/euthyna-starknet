@@ -77,8 +77,8 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
     return contractAbi(ctx.params.chain, ctx.params.address);
   }, { auth: "any", tag: "Roles", summary: "A verified contract's functions (Sourcify, through proxies), for custom permissions" });
   r.add("GET", "/v1/events/types", () => ({ data: EVENT_TYPES }), { auth: "public", tag: "Webhooks", summary: "Event types" });
-  r.add("POST", "/v1/auth/challenge", (ctx) => auth.challenge(ctx.body), { auth: "public", tag: "Auth", summary: "Get a sign-in message", body: { address: "0x… (owner, Ethereum)", starkKey: "0x… (member)" } });
-  r.add("POST", "/v1/auth/token", (ctx) => auth.token(ctx.body), { auth: "public", tag: "Auth", summary: "Exchange the signed message for a session token", body: { message: "the challenge", signature: "0x… (EIP-191) or { r, s } (member key)" } });
+  r.add("POST", "/v1/auth/challenge", (ctx) => auth.challenge(ctx.body), { auth: "public", tag: "Auth", summary: "Get a sign-in message", body: { address: "0x… (owner, Ethereum)", bitcoinAddress: "bc1q… (owner, Bitcoin)", starknetAddress: "0x… (owner, Starknet wallet)", starkKey: "0x… (member)" } });
+  r.add("POST", "/v1/auth/token", (ctx) => auth.token(ctx.body), { auth: "public", tag: "Auth", summary: "Exchange the signed message for a session token", body: { message: "the challenge", signature: "0x… (EIP-191), base64 (Bitcoin), [felts] (Starknet typed data `typedData`) or { r, s } (member key)" } });
 
   // ---------- caller
   r.add("GET", "/v1/me", (ctx) => {
@@ -103,7 +103,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("GET", "/v1/vaults/:vault/proposals", (ctx) => page(ctx, api.listProposals(vaultFor(ctx, "read").id, { status: ctx.query.get("status") ?? undefined })), { tag: "Proposals", scope: "read", summary: "Proposals (filter: ?status=pending,approved)" });
   r.add("POST", "/v1/vaults/:vault/proposals", async (ctx) => ({ status: 201, body: await api.proposeTransaction(vaultFor(ctx, "propose").id, ctx.body, by(ctx)) }), { tag: "Proposals", scope: "propose", summary: "Propose a payment, a contract call or a bank payout (the owners approve)", body: { type: "transfer", chain: 8453, asset: "USDC", amount: "2000", to: "0x… or pay_…", note: "Invoice INK-2041", "or a bank payout": { type: "bank_payout", payee: "pay_… (with an IBAN)", amount: "500" } } });
   r.add("GET", "/v1/vaults/:vault/proposals/:id", (ctx) => api.proposalView(api.rawProposal(vaultFor(ctx, "read").id, ctx.params.id)), { tag: "Proposals", scope: "read", summary: "A proposal: decoded transaction, digest to sign, approvals, result" });
-  r.add("POST", "/v1/vaults/:vault/proposals/:id/approvals", (ctx) => api.approve(vaultFor(ctx, "approve").id, ctx.params.id, ctx.body), { tag: "Proposals", scope: "read", summary: "Add an owner's (or guardian's) approval: Ethereum personal_sign of `digest`, or a Bitcoin message signature of it", body: { address: "0x… owner", signature: "0x… 65 bytes", bitcoin: { signature: "base64 BIP-137 of \"0x<digest>\"" } } });
+  r.add("POST", "/v1/vaults/:vault/proposals/:id/approvals", (ctx) => api.approve(vaultFor(ctx, "approve").id, ctx.params.id, ctx.body), { tag: "Proposals", scope: "read", summary: "Add an owner's (or guardian's) approval: Ethereum personal_sign of `digest`, or a Bitcoin message signature of it", body: { address: "0x… owner", signature: "0x… 65 bytes", bitcoin: { signature: "base64 BIP-137 of \"0x<digest>\"" }, starknet: { address: "0x… account", signature: ["felts of the typed data Approval { digest }"] } } });
   r.add("POST", "/v1/vaults/:vault/proposals/:id/cancel", (ctx) => api.cancel(vaultFor(ctx, "propose").id, ctx.params.id, by(ctx)), { tag: "Proposals", scope: "propose", summary: "Cancel" });
   r.add("POST", "/v1/vaults/:vault/proposals/:id/retry", (ctx) => api.retry(vaultFor(ctx, "propose").id, ctx.params.id), { tag: "Proposals", scope: "propose", summary: "Run a failed (approved) proposal again" });
 
@@ -123,7 +123,14 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("POST", "/v1/inbound/email", async (ctx) => {
     const given = String(ctx.req.headers["x-euthyna-inbound"] ?? "");
     if (!inboundSecret || given.length !== inboundSecret.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(inboundSecret))) throw unauthorized();
-    return eg().receive(ctx.raw);
+    try {
+      const out = await eg().receive(ctx.raw);
+      api.log?.(`inbound email: ${JSON.stringify(out)}`);
+      return out;
+    } catch (e) {
+      api.log?.(`inbound email refused: ${e.stack ?? e.message}`);
+      throw e;
+    }
   }, { auth: "public", raw: true, tag: "Owners", summary: "Emails to the recovery address (from its mail worker)" });
   r.add("POST", "/v1/recoveries", async (ctx) => {
     const vaultId = String(ctx.body.vault ?? "").toLowerCase();

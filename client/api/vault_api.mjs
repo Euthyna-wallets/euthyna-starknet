@@ -13,6 +13,7 @@ import { checkCall } from "../permissions/evaluate.mjs";
 import { payloadTargets } from "../role_payloads.mjs";
 import { verifyStark, ownerIdentity } from "./auth.mjs";
 import * as btc from "../bitcoin_owner.mjs";
+import * as wo from "../wallet_owners.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
 import { compileRole, describe, makeContext } from "./roles.mjs";
 import { newId } from "./store.mjs";
@@ -55,10 +56,33 @@ export function bitcoinSigner(b, what) {
   return { owner: v.owner(4, id), identity: `btc:0x${id.toString(16)}`, display };
 }
 
+/** Starknet wallets whose ownership message was checked against their account (async, before). */
+const checkedStarknet = new WeakSet();
+
+/** A Starknet wallet (account address) that signed the typed data of "Euthyna owner: <address>". */
+export function starknetSigner(s, what) {
+  if (!/^0x[0-9a-fA-F]{1,64}$/.test(s?.address ?? "")) throw bad(`${what}.starknet: { address, signature } (typed data of "Euthyna owner: <address>")`);
+  if (!checkedStarknet.has(s)) throw bad(`${what}.starknet: the signature is not from ${s.address}`);
+  const id = BigInt(s.address);
+  return { owner: v.owner(5, id), identity: `snw:0x${id.toString(16)}`, display: `0x${id.toString(16).padStart(64, "0")}` };
+}
+
+/** A Solana wallet. ed25519 is too heavy for the privacy prover (its trace is bounded), so the wallet
+ *  approves through a key derived from one deterministic signature of `solanaKeyMessage(address)`
+ *  (an Ethereum-style secp256k1 key, checked in the proof like an Ethereum owner). The wallet
+ *  binds that key to itself by signing "Euthyna owner: <address> key <key address>". */
+export function solanaSigner(s, what) {
+  if (!s?.address || !s?.signature || !/^0x[0-9a-fA-F]{40}$/.test(s.key ?? "")) throw bad(`${what}.solana: { address, key, signature } of "Euthyna owner: <address> key <key>"`);
+  if (!wo.verifySolanaMessage(s.address, wo.solanaBindingMessage(s.address, s.key), s.signature)) throw bad(`${what}.solana: the signature is not from ${s.address}`);
+  return { owner: v.owner(v.OWNER_ETHEREUM, s.key), identity: `eth:${s.key.toLowerCase()}`, display: s.address, via: "solana" };
+}
+
 const ethOwner = (o, what) => {
   if (o?.bitcoin) return { ...bitcoinSigner(o.bitcoin, what), name: o.name ?? null };
+  if (o?.starknet) return { ...starknetSigner(o.starknet, what), name: o.name ?? null };
+  if (o?.solana) return { ...solanaSigner(o.solana, what), name: o.name ?? null };
   const address = typeof o === "string" ? o : o?.address;
-  if (!/^0x[0-9a-fA-F]{40}$/.test(address ?? "")) throw bad(`${what}: { address } (Ethereum), { bitcoin: { address, signature } } or { guardian: gdn_… } (an email guardian)`);
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address ?? "")) throw bad(`${what}: { address } (Ethereum), { bitcoin | starknet | solana: { address, signature } } or { guardian: gdn_… } (an email guardian)`);
   return { owner: v.owner(v.OWNER_ETHEREUM, address), name: typeof o === "object" ? o.name ?? null : null, identity: `eth:${address.toLowerCase()}`, display: address };
 };
 
@@ -69,8 +93,8 @@ export class VaultApi {
    * `relayer`: { expect, done }; `boxKey`: the service's own box key (always a recipient, so the
    * service can rebuild a vault from the chain); `solana`: cluster name of the vaults' Solana wallet.
    */
-  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank = null, solana = "solana-devnet", now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, now, log });
+  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank = null, solana = "solana-devnet", starknet = null, now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, starknet, now, log });
     shielded.onPublished = (p, next) => this.published(p, next);
     shielded.onFailed = (p) => this.failed(p);
     shielded.beforeExecute = (p) => this.nonceCheck(p);
@@ -94,7 +118,7 @@ export class VaultApi {
       const c = doc.state.config;
       const found = [...c.owners, ...(c.guardians ?? [])].find((x) => ownerIdentity(x) === o.identity);
       if (!found) throw bad(`${what}: ${o.identity} is not an owner or guardian of this vault`);
-      return { owner: v.owner(found.kind, found.id), identity: o.identity, name: o.name ?? doc.names?.[o.identity] ?? null, display: doc.displays?.[o.identity] ?? null };
+      return { owner: v.owner(found.kind, found.id), identity: o.identity, name: o.name ?? doc.names?.[o.identity] ?? null, display: doc.displays?.[o.identity] ?? null, ...(doc.via?.[o.identity] ? { via: doc.via[o.identity] } : {}) };
     }
     if (o?.guardian) {
       const g = this.store.get("emailGuardians", o.guardian);
@@ -104,11 +128,28 @@ export class VaultApi {
     return ethOwner(o, what);
   }
 
+  /** `starknet`: { rpcUrl, chainId } or { verify(account, digest, signature) } in tests. */
+  async verifyStarknet(account, digest, signature) {
+    if (!this.starknet) return false;
+    if (this.starknet.verify) return this.starknet.verify(account, digest, signature);
+    return wo.verifyStarknetWallet({ rpcUrl: this.starknet.rpcUrl, chainId: this.starknet.chainId, account, digest, signature });
+  }
+
+  /** Checks the Starknet wallets of a body (their accounts answer over RPC) before it is read. */
+  async preverify(...lists) {
+    for (const o of lists.flat()) {
+      const s = o?.starknet;
+      if (!s || typeof s !== "object" || checkedStarknet.has(s)) continue;
+      if (/^0x[0-9a-fA-F]{1,64}$/.test(s.address ?? "") && Array.isArray(s.signature) && (await this.verifyStarknet(s.address, wo.textDigest(`Euthyna owner: ${s.address}`), s.signature))) checkedStarknet.add(s);
+    }
+  }
+
   vaultIdOf(p) {
     return hex(sh.vaultId(p.state.idSeed));
   }
 
   async createVault(body, identity) {
+    await this.preverify(body.owners ?? [], body.guardians ?? []);
     const owners = (body.owners ?? []).map((o, i) => ethOwner(o, `owners[${i}]`));
     if (!owners.length) throw bad("owners: at least one");
     if (new Set(owners.map((o) => o.identity)).size !== owners.length) throw bad("owners: duplicates");
@@ -125,7 +166,8 @@ export class VaultApi {
     const id = hex(sh.vaultId(state.idSeed));
     const names = Object.fromEntries([...owners, ...guardians].filter((o) => o.name).map((o) => [o.identity, o.name]));
     const displays = Object.fromEntries([...owners, ...guardians].map((o) => [o.identity, o.display]));
-    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), recipients: recipients.map((r) => Buffer.from(r).toString("hex")), names, displays, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), creationTx: transactionHash, walletIndex: 0 };
+    const via = Object.fromEntries([...owners, ...guardians].filter((o) => o.via).map((o) => [o.identity, o.via]));
+    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), recipients: recipients.map((r) => Buffer.from(r).toString("hex")), names, displays, via, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), creationTx: transactionHash, walletIndex: 0 };
     doc.wallets = await this.deriveWallets(state);
     this.store.put("vaults", doc);
     this.events.emit(id, "vault.created", { transactionHash });
@@ -159,7 +201,11 @@ export class VaultApi {
 
   vaultView(doc) {
     const c = doc.state.config;
-    const person = (o) => ({ address: BigInt(o.kind) === 1n ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[ownerIdentity(o)] ?? null, kind: ["starknet", "ethereum", "passkey", "email", "bitcoin"][Number(o.kind)] ?? String(o.kind), identity: ownerIdentity(o), name: doc.names?.[ownerIdentity(o)] ?? null });
+    const person = (o) => {
+      const identity = ownerIdentity(o);
+      const via = doc.via?.[identity];
+      return { address: BigInt(o.kind) === 1n && !via ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[identity] ?? null, kind: via ?? ["starknet_account", "ethereum", "passkey", "email", "bitcoin", "starknet", "solana"][Number(o.kind)] ?? String(o.kind), identity, name: doc.names?.[identity] ?? null, ...(via ? { key: `0x${BigInt(o.id).toString(16).padStart(40, "0")}` } : {}) };
+    };
     const pending = BigInt(doc.state.pendingKind) === 0n ? null : { kind: BigInt(doc.state.pendingKind) === sh.PENDING.config ? "owners_change" : "recovery", appliesAt: iso(doc.state.pendingAfter), change: doc.pendingChange ?? null };
     return {
       id: doc.id, name: doc.name, owners: c.owners.map(person), threshold: Number(c.threshold), guardians: (c.guardians ?? []).map(person), guardianThreshold: Number(c.guardianThreshold ?? 0),
@@ -315,11 +361,16 @@ export class VaultApi {
     return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
-  async approve(vaultId, id, { address, signature, signer, bitcoin }) {
+  async approve(vaultId, id, { address, signature, signer, bitcoin, starknet }) {
     const p = this.rawProposal(vaultId, id);
     let who = signer ?? { kind: 1, id: address };
     let felts;
-    if (bitcoin) {
+    if (starknet) {
+      // The wallet's account says whether it signed the typed data Approval { digest }.
+      if (!Array.isArray(starknet.signature) || !(await this.verifyStarknet(starknet.address, `0x${BigInt(p.digest).toString(16)}`, starknet.signature))) throw unprocessable("approval_refused", "starknet: the account does not accept this signature");
+      who = { kind: 5, id: BigInt(starknet.address) };
+      felts = wo.starknetSignatureFelts(starknet.signature);
+    } else if (bitcoin) {
       // BIP-137 signature of the digest as a message: the key recovered is the owner.
       const message = btc.bitcoinMessage(p.digest);
       try {
@@ -425,6 +476,7 @@ export class VaultApi {
   async proposeOwners(vaultId, body, by) {
     const doc = this.vault(vaultId);
     const c = doc.state.config;
+    await this.preverify(body.owners ?? [], body.guardians ?? []);
     const owners = body.owners ? body.owners.map((o, i) => this.signer(o, `owners[${i}]`, doc.id)) : null;
     const guardians = body.guardians ? body.guardians.map((o, i) => this.signer(o, `guardians[${i}]`, doc.id)) : null;
     const config = {
@@ -439,17 +491,19 @@ export class VaultApi {
     if (config.guardians.length && (config.guardianThreshold < 1 || config.guardianThreshold > config.guardians.length)) throw bad("guardianThreshold out of range");
     const names = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].filter((o) => o.name).map((o) => [o.identity, o.name]));
     const displays = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].map((o) => [o.identity, o.display]));
-    this.store.update("vaults", doc.id, (d) => ({ names: { ...d.names, ...names }, displays: { ...d.displays, ...displays } }));
+    const via = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].filter((o) => o.via).map((o) => [o.identity, o.via]));
+    this.store.update("vaults", doc.id, (d) => ({ names: { ...d.names, ...names }, displays: { ...d.displays, ...displays }, via: { ...d.via, ...via } }));
     for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
     return this.propose(doc.id, { action: { ProposeConfig: config }, meta: { kind: "owners.change", title: "Change owners and signatures", view: { owners: config.owners.map((o) => hex(o.id)), threshold: config.threshold, guardians: config.guardians.map((o) => hex(o.id)), guardianThreshold: config.guardianThreshold, adminDelayHours: Number(config.adminDelay) / 3600 }, change: { config }, createdBy: by } });
   }
 
   async proposeRecovery(vaultId, body, by) {
     const doc = this.vault(vaultId);
+    await this.preverify(body.owners ?? []);
     const owners = (body.owners ?? []).map((o, i) => this.signer(o, `owners[${i}]`, doc.id));
     const threshold = Number(body.threshold ?? 1);
     if (!owners.length || threshold < 1 || threshold > owners.length) throw bad("owners and threshold required");
-    this.store.update("vaults", doc.id, (d) => ({ displays: { ...d.displays, ...Object.fromEntries(owners.map((o) => [o.identity, o.display])) }, names: { ...d.names, ...Object.fromEntries(owners.filter((o) => o.name).map((o) => [o.identity, o.name])) } }));
+    this.store.update("vaults", doc.id, (d) => ({ via: { ...d.via, ...Object.fromEntries(owners.filter((o) => o.via).map((o) => [o.identity, o.via])) }, displays: { ...d.displays, ...Object.fromEntries(owners.map((o) => [o.identity, o.display])) }, names: { ...d.names, ...Object.fromEntries(owners.filter((o) => o.name).map((o) => [o.identity, o.name])) } }));
     if ([...this.shielded.proposals.values()].some((p) => this.vaultIdOf(p) === doc.id && p.action.ProposeRecovery && p.status === "pending")) throw conflict("a recovery is already waiting for the guardians");
     if (!(doc.state.config.guardians ?? []).length) throw conflict("this vault has no guardians");
     for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);

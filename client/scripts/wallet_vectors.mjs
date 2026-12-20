@@ -1,0 +1,10 @@
+import { ec } from "starknet";
+import { starknetApprovalHash, solanaOwnerId, solanaSignatureFelts, signSolanaMessage, solanaAddress, solanaMessage } from "../wallet_owners.mjs";
+const sk = "11".repeat(32);
+const addr = solanaAddress(sk);
+const digest = "0x1234abcd";
+const account = "0x5ca1ab1e";
+const priv = "0x1234567";
+const h = starknetApprovalHash(account, digest, "SN_SEPOLIA");
+const sig = ec.starkCurve.sign(h, priv);
+console.log(JSON.stringify({ snHash: h, pub: ec.starkCurve.getStarkKey(priv), r: "0x" + sig.r.toString(16), s: "0x" + sig.s.toString(16), solId: solanaOwnerId(addr), solFelts: solanaSignatureFelts(addr, signSolanaMessage(sk, solanaMessage(digest))), addr }));

@@ -54,14 +54,16 @@ const shielded = new ShieldedService({ starknet: shieldedChain, prover, relayer,
 const bundler = new Bundler({ prover, starknet: gateChain, gate: env.SHARED_GATE, windowMs: Number(env.BATCH_WINDOW_MS ?? 3000), log });
 const chains = chainsFrom(env);
 const events = new Events({ store, log });
-const auth = new Auth({ store, secret: env.SESSION_SECRET });
+// Starknet wallet owners: their accounts are asked over RPC (SN_SEPOLIA or SN_MAIN, STARKNET_CHAIN).
+const starknetWallets = { rpcUrl: env.STARKNET_RPC, chainId: env.STARKNET_CHAIN ?? "SN_SEPOLIA" };
+const auth = new Auth({ store, secret: env.SESSION_SECRET, starknet: starknetWallets });
 const boxKey = env.SERVICE_BOX_SEED ? await boxKeyFromSeed(Uint8Array.from(Buffer.from(env.SERVICE_BOX_SEED, "hex"))) : null;
 // NOAH_API_KEY (+ NOAH_API_URL; BANK_VERIFICATION=reliance in the sandbox): bank accounts.
 const bank = env.NOAH_API_KEY ? new VaultBank({ noah: new Noah({ apiUrl: env.NOAH_API_URL ?? "https://api.noah.com/v1", apiKey: env.NOAH_API_KEY }), store, events, returnUrl: env.BANK_RETURN_URL ?? "https://app.euthyna.io/private/settings/bank", verification: env.BANK_VERIFICATION ?? "hosted" }) : null;
 let api;
 const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address?.toLowerCase() === a.toLowerCase()) });
 api = new VaultApi({
-  store, events, intents, chains, shielded, relayer, boxKey, bank, solana: env.SOLANA_CLUSTER ?? "solana-devnet", log,
+  store, events, intents, chains, shielded, relayer, boxKey, bank, solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
   gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q) },
 });
