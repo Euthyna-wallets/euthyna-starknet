@@ -19,11 +19,16 @@ async function bounds(rpcUrl, l2 = 80_000_000n) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_getBlockWithTxHashes", params: ["latest"] }),
   }).then((r) => r.json());
+  // L1 prices move a lot on Sepolia (data gas from 2e9 to 9e10 fri): twice the current one.
+  const atLeast = (floor, price) => {
+    const twice = BigInt(price ?? 0) * 2n;
+    return twice > floor ? twice : floor;
+  };
   return {
     resourceBounds: {
-      l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n },
+      l1_gas: { max_amount: 0n, max_price_per_unit: atLeast(70_000_000_000_000n, latest.result.l1_gas_price?.price_in_fri) },
       l2_gas: { max_amount: l2, max_price_per_unit: (BigInt(latest.result.l2_gas_price.price_in_fri) * 105n) / 100n },
-      l1_data_gas: { max_amount: 20_000n, max_price_per_unit: 2_000_000_000n },
+      l1_data_gas: { max_amount: 20_000n, max_price_per_unit: atLeast(2_000_000_000n, latest.result.l1_data_gas_price?.price_in_fri) },
     },
   };
 }

@@ -1,0 +1,39 @@
+# The Euthyna API. Public at https://api.euthyna.io: the euthyna-api app (Cloudflare in front)
+# replays its paths here (fly-replay), so the hostname needs no DNS change.
+app = "euthyna-vault-api"
+primary_region = "fra"
+
+[build]
+  dockerfile = "api.Dockerfile"
+
+[env]
+  PORT = "8790"
+  STORE_FILE = "/data/store.json"
+  CORS_ORIGIN = "https://app.euthyna.io,https://euthyna.io,http://localhost:5173"
+  PROVER_URL = "http://euthyna-prover.flycast:3000"
+  STARKNET_RPC = "https://api.zan.top/public/starknet-sepolia/rpc/v0_10"
+  EVM_RPC_84532 = "https://sepolia.base.org"
+  EVM_RPC_421614 = "https://sepolia-rollup.arbitrum.io/rpc"
+  BANK_VERIFICATION = "reliance"
+
+[mounts]
+  source = "euthyna_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8790
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/v1/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"
