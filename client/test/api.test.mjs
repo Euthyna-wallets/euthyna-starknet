@@ -83,8 +83,9 @@ async function setup() {
     },
   };
   const chains = chainsFrom({ EVM_RPC_84532: "http://base-sepolia" });
+  const chainNonce = { value: 3 };
   const client = () => ({
-    getTransactionCount: async () => 3,
+    getTransactionCount: async () => chainNonce.value,
     getBlock: async () => ({ baseFeePerGas: 1_000_000n }),
     request: async () => "0x10",
     estimateGas: async () => 50_000n,
@@ -118,14 +119,14 @@ async function setup() {
   });
   const server = http.createServer(createApp({ api, auth, events })).listen(0);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls };
+  return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls, chainNonce };
 }
 
 const owners = () => [privateKeyToAccount(generatePrivateKey()), privateKeyToAccount(generatePrivateKey())];
 const idle = (api) => api.shielded.queue;
 
 test("owners, API keys, proposals, roles, members and an agent, over HTTP", async () => {
-  const { baseUrl, server, api, relayer, submitted, store } = await setup();
+  const { baseUrl, server, api, relayer, submitted, store, chainNonce } = await setup();
   try {
     const [a, b] = owners();
     const A = await EuthynaClient.signIn({ baseUrl, account: a });
@@ -157,9 +158,9 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(p.waitingFor.length, 2);
     await assert.rejects(new EuthynaClient({ baseUrl, apiKey: reader }).proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "ETH", amount: "1", to: payee.address }), (e) => e.status === 403 && /propose/.test(e.message));
     await assert.rejects(server_.proposals(vault.id).create({ type: "transfer", chain: 1, asset: "ETH", amount: "1", to: payee.address }), (e) => e.status === 400 && /not served/.test(e.message));
-    // A second payment takes the next nonce.
+    // A proposal waiting for the owners reserves no nonce (it would hold the wallet).
     const p2 = await server_.proposals(vault.id).create({ type: "transfer", chain: 84532, asset: "ETH", amount: "0.01", to: payee.address });
-    assert.equal(p2.transaction.nonce, 4);
+    assert.equal(p2.transaction.nonce, 3);
     assert.equal(p2.title, "Send 0.01 ETH to Inkwell"); // a payee's address is named
 
     // Owners approve with their wallets; the server key relays nothing it could forge.
@@ -175,7 +176,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(old.status, "stale");
     assert.ok(old.replacedBy);
     const again = await A.proposals(vault.id).get(old.replacedBy);
-    assert.equal(again.transaction.nonce, 4);
+    assert.equal(again.transaction.nonce, 3);
 
     // A role from JSON (a transfer allowance and a custom call), simulated, given to an agent.
     const role = await A.roles(vault.id).create({
@@ -222,7 +223,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(escalated.kind, "member.request");
     assert.match(escalated.title, /^Treasury agent asks: send 5 USDC/);
     assert.ok(escalated.details.outsideRules.length);
-    assert.equal(escalated.transaction.nonce, 5);
+    assert.equal(escalated.transaction.nonce, 4); // after the owners' payment still on its way (3)
     const refused = await agent.post("/v1/member/requests", { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" }, escalate: false });
     assert.equal(refused.status, "refused");
     await A.proposals(vault.id).cancel(asked.proposalId);
@@ -237,7 +238,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     });
     assert.equal(req.chargedUsd, "40");
     // The transaction takes the nonce after the open owner payment (same wallet).
-    assert.ok(req.transaction.nonce >= 5);
+    assert.equal(req.transaction.nonce, 4); // the escalated one, still waiting, reserves nothing
     relayer.done.set(`k${relayer.expected.length}`, { broadcast: "0xfeed" });
     await api.tick();
     const executed = await agent.member.get(sent.id);
@@ -266,6 +267,20 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(updated.status, "active");
     assert.equal(updated.limits.budgetUsd, "500");
     assert.equal(store.get("members", added.member.id).leaf.epoch, 1n);
+
+    // Its nonce was used meanwhile (the agent's transaction): at approval it is rebuilt, to approve again.
+    chainNonce.value = 4;
+    const reused = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "7", to: "0xdead000000000000000000000000000000000000" });
+    chainNonce.value = reused.transaction.nonce + 2;
+    await A.proposals(vault.id).approve(reused.proposalId, a);
+    await B.proposals(vault.id).approve(reused.proposalId, b);
+    await idle(api);
+    const outdated = await A.proposals(vault.id).get(reused.proposalId);
+    assert.equal(outdated.status, "stale");
+    const rebuilt = await A.proposals(vault.id).get(outdated.replacedBy);
+    assert.ok(rebuilt.transaction.nonce >= reused.transaction.nonce + 2);
+    assert.equal(rebuilt.kind, "member.request");
+    await A.proposals(vault.id).cancel(rebuilt.id);
 
     // Approved by the owners: an escalated request executes through their proposal.
     const big = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "600", to: payee.id });
