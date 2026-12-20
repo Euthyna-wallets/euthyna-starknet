@@ -36,4 +36,5 @@ pub mod testing;
 pub mod vault;
 pub mod vault_hub;
 pub mod virtual_os;
+pub mod wallets;
 pub mod webauthn;

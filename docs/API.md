@@ -198,13 +198,28 @@ owners approve each payout.
 Noah is a trusted third party for the euros, and a bank account ties the vault to its verified
 holder at Noah. It is opt-in, per vault.
 
-## Owners and guardians: Ethereum, Bitcoin, mailboxes
+## Owners and guardians: Ethereum, Bitcoin, Starknet, Solana, mailboxes
 
 | Kind | As an owner or guardian | Signs in | Approves |
 |---|---|---|---|
+| Starknet wallet (Ready/Argent, Braavos, any SNIP-6 account) | `{ "starknet": { "address": "0x… account", "signature": [felts] } }`: typed data `Approval { digest: starknet_keccak("Euthyna owner: <address>") }` | `{ starknetAddress }` challenge; sign `typedData` (digest = starknet_keccak of the message) | `{ starknet: { address, signature } }`: typed data `Approval { digest }` |
+| Solana wallet (Phantom, Solflare, Backpack) | `{ "solana": { "address", "key": "0x… approval key", "signature": "<ed25519 of \"Euthyna owner: <address> key <key>\">" } }` | as an Ethereum owner, with its approval key | as an Ethereum owner, with its approval key |
 | Ethereum wallet | `{ "address": "0x…" }` | `{ address }` challenge, EIP-191 | `{ address, signature }`: personal_sign of `digest` |
 | Bitcoin wallet | `{ "bitcoin": { "address": "bc1q…", "signature": "<BIP-137 of \"Euthyna owner: <address>\">" } }` (or `{ publicKey }`) | `{ bitcoinAddress }` challenge, BIP-137 message signature | `{ bitcoin: { signature } }`: BIP-137 signature of the message `0x<digest>` |
 | Mailbox (guardians, ZK Email) | `{ "guardian": "gdn_…" }` once enrolled | — | an email to the recovery address whose subject holds `0x<digest>` |
+
+A Starknet wallet signs SNIP-12 typed data (revision 1, domain `Euthyna` / `1` / `SN_SEPOLIA` or
+`SN_MAIN`, type `Approval(digest: felt)`). The proof calls the account's own `is_valid_signature`
+(`cairo/src/wallets.cairo`), so multisig accounts, guardians and key rotations work as the account
+defines them. The account must be deployed on that Starknet network.
+
+A Solana wallet's ed25519 signature is too heavy for the privacy prover (its trace size is fixed),
+so the wallet approves through an **approval key**: `keccak256` of its signature of the fixed
+message `solanaKeyMessage(address)` (`client/wallet_owners.mjs`; ed25519 signatures are
+deterministic, so the wallet gives the same key each time). The vault holds that key as an
+Ethereum-type owner; the wallet binds it to itself once by signing
+`Euthyna owner: <address> key <key>`, checked by the API. The key lives in the browser's memory.
+Only sign the key message on app.euthyna.io.
 
 A Bitcoin owner's id is its public key (compressed), hashed: neither the key nor the address
 appears on chain. The proof checks the signature (secp256k1 recovery of the BIP-137 message hash,
@@ -267,4 +282,3 @@ With a back-office key and `EUTHYNA_VAULT`, it adds:
 - Typed-data requests (CoW orders, Hyperliquid actions).
 - Solana and Bitcoin intents. The SDK supports them; the API does not yet.
 - Passkey owners' sessions.
-- Email-guardian recovery through the API.

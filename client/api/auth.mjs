@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import { ec, hash } from "starknet";
 import { verifyMessage } from "viem";
 import { bitcoinAddresses, bitcoinOwnerId, recoverBitcoinSigner } from "../bitcoin_owner.mjs";
+import { starknetApprovalTypedData, textDigest, verifyStarknetWallet } from "../wallet_owners.mjs";
 import { forbidden, unauthorized, bad } from "./http.mjs";
 import { newId } from "./store.mjs";
 
@@ -23,7 +24,11 @@ const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const b64u = (s) => Buffer.from(s).toString("base64url");
 
 /** `eth:0x…` (lowercase) or `stark:0x…` (the role key's public key). */
-export function identityOf({ address, starkKey, bitcoinAddress }) {
+export function identityOf({ address, starkKey, bitcoinAddress, starknetAddress }) {
+  if (starknetAddress) {
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(starknetAddress)) throw bad("starknetAddress: a Starknet account address");
+    return `snw:0x${BigInt(starknetAddress).toString(16)}`;
+  }
   if (bitcoinAddress) {
     if (!/^(bc1q|tb1q|1|m|n)[0-9A-Za-z]{20,70}$/.test(bitcoinAddress)) throw bad("bitcoinAddress: a native SegWit (bc1q…) or legacy (1…) address");
     return `btcaddr:${bitcoinAddress}`;
@@ -42,6 +47,7 @@ export const ownerIdentity = (o) => {
   if (kind === 1n) return `eth:0x${BigInt(o.id).toString(16).padStart(40, "0")}`;
   if (kind === 4n) return `btc:0x${BigInt(o.id).toString(16)}`;
   if (kind === 3n) return `email:0x${BigInt(o.id).toString(16)}`;
+  if (kind === 5n) return `snw:0x${BigInt(o.id).toString(16)}`;
   return `kind${kind}:0x${BigInt(o.id).toString(16)}`;
 };
 
@@ -62,8 +68,10 @@ export function verifyStark(publicKey, msgHash, { r, s }) {
 export const starkMessageHash = (text) => BigInt(hash.starknetKeccak(text));
 
 export class Auth {
-  constructor({ store, secret, now = () => Date.now() }) {
+  /** `starknet`: { rpcUrl, chainId } or { verify(account, digest, signature) }, for Starknet wallets. */
+  constructor({ store, secret, starknet = null, now = () => Date.now() }) {
     this.store = store;
+    this.starknet = starknet;
     this.secret = secret ? Buffer.from(secret) : crypto.randomBytes(32);
     this.now = now;
     this.challenges = new Map();
@@ -77,7 +85,7 @@ export class Auth {
     const message = ["Euthyna API sign-in", `Identity: ${identity}`, `Nonce: ${nonce}`, `Issued: ${issued.toISOString()}`, `Expires: ${expires.toISOString()}`].join("\n");
     this.challenges.set(nonce, { identity, message, expires: expires.getTime() });
     for (const [k, c] of this.challenges) if (c.expires < this.now()) this.challenges.delete(k);
-    return { message, expiresAt: expires.toISOString(), ...(identity.startsWith("stark:") ? { messageHash: `0x${starkMessageHash(message).toString(16)}` } : {}) };
+    return { message, expiresAt: expires.toISOString(), ...(identity.startsWith("stark:") ? { messageHash: `0x${starkMessageHash(message).toString(16)}` } : {}), ...(identity.startsWith("snw:") ? { typedData: starknetApprovalTypedData(textDigest(message), this.starknet?.chainId ?? "SN_SEPOLIA") } : {}) };
   }
 
   /** `{ message, signature }`: hex EIP-191 signature, or `{ r, s }` for a role key. */
@@ -89,7 +97,12 @@ export class Auth {
     const [kind, id] = c.identity.split(":");
     let identity = c.identity;
     let ok;
-    if (kind === "btcaddr") {
+    if (kind === "snw") {
+      // A Starknet wallet signs the typed data Approval { digest: keccak(message) }; its account checks it.
+      const digest = textDigest(message);
+      const sig = Array.isArray(signature) ? signature : [];
+      ok = Boolean(this.starknet) && sig.length > 0 && (this.starknet.verify ? await this.starknet.verify(id, digest, sig) : await verifyStarknetWallet({ ...this.starknet, account: id, digest, signature: sig }));
+    } else if (kind === "btcaddr") {
       // A Bitcoin wallet signs the message (BIP-137): the key it recovers must be the address's.
       try {
         const { publicKey } = recoverBitcoinSigner(message, signature);

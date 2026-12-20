@@ -24,6 +24,9 @@ import { Noah, VaultBank } from "../api/bank.mjs";
 import { EmailGuardians } from "../api/email_guardians.mjs";
 import { signedEmail, modulus as testModulus } from "../scripts/email_vector.mjs";
 import { bitcoinAddresses, signBitcoinMessage, bitcoinMessage } from "../bitcoin_owner.mjs";
+import { signSolanaMessage, solanaAddress, solanaApprovalKey, solanaBindingMessage, solanaKeyMessage, starknetApprovalHash, textDigest } from "../wallet_owners.mjs";
+import { ec as starkEc } from "starknet";
+const STARK_ACCOUNTS = new Map();
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
@@ -97,7 +100,9 @@ async function setup() {
     readContract: async () => 5_000_000n,
   });
   const events = new Events({ store, now: () => NOW * 1000 });
-  const auth = new Auth({ store, secret: "s", now: () => NOW * 1000 });
+  // Starknet wallets, mocked: an account answers for its one stark key (as an OpenZeppelin account does).
+  const starknetWallets = { chainId: "SN_SEPOLIA", verify: async (account, digest, sig) => { const pub = STARK_ACCOUNTS.get(BigInt(account)); try { return Boolean(pub) && starkEc.starkCurve.verify(new starkEc.starkCurve.Signature(BigInt(sig[0]), BigInt(sig[1])), starknetApprovalHash(account, digest, "SN_SEPOLIA"), pub); } catch { return false; } } };
+  const auth = new Auth({ store, secret: "s", starknet: starknetWallets, now: () => NOW * 1000 });
   let api;
   const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address?.toLowerCase() === a.toLowerCase()) });
   // Noah's sandbox, mocked: the holder is approved at once, the IBAN settles where asked.
@@ -118,7 +123,7 @@ async function setup() {
   };
   const bank = new VaultBank({ noah: new Noah({ apiUrl: "https://api.sandbox.noah.com/v1", apiKey: "k", fetch: noahFetch }), store, events, verification: "reliance" });
   api = new VaultApi({
-    store, events, intents, chains, shielded, relayer, gate, bank, boxKey: await randomBoxKey(), now: () => NOW * 1000,
+    store, events, intents, chains, shielded, relayer, gate, bank, starknet: starknetWallets, boxKey: await randomBoxKey(), now: () => NOW * 1000,
     wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
   });
   const guardians = new EmailGuardians({ store, events, api, fetchModulus: async () => testModulus() });
@@ -467,6 +472,42 @@ test("Bitcoin owners sign in and approve; mailbox guardians enroll and recover t
     const N = await EuthynaClient.signIn({ baseUrl, account: fresh });
     assert.equal((await N.vaults.get(vault.id)).owners[0].address.toLowerCase(), fresh.address.toLowerCase());
     assert.equal(after, null); // the previous owner lost access
+  } finally {
+    server.close();
+  }
+});
+
+test("Starknet and Solana wallets own a vault: they sign in, are added with a signed message, and approve", async () => {
+  const { baseUrl, server } = await setup();
+  try {
+    const stark = "0x" + "5a".repeat(31);
+    const account = "0x0123abc";
+    STARK_ACCOUNTS.set(BigInt(account), starkEc.starkCurve.getPublicKey(stark));
+    const snSign = (digest) => { const s = starkEc.starkCurve.sign(starknetApprovalHash(account, digest, "SN_SEPOLIA"), stark); return ["0x" + s.r.toString(16), "0x" + s.s.toString(16)]; };
+    // A Solana wallet: its approval key comes from its signature of a fixed message.
+    const solSk = "66".repeat(32);
+    const sol = solanaAddress(solSk);
+    const solKey = privateKeyToAccount(await solanaApprovalKey(Buffer.from(signSolanaMessage(solSk, solanaKeyMessage(sol)), "hex")));
+    const [a] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl, account: a });
+    await assert.rejects(A.vaults.create({ owners: [{ address: a.address }, { starknet: { address: account, signature: snSign(textDigest("Euthyna owner: 0x999")) } }], threshold: 1 }), (e) => e.status === 400);
+    await assert.rejects(A.vaults.create({ owners: [{ address: a.address }, { solana: { address: sol, key: solKey.address, signature: signSolanaMessage("77".repeat(32), solanaBindingMessage(sol, solKey.address)) } }], threshold: 1 }), (e) => e.status === 400);
+    const vault = await A.vaults.create({ name: "Wallets", owners: [{ address: a.address }, { name: "Argent", starknet: { address: account, signature: snSign(textDigest(`Euthyna owner: ${account}`)) } }, { name: "Phantom", solana: { address: sol, key: solKey.address, signature: signSolanaMessage(solSk, solanaBindingMessage(sol, solKey.address)) } }], threshold: 3 });
+    assert.deepEqual(vault.owners.map((o) => o.kind), ["ethereum", "starknet", "solana"]);
+    assert.equal(vault.owners[2].address, sol);
+    const anon = new EuthynaClient({ baseUrl });
+    const c1 = await anon.post("/v1/auth/challenge", { starknetAddress: account });
+    assert.equal(c1.typedData.primaryType, "Approval");
+    const N = new EuthynaClient({ baseUrl, token: (await anon.post("/v1/auth/token", { message: c1.message, signature: snSign(textDigest(c1.message)) })).token });
+    const P = await EuthynaClient.signIn({ baseUrl, account: solKey });
+    assert.equal((await N.vaults.list()).data[0].id, vault.id);
+    assert.equal((await P.vaults.list()).data[0].id, vault.id);
+    const p = await A.owners(vault.id).change({ adminDelayHours: 1 });
+    await A.proposals(vault.id).approve(p.id, a);
+    await assert.rejects(N.post(`/v1/vaults/${vault.id}/proposals/${p.id}/approvals`, { starknet: { address: account, signature: snSign("0x1") } }), (e) => e.status === 422);
+    await N.post(`/v1/vaults/${vault.id}/proposals/${p.id}/approvals`, { starknet: { address: account, signature: snSign(p.digest) } });
+    const done = await P.proposals(vault.id).approve(p.id, solKey);
+    assert.equal(done.approvals.length, 3);
   } finally {
     server.close();
   }

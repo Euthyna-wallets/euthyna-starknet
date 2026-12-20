@@ -45,3 +45,33 @@ pub mod AuthorizedEmitter {
         }
     }
 }
+
+/// TEST ONLY. A one-key SNIP-6 account (like OpenZeppelin's), for Starknet wallet owners' tests.
+#[starknet::contract]
+pub mod TestStarkAccount {
+    use starknet::storage::{StoragePointerReadAccess, StoragePointerWriteAccess};
+
+    #[storage]
+    struct Storage {
+        public_key: felt252,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, public_key: felt252) {
+        self.public_key.write(public_key);
+    }
+
+    #[abi(embed_v0)]
+    impl Snip6 of crate::vault::ISnip6<ContractState> {
+        fn is_valid_signature(self: @ContractState, hash: felt252, signature: Array<felt252>) -> felt252 {
+            if signature.len() == 2
+                && core::ecdsa::check_ecdsa_signature(
+                    hash, self.public_key.read(), *signature[0], *signature[1],
+                ) {
+                starknet::VALIDATED
+            } else {
+                0
+            }
+        }
+    }
+}

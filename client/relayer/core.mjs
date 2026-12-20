@@ -190,14 +190,28 @@ export class Relayer {
       const pending = this.pending.get(key);
       if (pending) await this.tryFulfill(key, pending, txHash);
     }
+    // Failed ones (NEAR out of gas money, an RPC down…) are tried again, less and less often.
+    for (const [key, f] of this.retrying ?? []) {
+      if (Date.now() < f.at) continue;
+      const pending = this.pending.get(key);
+      if (!pending || this.done.has(key)) {
+        this.retrying.delete(key);
+        continue;
+      }
+      await this.tryFulfill(key, pending, f.txHash, f.tries);
+    }
     if (lastBlock !== undefined) this.cursor = lastBlock + 1;
   }
 
-  async tryFulfill(key, pending, txHash) {
+  async tryFulfill(key, pending, txHash, tries = 0) {
+    this.retrying ??= new Map();
     try {
       await this.fulfill(pending, txHash);
+      this.retrying.delete(key);
     } catch (e) {
       this.log(`request ${key} failed: ${e.message}`);
+      if (tries < 12) this.retrying.set(key, { txHash, tries: tries + 1, at: Date.now() + Math.min(30_000 * 2 ** tries, 3_600_000) });
+      else this.retrying.delete(key);
     }
   }
 
