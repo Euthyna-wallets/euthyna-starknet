@@ -88,6 +88,14 @@ export class VaultApi {
 
   /** Owners and guardians: Ethereum, Bitcoin, or (guardians) an email guardian enrolled for this vault. */
   signer(o, what, vaultId) {
+    if (o?.identity && vaultId) {
+      // Someone already owner or guardian, kept as is.
+      const doc = this.vault(vaultId);
+      const c = doc.state.config;
+      const found = [...c.owners, ...(c.guardians ?? [])].find((x) => ownerIdentity(x) === o.identity);
+      if (!found) throw bad(`${what}: ${o.identity} is not an owner or guardian of this vault`);
+      return { owner: v.owner(found.kind, found.id), identity: o.identity, name: o.name ?? doc.names?.[o.identity] ?? null, display: doc.displays?.[o.identity] ?? null };
+    }
     if (o?.guardian) {
       const g = this.store.get("emailGuardians", o.guardian);
       if (!g || (vaultId && g.vaultId !== vaultId) || g.status !== "verified") throw bad(`${what}: ${o.guardian} is not a verified email guardian of this vault`);
