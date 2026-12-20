@@ -219,10 +219,19 @@ export function mergeWhere(a = {}, extra = {}) {
 }
 
 function preset(p, q, ctx, chainId, toks, dest, wei) {
+  // Tokens only bought are never charged: no price needed.
+  const bought = (list) => {
+    if (!Array.isArray(list) || !list.length) throw bad(`${p.protocol}.tokensOut: a list of token symbols`);
+    return list.map((s) => {
+      const t = ctx.tokensOf(chainId)[s];
+      if (!t) throw bad(`token ${s} unknown on chain ${chainId}`);
+      return { symbol: s, address: t.address, decimals: t.decimals };
+    });
+  };
   {
     switch (p.protocol) {
-      case "uniswap": return evm.uniswap({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: toks(q.tokensOut, "tokensOut") });
-      case "velora": return (evm.velora({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: toks(q.tokensOut, "tokensOut") }));
+      case "uniswap": return evm.uniswap({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: bought(q.tokensOut) });
+      case "velora": return (evm.velora({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: bought(q.tokensOut) }));
       case "aave": return (evm.aave({ chainId, tokens: toks(q.tokens, "tokens"), borrow: Boolean(q.borrow) }));
       case "compound": return (evm.compound({ chainId, tokens: toks(q.tokens, "tokens") }));
       case "morpho": return (evm.morpho({ chainId, tokens: toks(q.tokens, "tokens"), markets: q.markets ?? [] }));
