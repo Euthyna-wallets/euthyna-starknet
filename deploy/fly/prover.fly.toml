@@ -1,0 +1,32 @@
+# The prover: 32 GB, started on demand by the API's first request (Flycast), stopped when idle:
+# billed by the second only while proving.
+app = "euthyna-prover"
+primary_region = "fra"
+
+[build]
+  dockerfile = "prover.Dockerfile"
+
+[env]
+  RPC_URL = "https://api.zan.top/public/starknet-sepolia/rpc/v0_10"
+  CHAIN_ID = "SN_SEPOLIA"
+  MAX_CONCURRENT_REQUESTS = "1"
+  RAYON_NUM_THREADS = "4"
+  MALLOC_ARENA_MAX = "2"
+  MALLOC_TRIM_THRESHOLD_ = "134217728"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 3000
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  [[services.ports]]
+    port = 3000
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 4
+    soft_limit = 1
+
+[[vm]]
+  size = "performance-4x"
+  memory = "32gb"

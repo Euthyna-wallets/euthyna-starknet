@@ -54,7 +54,7 @@ console.log(`[${at()}] agent given the role: ${reg.starknetTransaction}, member 
 
 // 3. The agent acts: its API key, its own key. Over the limit: refused before any proof.
 const agent = new EuthynaClient({ baseUrl, apiKey: added.apiKeySecret, memberKey: added.privateKey });
-const refused = await agent.member.send({ type: "call", chain: 84532, to: WETH, function: "deposit()", value: "0.001" });
+const refused = await agent.post("/v1/member/requests", { intent: { type: "call", chain: 84532, to: WETH, function: "deposit()", value: "0.001" }, escalate: false });
 console.log(`[${at()}] over the limit: ${refused.status} (${refused.reason})`);
 const sent = await agent.member.send({ type: "call", chain: 84532, to: WETH, function: "deposit()", value: "0.00001" });
 console.log(`[${at()}] request ${sent.id}: ${sent.status}, charged $${sent.chargedUsd}`);

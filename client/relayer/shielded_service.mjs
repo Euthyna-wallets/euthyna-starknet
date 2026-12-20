@@ -177,6 +177,14 @@ export class ShieldedService {
   async execute(id) {
     const p = this.proposals.get(String(id));
     if (!["pending", "approved", "queued", "failed"].includes(p.status)) return p;
+    // The API layer may find it outdated (a nonce taken meanwhile): replaced, not proved.
+    const outdated = await this.beforeExecute?.(p).catch(() => null);
+    if (outdated) {
+      Object.assign(p, { status: "stale", reason: outdated });
+      this.persist();
+      await this.onStale?.(p);
+      return p;
+    }
     p.status = "proving";
     try {
       const block = await this.starknet.provingBlock();

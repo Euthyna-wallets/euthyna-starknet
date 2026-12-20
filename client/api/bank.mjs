@@ -118,7 +118,17 @@ export class VaultBank {
     if (verification !== "approved") throw new ApiError(409, "verification_pending", "Noah has not approved the holder yet");
     const rail = this.rail();
     const address = doc.wallets.evm;
-    const v = await this.partner().call("POST", "/workflows/bank-deposit-to-onchain-address", { CustomerID: customerId, FiatCurrency: "EUR", CryptoCurrency: rail.crypto, Network: rail.network, DestinationAddress: { Address: address } });
+    // Right after an approval, Noah may not offer the channels yet: a few tries.
+    let v;
+    for (let i = 0; ; i++) {
+      try {
+        v = await this.partner().call("POST", "/workflows/bank-deposit-to-onchain-address", { CustomerID: customerId, FiatCurrency: "EUR", CryptoCurrency: rail.crypto, Network: rail.network, DestinationAddress: { Address: address } });
+        break;
+      } catch (e) {
+        if (i >= 6 || !/no allowed channels/i.test(e.message)) throw e;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
     if (String(v.DestinationAddress?.Address ?? "").toLowerCase() !== address.toLowerCase()) throw new ApiError(502, "destination_mismatch", "the partner returned another settlement address; nothing was saved");
     const bank = { customerId, iban: v.AccountNumber, bic: v.BankCode, bankName: v.BankName, holder: v.AccountHolderName, paymentMethodId: v.PaymentMethodID, virtualAccountId: v.VirtualAccountID, crypto: v.CryptoCurrency, network: v.Network, destination: address, openedAt: new Date().toISOString() };
     this.store.update("vaults", doc.id, { bank });

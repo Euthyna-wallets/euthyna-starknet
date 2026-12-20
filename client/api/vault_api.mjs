@@ -21,6 +21,7 @@ const usd = (micro) => formatUnits(BigInt(micro ?? 0), 6);
 const iso = (s) => new Date(Number(s) * 1000).toISOString();
 const MASK = (1n << 128n) - 1n;
 const OPEN = new Set(["pending", "approved", "queued", "proving"]);
+const IN_FLIGHT = new Set(["approved", "queued", "proving"]);
 const unprocessable = (code, message, details) => new ApiError(422, code, message, details);
 
 /** 65-byte EIP-191 signature (hex) -> the five felts the vault checks. Felts pass through. */
@@ -51,6 +52,8 @@ export class VaultApi {
     Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, now, log });
     shielded.onPublished = (p, next) => this.published(p, next);
     shielded.onFailed = (p) => this.failed(p);
+    shielded.beforeExecute = (p) => this.nonceCheck(p);
+    shielded.onStale = (p) => this.rebuild(p).catch((e) => this.log(`rebuild of proposal ${p.id}: ${e.message}`));
     this.memberQueues = new Map();
   }
 
@@ -194,10 +197,43 @@ export class VaultApi {
     const a = String(address).toLowerCase();
     for (const p of this.shielded.proposals.values()) {
       const tx = p.foreign?.evmTx;
-      if (tx && Number(tx.chainId) === Number(chainId) && String(p.meta?.from ?? "").toLowerCase() === a && (OPEN.has(p.status) || (p.status === "published" && !p.result))) next = Math.max(next, Number(tx.nonce) + 1);
+      // Only what is on its way reserves a nonce: a proposal still waiting for the owners does not
+      // (it would hold every later transaction of the wallet); if its nonce is taken meanwhile, it
+      // is rebuilt when approved (`nonceCheck`).
+      if (tx && Number(tx.chainId) === Number(chainId) && String(p.meta?.from ?? "").toLowerCase() === a && (IN_FLIGHT.has(p.status) || (p.status === "published" && !p.result))) next = Math.max(next, Number(tx.nonce) + 1);
     }
-    for (const r of this.store.list("requests", (x) => String(x.from).toLowerCase() === a && Number(x.transaction?.chainId) === Number(chainId) && ["awaiting_signature", "queued", "proving", "published"].includes(x.status))) next = Math.max(next, Number(r.transaction.nonce) + 1);
+    const fresh = this.now() - 120_000;
+    for (const r of this.store.list("requests", (x) => String(x.from).toLowerCase() === a && Number(x.transaction?.chainId) === Number(chainId) && (["queued", "proving", "published"].includes(x.status) || (x.status === "awaiting_signature" && Date.parse(x.createdAt) > fresh)))) next = Math.max(next, Number(r.transaction.nonce) + 1);
     return next;
+  }
+
+  /** The wallet's next nonce on chain (pending included). */
+  async chainNonce(address, chainId) {
+    return this.intents.client(this.intents.chain(chainId)).getTransactionCount({ address, blockTag: "pending" });
+  }
+
+  /** Before a signature request is proved: its nonce must still be free, else it is rebuilt with a
+   *  fresh one and goes back to the owners (their signatures covered the old transaction). */
+  async nonceCheck(p) {
+    const tx = p.foreign?.evmTx;
+    if (!tx || !p.meta?.from || !p.meta?.intent) return null;
+    const onChain = await this.chainNonce(p.meta.from, tx.chainId).catch(() => null);
+    if (onChain === null || Number(tx.nonce) >= onChain) return null;
+    return `nonce ${tx.nonce} was used meanwhile`;
+  }
+
+  async rebuild(p) {
+    const vaultId = hex(sh.vaultId(p.state.idSeed));
+    const doc = this.vault(vaultId);
+    const role = p.meta.roleId ? this.store.get("roles", p.meta.roleId) : null;
+    const index = role ? role.wallet.index : 0;
+    const built = await this.intents.build(doc.id, p.meta.intent, { from: p.meta.from, minNonce: this.nextNonce(p.meta.from, p.foreign.evmTx.chainId) });
+    const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state, index), domain: 0n, chain: built.tx.chainId, payload: built.signingHash.slice(2) } };
+    const again = await this.propose(doc.id, { action, foreign: { evmTx: built.tx }, meta: { ...p.meta, signingHash: built.signingHash, view: { ...p.meta.view, ...built.view, maxNetworkFee: built.maxNetworkFee } } });
+    p.replacedBy = again.id;
+    this.shielded.persist();
+    this.events.emit(doc.id, "proposal.stale", { proposal: p.id, replacedBy: again.id, reason: "nonce" });
+    return again;
   }
 
   async propose(vaultId, { action, foreign, meta, after, newSalt }) {
@@ -232,7 +268,7 @@ export class VaultApi {
     const { tx, view, signingHash } = built;
     const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state), domain: 0n, chain: tx.chainId, payload: signingHash.slice(2) } };
     const title = bank ? `Pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
-    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
+    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
   async approve(vaultId, id, { address, signature, signer }) {
@@ -633,7 +669,7 @@ export class VaultApi {
       const proposal = await this.propose(doc.id, {
         action: { SignForeign: { walletSecret: this.walletSecretOf(doc.state, role.wallet.index), domain: 0n, chain: tx.chainId, payload: signing.slice(2) } },
         foreign: { evmTx: tx },
-        meta: { kind: bank ? "bank.payout" : "member.request", title, view: { ...view, ...(bank ? { bank } : {}), request: req.id, member: { id: m.id, name: m.name, kind: m.kind }, role: { id: role.id, name: role.name }, outsideRules: r.checks.filter((c) => !c.ok) }, note: body.note ?? null, createdBy: `member:${m.id}`, from, signingHash: signing },
+        meta: { intent, roleId: role.id, kind: bank ? "bank.payout" : "member.request", title, view: { ...view, ...(bank ? { bank } : {}), request: req.id, member: { id: m.id, name: m.name, kind: m.kind }, role: { id: role.id, name: role.name }, outsideRules: r.checks.filter((c) => !c.ok) }, note: body.note ?? null, createdBy: `member:${m.id}`, from, signingHash: signing },
       });
       req.proposalId = proposal.id;
     }
@@ -683,6 +719,8 @@ export class VaultApi {
         this.events.emit(m.vaultId, "request.refused", { request: req.id, member: m.id });
         return;
       }
+      const onChain = await this.chainNonce(req.from, tx.chainId).catch(() => null);
+      if (onChain !== null && Number(tx.nonce) < onChain) throw new Error(`nonce ${tx.nonce} was used meanwhile: send the request again`);
       this.store.update("requests", req.id, { status: "proving" });
       const tree = g.permissionTree(leaf.permissions);
       const newSalt = g.randomSalt();
