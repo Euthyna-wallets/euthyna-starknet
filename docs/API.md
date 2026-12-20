@@ -107,6 +107,12 @@ form a custom permission's `function` takes.
 }
 ```
 
+A protocol permission can keep only some of the protocol's functions, and add conditions on top
+of what the preset enforces: `"functions": ["exactInputSingle"]`, `"conditions": {
+"exactInputSingle": { "params": { "amountIn": { "lte": "5000", "token": "USDC" } } } }`. To see
+each function's signature, parameters and enforced rules, call
+`POST /v1/protocols/:id/functions { chain, params }`.
+
 Parameter conditions, keyed by parameter name (structs nest):
 - comparison: `eq`, `oneOf`, `gt`, `lt`, `gte`, `lte`, `between`;
 - `self`: this account's own wallet;

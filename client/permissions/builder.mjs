@@ -201,7 +201,10 @@ export function allowCall({ chainId, target, fn, where = {}, maxValue = 0n, char
   compileFields(item.inputs, where, [], items, null);
   // Native value charged to the budget at `chargeValue` micro-USD per coin.
   if (chargeValue !== undefined) items.push({ op: OP.VALUE_PRICED, param: 0, value: BigInt(chargeValue), parentRef: null });
-  return { kind: "evm", chainId, target, selector: Number(BigInt(toFunctionSelector(item))), anyFunction: false, maxValue: BigInt(maxValue), conditions: flatten(items), label: label ?? `${item.name} on ${target}` };
+  const permission = { kind: "evm", chainId, target, selector: Number(BigInt(toFunctionSelector(item))), anyFunction: false, maxValue: BigInt(maxValue), conditions: flatten(items), label: label ?? `${item.name} on ${target}` };
+  // What it was built from (not serialized): the role editor describes it and adds conditions.
+  Object.defineProperty(permission, "origin", { value: { chainId, target, fn, where, maxValue, chargeValue, label, name: item.name, inputs: item.inputs }, enumerable: false });
+  return permission;
 }
 
 /** Any function of a contract (no condition possible): use sparingly. */

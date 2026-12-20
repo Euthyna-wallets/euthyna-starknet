@@ -4,7 +4,7 @@ import { Auth, need, publicKey, scopesOn, identityOf } from "./auth.mjs";
 import { publicChain } from "./chains.mjs";
 import { EVENT_TYPES, publicWebhook } from "./events.mjs";
 import { ApiError, Idempotency, Router, bad, forbidden, notFound, paginate, readBody, send, unauthorized } from "./http.mjs";
-import { NOT_OFFERED, PROTOCOLS } from "./roles.mjs";
+import { NOT_OFFERED, PROTOCOLS, protocolFunctions } from "./roles.mjs";
 import { TOKENS } from "../protocols/tokens.mjs";
 
 /** Tokens the protocol presets know, per chain (with the served chains' own). */
@@ -56,6 +56,7 @@ export function createApp({ api, auth, events, cors = "*", version = "1.0.0" }) 
   r.add("GET", "/v1/openapi.json", () => openapi(r.routes, version), { auth: "public", tag: "Service", summary: "This API's OpenAPI document" });
   r.add("GET", "/v1/chains", () => ({ data: Object.values(api.chains).map(publicChain) }), { auth: "public", tag: "Service", summary: "Chains and tokens served" });
   r.add("GET", "/v1/protocols", () => ({ data: PROTOCOLS, notOffered: NOT_OFFERED, tokens: catalogTokens(api.chains), chainNames: CHAIN_NAMES }), { auth: "public", tag: "Roles", summary: "Protocol catalog for role permissions" });
+  r.add("POST", "/v1/protocols/:id/functions", (ctx) => protocolFunctions({ ...ctx.body, protocol: ctx.params.id }, { chains: api.chains }), { auth: "any", tag: "Roles", summary: "A protocol's functions for these parameters: what each enforces, its parameters", body: { chain: 8453, params: { tokensIn: ["USDC"], tokensOut: ["WETH"] }, functions: ["exactInputSingle"] } });
   r.add("GET", "/v1/abi/:chain/:address", async (ctx) => {
     if (!/^0x[0-9a-fA-F]{40}$/.test(ctx.params.address)) throw bad("address: an EVM address");
     return contractAbi(ctx.params.chain, ctx.params.address);

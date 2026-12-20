@@ -28,20 +28,20 @@ import { bad } from "./http.mjs";
 
 /** The catalog the API serves: params each protocol takes (strings are token symbols). */
 export const PROTOCOLS = [
-  { id: "uniswap", name: "Uniswap v3", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["exactInputSingle", "exactOutputSingle", "approve (router)"] },
-  { id: "velora", name: "Velora (ParaSwap)", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["swapExactAmountIn", "approve (Augustus)"] },
-  { id: "curve", name: "Curve", category: "swap", chains: [1, 8453, 42161], params: { pools: "[{ address, coins: symbols }]" }, functions: ["exchange", "approve (pool)"] },
-  { id: "aave", name: "Aave v3", category: "lending", chains: [1, 8453, 42161], params: { tokens: "symbols", borrow: "boolean" }, functions: ["supply", "withdraw", "repay", "borrow (if allowed)", "approve (pool)"] },
-  { id: "compound", name: "Compound v3", category: "lending", chains: [1, 8453, 42161], params: { tokens: "symbols" }, functions: ["supply", "withdraw", "approve (comet)"] },
-  { id: "morpho", name: "Morpho Blue", category: "lending", chains: [1, 8453], params: { tokens: "symbols", markets: "[{ loanToken, collateralToken, oracle, irm, lltv }]" }, functions: ["supply", "withdraw", "approve"] },
-  { id: "erc4626", name: "ERC-4626 vaults", category: "yield", chains: [1, 8453, 42161], params: { vaults: "[{ address, asset: symbol }]" }, functions: ["deposit", "withdraw", "redeem", "approve"] },
-  { id: "pendle", name: "Pendle", category: "yield", chains: [1, 8453, 42161], params: { markets: "addresses", tokens: "symbols" }, functions: ["buy PT", "sell PT", "add liquidity", "remove liquidity", "redeem", "approve"] },
-  { id: "lido", name: "Lido", category: "staking", chains: [1], params: { maxEth: "decimal" }, functions: ["submit", "wrap", "unwrap", "request withdrawals"] },
-  { id: "ethena", name: "Ethena (sUSDe)", category: "yield", chains: [1], params: {}, functions: ["deposit", "cooldown", "unstake"] },
-  { id: "across", name: "Across", category: "bridge", chains: [1, 8453, 42161], params: { tokens: "symbols", destinations: "chain ids" }, functions: ["deposit", "depositV3", "approve (spoke)"], note: "Delivers only to this account's own address on the destination chain." },
-  { id: "cctp", name: "CCTP (Circle)", category: "bridge", chains: [1, 8453, 42161], params: { destinations: "chain ids" }, functions: ["depositForBurn", "approve"], note: "USDC minted only to this account's own address." },
-  { id: "cow", name: "CoW Swap", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, available: false, note: "Signed orders: typed-data requests come next." },
-  { id: "hyperliquid", name: "Hyperliquid", category: "perps", chains: ["hyperliquid"], params: { agents: "addresses" }, available: false, note: "Signed actions: typed-data requests come next." },
+  { id: "uniswap", logo: "uniswap-v3", name: "Uniswap v3", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["exactInputSingle", "exactOutputSingle", "approve (router)"] },
+  { id: "velora", logo: "velora", name: "Velora (ParaSwap)", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["swapExactAmountIn", "approve (Augustus)"] },
+  { id: "curve", logo: "curve-dex", name: "Curve", category: "swap", chains: [1, 8453, 42161], params: { pools: "[{ address, coins: symbols }]" }, functions: ["exchange", "approve (pool)"] },
+  { id: "aave", logo: "aave-v3", name: "Aave v3", category: "lending", chains: [1, 8453, 42161], params: { tokens: "symbols", borrow: "boolean" }, functions: ["supply", "withdraw", "repay", "borrow (if allowed)", "approve (pool)"] },
+  { id: "compound", logo: "compound-v3", name: "Compound v3", category: "lending", chains: [1, 8453, 42161], params: { tokens: "symbols" }, functions: ["supply", "withdraw", "approve (comet)"] },
+  { id: "morpho", logo: "morpho-blue", name: "Morpho Blue", category: "lending", chains: [1, 8453], params: { tokens: "symbols", markets: "[{ loanToken, collateralToken, oracle, irm, lltv }]" }, functions: ["supply", "withdraw", "approve"] },
+  { id: "erc4626", logo: null, name: "ERC-4626 vaults", category: "yield", chains: [1, 8453, 42161], params: { vaults: "[{ address, asset: symbol }]" }, functions: ["deposit", "withdraw", "redeem", "approve"] },
+  { id: "pendle", logo: "pendle", name: "Pendle", category: "yield", chains: [1, 8453, 42161], params: { markets: "addresses", tokens: "symbols" }, functions: ["buy PT", "sell PT", "add liquidity", "remove liquidity", "redeem", "approve"] },
+  { id: "lido", logo: "lido", name: "Lido", category: "staking", chains: [1], params: { maxEth: "decimal" }, functions: ["submit", "wrap", "unwrap", "request withdrawals"] },
+  { id: "ethena", logo: "ethena", name: "Ethena (sUSDe)", category: "yield", chains: [1], params: {}, functions: ["deposit", "cooldown", "unstake"] },
+  { id: "across", logo: "across", name: "Across", category: "bridge", chains: [1, 8453, 42161], params: { tokens: "symbols", destinations: "chain ids" }, functions: ["deposit", "depositV3", "approve (spoke)"], note: "Delivers only to this account's own address on the destination chain." },
+  { id: "cctp", logo: "circle-cctp", name: "CCTP (Circle)", category: "bridge", chains: [1, 8453, 42161], params: { destinations: "chain ids" }, functions: ["depositForBurn", "approve"], note: "USDC minted only to this account's own address." },
+  { id: "cow", logo: "cowswap", name: "CoW Swap", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, available: false, note: "Signed orders: typed-data requests come next." },
+  { id: "hyperliquid", logo: "hyperliquid", name: "Hyperliquid", category: "perps", chains: ["hyperliquid"], params: { agents: "addresses" }, available: false, note: "Signed actions: typed-data requests come next." },
 ];
 export const NOT_OFFERED = Object.entries(evm.UNSAFE_BRIDGES).map(([id, reason]) => ({ id, reason }));
 
@@ -177,27 +177,67 @@ export function compilePermission(p, ctx, source) {
       // One address on every EVM chain: the destination wallet is this account's own address.
       return list.map((id) => ({ chainId: Number(id), wallet: ctx.self }));
     };
-    switch (p.protocol) {
-      case "uniswap": return tag(evm.uniswap({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: toks(q.tokensOut, "tokensOut") }));
-      case "velora": return tag(evm.velora({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: toks(q.tokensOut, "tokensOut") }));
-      case "aave": return tag(evm.aave({ chainId, tokens: toks(q.tokens, "tokens"), borrow: Boolean(q.borrow) }));
-      case "compound": return tag(evm.compound({ chainId, tokens: toks(q.tokens, "tokens") }));
-      case "morpho": return tag(evm.morpho({ chainId, tokens: toks(q.tokens, "tokens"), markets: q.markets ?? [] }));
-      case "pendle": return tag(evm.pendle({ chainId, markets: q.markets ?? [], tokens: toks(q.tokens, "tokens") }));
-      case "erc4626": return tag(evm.erc4626({ chainId, vaults: (q.vaults ?? []).map((x) => ({ address: x.address, asset: ctx.token(chainId, x.asset) })) }));
-      case "curve": return tag(evm.curve({ chainId, pools: (q.pools ?? []).map((x) => ({ address: x.address, coins: x.coins.map((s) => ctx.token(chainId, s)) })) }));
-      case "lido": return tag(evm.lido({ maxEth: wei(q.maxEth ?? "1000", "maxEth"), ethPriceMicroUsd: ctx.priceOf("ETH") ?? (() => { throw bad("lido: set limits.prices.ETH"); })() }));
-      case "ethena": return tag(evm.ethena());
-      case "across": return tag(evm.across({ chainId, tokens: toks(q.tokens, "tokens"), destinations: dest(q.destinations) }));
-      case "cctp": return tag(evm.cctp({ chainId, usdc: ctx.token(chainId, "USDC").address, destinations: dest(q.destinations).map((d) => ({ domain: evm.CCTP_DOMAIN[d.chainId], wallet: d.wallet })) }));
-      default: {
-        const known = PROTOCOLS.find((x) => x.id === p.protocol);
-        throw bad(known ? `${known.name}: ${known.note ?? "not available"}` : `permissions[${source}]: give "type": "call" | "transfer", or a "protocol" of GET /v1/protocols`);
-      }
-    }
+    return tag(customize(preset(p, q, ctx, chainId, toks, dest, wei), p, chainId, ctx));
   } catch (e) {
     if (e.status) throw e;
     throw bad(`permissions[${source}]: ${e.message}`);
+  }
+}
+
+/** The protocol's functions the owners kept, with the conditions they added (`functions`,
+ *  `conditions: { [function]: where }`). Token approvals stay: the functions need them. */
+function customize(leaves, p, chainId, ctx) {
+  const name = (l) => l.origin?.name;
+  let out = leaves;
+  if (Array.isArray(p.functions)) {
+    const kept = leaves.filter((l) => name(l) !== "approve" && p.functions.includes(name(l)));
+    if (!kept.length) throw bad(`${p.protocol}: keep at least one function`);
+    out = [...kept, ...leaves.filter((l) => name(l) === "approve")];
+  }
+  if (p.conditions && typeof p.conditions === "object") {
+    out = out.map((l) => {
+      const extra = p.conditions[name(l)];
+      if (!extra || !l.origin) return l;
+      const { chainId: c, target, fn, where, maxValue, chargeValue, label } = l.origin;
+      return b.allowCall({ chainId: c, target, fn, where: mergeWhere(where, fields(extra, chainId, ctx)), maxValue, chargeValue, label });
+    });
+  }
+  return out;
+}
+
+const isNode = (x) => x && typeof x === "object" && typeof x.kind === "string";
+/** Conditions of both (an `and` where both constrain the same field; structs merge field by field). */
+export function mergeWhere(a = {}, extra = {}) {
+  const out = { ...a };
+  for (const [k, v] of Object.entries(extra)) {
+    if (!(k in out)) out[k] = v;
+    else if (!isNode(out[k]) && !isNode(v) && k !== "$or") out[k] = mergeWhere(out[k], v);
+    else if (isNode(out[k]) && isNode(v)) out[k] = b.and(out[k], v);
+    else throw bad(`${k}: cannot add a condition here`);
+  }
+  return out;
+}
+
+function preset(p, q, ctx, chainId, toks, dest, wei) {
+  {
+    switch (p.protocol) {
+      case "uniswap": return evm.uniswap({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: toks(q.tokensOut, "tokensOut") });
+      case "velora": return (evm.velora({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: toks(q.tokensOut, "tokensOut") }));
+      case "aave": return (evm.aave({ chainId, tokens: toks(q.tokens, "tokens"), borrow: Boolean(q.borrow) }));
+      case "compound": return (evm.compound({ chainId, tokens: toks(q.tokens, "tokens") }));
+      case "morpho": return (evm.morpho({ chainId, tokens: toks(q.tokens, "tokens"), markets: q.markets ?? [] }));
+      case "pendle": return (evm.pendle({ chainId, markets: q.markets ?? [], tokens: toks(q.tokens, "tokens") }));
+      case "erc4626": return (evm.erc4626({ chainId, vaults: (q.vaults ?? []).map((x) => ({ address: x.address, asset: ctx.token(chainId, x.asset) })) }));
+      case "curve": return (evm.curve({ chainId, pools: (q.pools ?? []).map((x) => ({ address: x.address, coins: x.coins.map((s) => ctx.token(chainId, s)) })) }));
+      case "lido": return (evm.lido({ maxEth: wei(q.maxEth ?? "1000", "maxEth"), ethPriceMicroUsd: ctx.priceOf("ETH") ?? (() => { throw bad("lido: set limits.prices.ETH"); })() }));
+      case "ethena": return (evm.ethena());
+      case "across": return (evm.across({ chainId, tokens: toks(q.tokens, "tokens"), destinations: dest(q.destinations) }));
+      case "cctp": return (evm.cctp({ chainId, usdc: ctx.token(chainId, "USDC").address, destinations: dest(q.destinations).map((d) => ({ domain: evm.CCTP_DOMAIN[d.chainId], wallet: d.wallet })) }));
+      default: {
+        const known = PROTOCOLS.find((x) => x.id === p.protocol);
+        throw bad(known ? `${known.name}: ${known.note ?? "not available"}` : `give "type": "call" | "transfer", or a "protocol" of GET /v1/protocols`);
+      }
+    }
   }
 }
 
@@ -231,3 +271,80 @@ export function compileRole(spec, ctx, { now = Date.now() } = {}) {
 
 /** Readable list of what a compiled role allows (for the console and agents). */
 export const describe = (permissions) => permissions.map((p, i) => ({ index: i, source: p.source, label: p.label, chain: p.chainId, kind: p.kind, target: p.target ?? null, selector: p.selector !== undefined ? `0x${Number(p.selector).toString(16).padStart(8, "0")}` : null, anyFunction: Boolean(p.anyFunction) }));
+
+// ------------------------------------------------------------------ describing presets (role editor)
+
+const short = (a) => `${String(a).slice(0, 6)}…${String(a).slice(-4)}`;
+
+/** Readable rules of a builder `where` (token addresses named on the chain). */
+export function describeWhere(where, nameOf, path = []) {
+  const out = [];
+  const label = (k) => [...path, k].join(".");
+  const word = (v) => nameOf(v) ?? (typeof v === "string" && v.startsWith("0x") && v.length === 42 ? short(v) : String(v));
+  const node = (n) => {
+    switch (n.kind) {
+      case "any": return "any value";
+      case "eq": return `= ${word(n.value)}`;
+      case "oneOf": return n.values.length === 1 ? `= ${word(n.values[0])}` : `one of ${n.values.map(word).join(", ")}`;
+      case "gt": return `> ${n.value}`;
+      case "lt": return `< ${n.value}`;
+      case "self": return "= this account";
+      case "budget":
+      case "priced": return "counts against the budget";
+      case "maxLength": return Number(n.n) === 0 ? "must be empty" : `length ≤ ${n.n}`;
+      case "bytesEq": return "fixed value";
+      case "every": return `every item ${node(n.cond)}`;
+      case "some": return `some item ${node(n.cond)}`;
+      case "and": return n.conds.map(node).join(" and ");
+      case "or": return n.conds.map(node).join(" or ");
+      case "nor": return `none of (${n.conds.map(node).join(", ")})`;
+      default: return n.kind;
+    }
+  };
+  for (const [k, v] of Object.entries(where ?? {})) {
+    if (k === "$or") {
+      // spend(): the token chosen, its amount charged.
+      const tokens = v.map((br) => Object.entries(br).find(([, c]) => c.kind === "eq")).filter(Boolean);
+      const amount = v[0] && Object.entries(v[0]).find(([, c]) => c.kind === "budget" || c.kind === "priced");
+      if (tokens.length) out.push(`${label(tokens[0][0])} one of ${tokens.map(([, c]) => word(c.value)).join(", ")}`);
+      if (amount) out.push(`${label(amount[0])} counts against the budget`);
+      continue;
+    }
+    if (isNode(v)) out.push(`${label(k)} ${node(v)}`);
+    else out.push(...describeWhere(v, nameOf, [...path, k]));
+  }
+  return out;
+}
+
+const flatInputs = (inputs, path = []) => inputs.flatMap((p) => (p.type === "tuple" ? flatInputs(p.components, [...path, p.name]) : [{ name: [...path, p.name].join("."), type: p.type }]));
+const sigOf = (fn) => String(fn).replace(/^function\s+/, "");
+
+/** The functions of a protocol preset, for the editor: what each enforces, its parameters. */
+export function protocolFunctions(p, { chains } = {}) {
+  const chainId = Number(p.chain);
+  const ctx0 = makeContext({ self: "0x0000000000000000000000000000000000000001", chains, prices: {} });
+  // Placeholder prices for the description (the role's own prices apply when it is compiled).
+  const ctx = { ...ctx0, token: (c, s) => { try { return ctx0.token(c, s); } catch { const t = ctx0.tokensOf(c)[s]; if (!t) throw bad(`token ${s} unknown on chain ${c}`); return { symbol: s, address: t.address, decimals: t.decimals, priceMicroUsd: 1_000_000n }; } }, priceOf: (s) => ctx0.priceOf(s) ?? 1_000_000n };
+  const leaves = compilePermission({ ...p, functions: undefined, conditions: undefined }, ctx, 0);
+  const byAddress = Object.fromEntries(Object.entries(ctx.tokensOf(chainId)).map(([s, t]) => [String(t.address).toLowerCase(), s]));
+  const nameOf = (v) => (typeof v === "string" ? byAddress[v.toLowerCase()] ?? null : null);
+  const raw = PRESETS_RAW(p, ctx, chainId);
+  const actions = raw.filter((l) => l.origin && l.origin.name !== "approve");
+  const approvals = raw.filter((l) => l.origin?.name === "approve");
+  return {
+    functions: actions.map((l) => ({ name: l.origin.name, label: l.origin.label ?? l.origin.name, signature: sigOf(l.origin.fn), target: l.origin.target, enforced: describeWhere(l.origin.where, nameOf), parameters: flatInputs(l.origin.inputs), maxValue: String(l.origin.maxValue ?? 0), enabled: !Array.isArray(p.functions) || p.functions.includes(l.origin.name) })),
+    approvals: approvals.map((l) => `${l.origin.label} to ${(l.origin.where?.spender?.values ?? []).map(short).join(", ")}`),
+    leaves: leaves.length,
+  };
+}
+
+// The preset's leaves with their origin (before tagging).
+function PRESETS_RAW(p, ctx, chainId) {
+  const q = p.params ?? {};
+  const toks = (list, what) => {
+    if (!Array.isArray(list) || !list.length) throw bad(`${p.protocol}.${what}: a list of token symbols`);
+    return list.map((x) => ctx.token(chainId, x));
+  };
+  const dest = (list) => (Array.isArray(list) && list.length ? list : [chainId === 8453 ? 42161 : 8453]).map((id) => ({ chainId: Number(id), wallet: ctx.self }));
+  return preset(p, q, ctx, chainId, toks, dest, wei);
+}
