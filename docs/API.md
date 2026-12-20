@@ -111,7 +111,9 @@ A protocol permission can keep only some of the protocol's functions, and add co
 of what the preset enforces: `"functions": ["exactInputSingle"]`, `"conditions": {
 "exactInputSingle": { "params": { "amountIn": { "lte": "5000", "token": "USDC" } } } }`. To see
 each function's signature, parameters and enforced rules, call
-`POST /v1/protocols/:id/functions { chain, params }`.
+`POST /v1/protocols/:id/functions { chain, params }`; it also lists the protocol's contracts
+(`contracts`). Any other function of these contracts can be added with your own conditions:
+`"extraFunctions": [{ "to": "0x…", "function": "multicall(uint256 deadline,bytes[] data)", "where": {…} }]`.
 
 Parameter conditions, keyed by parameter name (structs nest):
 - comparison: `eq`, `oneOf`, `gt`, `lt`, `gte`, `lte`, `between`;
@@ -195,6 +197,31 @@ owners approve each payout.
 
 Noah is a trusted third party for the euros, and a bank account ties the vault to its verified
 holder at Noah. It is opt-in, per vault.
+
+## Owners and guardians: Ethereum, Bitcoin, mailboxes
+
+| Kind | As an owner or guardian | Signs in | Approves |
+|---|---|---|---|
+| Ethereum wallet | `{ "address": "0x…" }` | `{ address }` challenge, EIP-191 | `{ address, signature }`: personal_sign of `digest` |
+| Bitcoin wallet | `{ "bitcoin": { "address": "bc1q…", "signature": "<BIP-137 of \"Euthyna owner: <address>\">" } }` (or `{ publicKey }`) | `{ bitcoinAddress }` challenge, BIP-137 message signature | `{ bitcoin: { signature } }`: BIP-137 signature of the message `0x<digest>` |
+| Mailbox (guardians, ZK Email) | `{ "guardian": "gdn_…" }` once enrolled | — | an email to the recovery address whose subject holds `0x<digest>` |
+
+A Bitcoin owner's id is its public key (compressed), hashed: neither the key nor the address
+appears on chain. The proof checks the signature (secp256k1 recovery of the BIP-137 message hash,
+`cairo/src/bitcoin.cairo`). Native SegWit (`bc1q…`) and legacy addresses; Taproot wallets that only
+sign BIP-322 are not supported yet.
+
+To enroll a mailbox guardian, call `POST /v1/vaults/:vault/guardians/email` (owner). It returns
+the address and the subject to send (`euthyna guardian pg_…`). Once the email arrives, its DKIM
+signature is checked against the provider's key. The guardian's id is
+`H(address, provider key, salt)`, and only the salt, the key and the provider's domain are kept,
+never the address. The owners then propose it in the guardians (`owners/changes`).
+
+To recover, anyone with the account's id calls `POST /v1/recoveries { vault, owners, threshold }`
+(public). The answer gives the subject each mailbox guardian sends
+(`euthyna approve 0x<digest>`); Ethereum or Bitcoin guardians approve the proposal like owners do.
+The proof checks each email inside, then the change waits `recoveryDelayDays`: the owners can
+cancel it with `owners/changes/cancel`. `GET /v1/recoveries/:vault/:id` gives the progress.
 
 ## Owners and recovery
 

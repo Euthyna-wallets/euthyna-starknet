@@ -15,7 +15,11 @@ const key = JSON.parse(fs.readFileSync(path.join(DIR, "sepolia-deployer.json"), 
 const account = new Account({ provider, address: key.address, signer: key.private_key });
 const A = new URL("../../cairo/target/dev/", import.meta.url).pathname;
 const price = async () => (BigInt((await provider.getBlockWithTxHashes("latest")).l2_gas_price.price_in_fri) * 105n) / 100n;
-const bounds = async (l2) => ({ resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: l2, max_price_per_unit: await price() }, l1_data_gas: { max_amount: 60_000n, max_price_per_unit: 2_000_000_000n } } });
+const l1Data = async () => {
+  const p = BigInt((await provider.getBlockWithTxHashes("latest")).l1_data_gas_price.price_in_fri) * 2n;
+  return p > 2_000_000_000n ? p : 2_000_000_000n;
+};
+const bounds = async (l2) => ({ resourceBounds: { l1_gas: { max_amount: 0n, max_price_per_unit: 70_000_000_000_000n }, l2_gas: { max_amount: l2, max_price_per_unit: await price() }, l1_data_gas: { max_amount: 60_000n, max_price_per_unit: await l1Data() } } });
 const KEY = process.env.STATE_KEY ?? "v5";
 const v5 = { ...(KEY === "v5" ? state.v5 : {}), ...(state[KEY] ?? {}) };
 for (const k of ["hub", "gate", "shielded"]) if (KEY !== "v5" && !state[KEY]?.[k]) delete v5[k];

@@ -12,6 +12,7 @@ import * as v from "../vault.mjs";
 import { checkCall } from "../permissions/evaluate.mjs";
 import { payloadTargets } from "../role_payloads.mjs";
 import { verifyStark, ownerIdentity } from "./auth.mjs";
+import * as btc from "../bitcoin_owner.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
 import { compileRole, describe, makeContext } from "./roles.mjs";
 import { newId } from "./store.mjs";
@@ -35,10 +36,30 @@ export function ethSignatureFelts(signature) {
   return [r & MASK, r >> 128n, s & MASK, s >> 128n, BigInt(y >= 27 ? y - 27 : y)];
 }
 
+/** A Bitcoin owner from its public key, or from its address and a signed message (BIP-137) of
+ *  `Euthyna owner: <address>` that proves the key behind it. */
+export function bitcoinSigner(b, what) {
+  let pub = b.publicKey;
+  if (!pub) {
+    if (!b.address || !b.signature) throw bad(`${what}.bitcoin: { publicKey } or { address, signature } of "Euthyna owner: <address>"`);
+    try {
+      pub = btc.recoverBitcoinSigner(`Euthyna owner: ${b.address}`, b.signature).publicKey;
+    } catch (e) {
+      throw bad(`${what}.bitcoin: ${e.message}`);
+    }
+    const a = [btc.bitcoinAddresses(pub), btc.bitcoinAddresses(pub, { testnet: true })].flatMap((x) => [x.segwit, x.legacy]);
+    if (!a.includes(b.address)) throw bad(`${what}.bitcoin: the signature is not from ${b.address}`);
+  }
+  const id = btc.bitcoinOwnerId(pub);
+  const display = b.address ?? btc.bitcoinAddresses(pub).segwit;
+  return { owner: v.owner(4, id), identity: `btc:0x${id.toString(16)}`, display };
+}
+
 const ethOwner = (o, what) => {
+  if (o?.bitcoin) return { ...bitcoinSigner(o.bitcoin, what), name: o.name ?? null };
   const address = typeof o === "string" ? o : o?.address;
-  if (!/^0x[0-9a-fA-F]{40}$/.test(address ?? "")) throw bad(`${what}: { address } (Ethereum)`);
-  return { owner: v.owner(v.OWNER_ETHEREUM, address), name: typeof o === "object" ? o.name ?? null : null, identity: `eth:${address.toLowerCase()}` };
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address ?? "")) throw bad(`${what}: { address } (Ethereum), { bitcoin: { address, signature } } or { guardian: gdn_… } (an email guardian)`);
+  return { owner: v.owner(v.OWNER_ETHEREUM, address), name: typeof o === "object" ? o.name ?? null : null, identity: `eth:${address.toLowerCase()}`, display: address };
 };
 
 export class VaultApi {
@@ -65,6 +86,20 @@ export class VaultApi {
     return doc;
   }
 
+  /** Owners and guardians: Ethereum, Bitcoin, or (guardians) an email guardian enrolled for this vault. */
+  signer(o, what, vaultId) {
+    if (o?.guardian) {
+      const g = this.store.get("emailGuardians", o.guardian);
+      if (!g || (vaultId && g.vaultId !== vaultId) || g.status !== "verified") throw bad(`${what}: ${o.guardian} is not a verified email guardian of this vault`);
+      return { owner: v.owner(3, g.guardianId), identity: `email:0x${BigInt(g.guardianId).toString(16)}`, name: o.name ?? null, display: g.hint };
+    }
+    return ethOwner(o, what);
+  }
+
+  vaultIdOf(p) {
+    return hex(sh.vaultId(p.state.idSeed));
+  }
+
   async createVault(body, identity) {
     const owners = (body.owners ?? []).map((o, i) => ethOwner(o, `owners[${i}]`));
     if (!owners.length) throw bad("owners: at least one");
@@ -72,7 +107,7 @@ export class VaultApi {
     if (identity && !owners.some((o) => o.identity === identity)) throw bad("you must be one of the owners");
     const threshold = Number(body.threshold ?? 1);
     if (!Number.isInteger(threshold) || threshold < 1 || threshold > owners.length) throw bad(`threshold: 1 to ${owners.length}`);
-    const guardians = (body.guardians ?? []).map((o, i) => ethOwner(o, `guardians[${i}]`));
+    const guardians = (body.guardians ?? []).map((o, i) => this.signer(o, `guardians[${i}]`));
     const guardianThreshold = Number(body.guardianThreshold ?? (guardians.length ? guardians.length : 0));
     if (guardians.length && (guardianThreshold < 1 || guardianThreshold > guardians.length)) throw bad(`guardianThreshold: 1 to ${guardians.length}`);
     const config = { owners: owners.map((o) => o.owner), threshold, guardians: guardians.map((o) => o.owner), guardianThreshold, adminDelay: BigInt(Math.round(Number(body.adminDelayHours ?? 0) * 3600)), recoveryDelay: BigInt(Math.round(Number(body.recoveryDelayDays ?? (guardians.length ? 7 : 0)) * 86400)) };
@@ -81,7 +116,8 @@ export class VaultApi {
     const { transactionHash } = await this.shielded.create({ state, recipients });
     const id = hex(sh.vaultId(state.idSeed));
     const names = Object.fromEntries([...owners, ...guardians].filter((o) => o.name).map((o) => [o.identity, o.name]));
-    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), recipients: recipients.map((r) => Buffer.from(r).toString("hex")), names, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), creationTx: transactionHash, walletIndex: 0 };
+    const displays = Object.fromEntries([...owners, ...guardians].map((o) => [o.identity, o.display]));
+    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), recipients: recipients.map((r) => Buffer.from(r).toString("hex")), names, displays, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), creationTx: transactionHash, walletIndex: 0 };
     doc.wallets = await this.deriveWallets(state);
     this.store.put("vaults", doc);
     this.events.emit(id, "vault.created", { transactionHash });
@@ -115,7 +151,7 @@ export class VaultApi {
 
   vaultView(doc) {
     const c = doc.state.config;
-    const person = (o) => ({ address: BigInt(o.kind) === 1n ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : null, kind: ["starknet", "ethereum", "passkey", "email"][Number(o.kind)] ?? String(o.kind), name: doc.names?.[ownerIdentity(o)] ?? null });
+    const person = (o) => ({ address: BigInt(o.kind) === 1n ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[ownerIdentity(o)] ?? null, kind: ["starknet", "ethereum", "passkey", "email", "bitcoin"][Number(o.kind)] ?? String(o.kind), identity: ownerIdentity(o), name: doc.names?.[ownerIdentity(o)] ?? null });
     const pending = BigInt(doc.state.pendingKind) === 0n ? null : { kind: BigInt(doc.state.pendingKind) === sh.PENDING.config ? "owners_change" : "recovery", appliesAt: iso(doc.state.pendingAfter), change: doc.pendingChange ?? null };
     return {
       id: doc.id, name: doc.name, owners: c.owners.map(person), threshold: Number(c.threshold), guardians: (c.guardians ?? []).map(person), guardianThreshold: Number(c.guardianThreshold ?? 0),
@@ -271,12 +307,26 @@ export class VaultApi {
     return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
-  async approve(vaultId, id, { address, signature, signer }) {
+  async approve(vaultId, id, { address, signature, signer, bitcoin }) {
     const p = this.rawProposal(vaultId, id);
-    const who = signer ?? { kind: 1, id: address };
-    if (!who.id) throw bad("address: the approving owner's address");
+    let who = signer ?? { kind: 1, id: address };
+    let felts;
+    if (bitcoin) {
+      // BIP-137 signature of the digest as a message: the key recovered is the owner.
+      const message = btc.bitcoinMessage(p.digest);
+      try {
+        const { publicKey } = btc.recoverBitcoinSigner(message, bitcoin.signature);
+        who = { kind: 4, id: btc.bitcoinOwnerId(publicKey) };
+        felts = btc.bitcoinSignatureFelts(message, bitcoin.signature);
+      } catch (e) {
+        throw unprocessable("approval_refused", `bitcoin: ${e.message}`);
+      }
+    } else {
+      if (!who.id) throw bad("address: the approving owner's address (or bitcoin: { signature })");
+      felts = ethSignatureFelts(signature);
+    }
     try {
-      await this.shielded.approve(p.id, { signer: who, signature: ethSignatureFelts(signature) });
+      await this.shielded.approve(p.id, { signer: who, signature: felts });
     } catch (e) {
       throw unprocessable("approval_refused", e.message);
     }
@@ -367,8 +417,8 @@ export class VaultApi {
   async proposeOwners(vaultId, body, by) {
     const doc = this.vault(vaultId);
     const c = doc.state.config;
-    const owners = body.owners ? body.owners.map((o, i) => ethOwner(o, `owners[${i}]`)) : null;
-    const guardians = body.guardians ? body.guardians.map((o, i) => ethOwner(o, `guardians[${i}]`)) : null;
+    const owners = body.owners ? body.owners.map((o, i) => this.signer(o, `owners[${i}]`, doc.id)) : null;
+    const guardians = body.guardians ? body.guardians.map((o, i) => this.signer(o, `guardians[${i}]`, doc.id)) : null;
     const config = {
       owners: owners ? owners.map((o) => o.owner) : c.owners,
       threshold: Number(body.threshold ?? c.threshold),
@@ -380,16 +430,19 @@ export class VaultApi {
     if (!config.owners.length || config.threshold < 1 || config.threshold > config.owners.length) throw bad(`threshold: 1 to ${config.owners.length}`);
     if (config.guardians.length && (config.guardianThreshold < 1 || config.guardianThreshold > config.guardians.length)) throw bad("guardianThreshold out of range");
     const names = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].filter((o) => o.name).map((o) => [o.identity, o.name]));
-    if (Object.keys(names).length) this.store.update("vaults", doc.id, (d) => ({ names: { ...d.names, ...names } }));
+    const displays = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].map((o) => [o.identity, o.display]));
+    this.store.update("vaults", doc.id, (d) => ({ names: { ...d.names, ...names }, displays: { ...d.displays, ...displays } }));
     for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
     return this.propose(doc.id, { action: { ProposeConfig: config }, meta: { kind: "owners.change", title: "Change owners and signatures", view: { owners: config.owners.map((o) => hex(o.id)), threshold: config.threshold, guardians: config.guardians.map((o) => hex(o.id)), guardianThreshold: config.guardianThreshold, adminDelayHours: Number(config.adminDelay) / 3600 }, change: { config }, createdBy: by } });
   }
 
   async proposeRecovery(vaultId, body, by) {
     const doc = this.vault(vaultId);
-    const owners = (body.owners ?? []).map((o, i) => ethOwner(o, `owners[${i}]`));
+    const owners = (body.owners ?? []).map((o, i) => this.signer(o, `owners[${i}]`, doc.id));
     const threshold = Number(body.threshold ?? 1);
     if (!owners.length || threshold < 1 || threshold > owners.length) throw bad("owners and threshold required");
+    this.store.update("vaults", doc.id, (d) => ({ displays: { ...d.displays, ...Object.fromEntries(owners.map((o) => [o.identity, o.display])) }, names: { ...d.names, ...Object.fromEntries(owners.filter((o) => o.name).map((o) => [o.identity, o.name])) } }));
+    if ([...this.shielded.proposals.values()].some((p) => this.vaultIdOf(p) === doc.id && p.action.ProposeRecovery && p.status === "pending")) throw conflict("a recovery is already waiting for the guardians");
     if (!(doc.state.config.guardians ?? []).length) throw conflict("this vault has no guardians");
     for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
     return this.propose(doc.id, { action: { ProposeRecovery: { owners: owners.map((o) => o.owner), threshold } }, meta: { kind: "recovery", title: "Recover the vault", view: { owners: owners.map((o) => o.identity), threshold }, change: { recovery: { owners: owners.map((o) => o.owner), threshold } }, createdBy: by } });

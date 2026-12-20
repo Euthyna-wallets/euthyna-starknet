@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import { ec, hash } from "starknet";
 import { verifyMessage } from "viem";
+import { bitcoinAddresses, bitcoinOwnerId, recoverBitcoinSigner } from "../bitcoin_owner.mjs";
 import { forbidden, unauthorized, bad } from "./http.mjs";
 import { newId } from "./store.mjs";
 
@@ -22,7 +23,11 @@ const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const b64u = (s) => Buffer.from(s).toString("base64url");
 
 /** `eth:0x…` (lowercase) or `stark:0x…` (the role key's public key). */
-export function identityOf({ address, starkKey }) {
+export function identityOf({ address, starkKey, bitcoinAddress }) {
+  if (bitcoinAddress) {
+    if (!/^(bc1q|tb1q|1|m|n)[0-9A-Za-z]{20,70}$/.test(bitcoinAddress)) throw bad("bitcoinAddress: a native SegWit (bc1q…) or legacy (1…) address");
+    return `btcaddr:${bitcoinAddress}`;
+  }
   if (address) {
     if (!/^0x[0-9a-fA-F]{40}$/.test(address)) throw bad("address: an Ethereum address");
     return `eth:${address.toLowerCase()}`;
@@ -32,7 +37,13 @@ export function identityOf({ address, starkKey }) {
 }
 
 /** Owner entry of a vault config -> identity (Ethereum owners only; passkeys sign in later). */
-export const ownerIdentity = (o) => (BigInt(o.kind) === 1n ? `eth:0x${BigInt(o.id).toString(16).padStart(40, "0")}` : `kind${BigInt(o.kind)}:0x${BigInt(o.id).toString(16)}`);
+export const ownerIdentity = (o) => {
+  const kind = BigInt(o.kind);
+  if (kind === 1n) return `eth:0x${BigInt(o.id).toString(16).padStart(40, "0")}`;
+  if (kind === 4n) return `btc:0x${BigInt(o.id).toString(16)}`;
+  if (kind === 3n) return `email:0x${BigInt(o.id).toString(16)}`;
+  return `kind${kind}:0x${BigInt(o.id).toString(16)}`;
+};
 
 /** Stark signature check from the x-only public key (either y). */
 export function verifyStark(publicKey, msgHash, { r, s }) {
@@ -76,8 +87,20 @@ export class Auth {
     if (!c || c.message !== message || c.expires < this.now()) throw unauthorized("unknown or expired challenge");
     this.challenges.delete(nonce);
     const [kind, id] = c.identity.split(":");
-    const ok = kind === "eth" ? await verifyMessage({ address: id, message, signature }).catch(() => false) : verifyStark(id, starkMessageHash(message), signature ?? {});
+    let identity = c.identity;
+    let ok;
+    if (kind === "btcaddr") {
+      // A Bitcoin wallet signs the message (BIP-137): the key it recovers must be the address's.
+      try {
+        const { publicKey } = recoverBitcoinSigner(message, signature);
+        ok = [bitcoinAddresses(publicKey), bitcoinAddresses(publicKey, { testnet: true })].some((a) => a.segwit === id || a.legacy === id);
+        identity = `btc:0x${bitcoinOwnerId(publicKey).toString(16)}`;
+      } catch {
+        ok = false;
+      }
+    } else ok = kind === "eth" ? await verifyMessage({ address: id, message, signature }).catch(() => false) : verifyStark(id, starkMessageHash(message), signature ?? {});
     if (!ok) throw unauthorized("bad signature");
+    c.identity = identity;
     const exp = this.now() + SESSION_TTL;
     const payload = b64u(JSON.stringify({ sub: c.identity, exp }));
     const mac = crypto.createHmac("sha256", this.secret).update(payload).digest("base64url");

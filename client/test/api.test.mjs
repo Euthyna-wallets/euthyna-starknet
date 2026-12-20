@@ -21,6 +21,10 @@ import { VaultApi, diffSpecs } from "../api/vault_api.mjs";
 import { EuthynaClient, generateMemberKey } from "../api/client.mjs";
 import { signatureOf } from "../api/abi.mjs";
 import { Noah, VaultBank } from "../api/bank.mjs";
+import { EmailGuardians } from "../api/email_guardians.mjs";
+import { signedEmail, modulus as testModulus } from "../scripts/email_vector.mjs";
+import { bitcoinAddresses, signBitcoinMessage, bitcoinMessage } from "../bitcoin_owner.mjs";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
 
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
 const NOW = 1_800_000_000;
@@ -117,7 +121,8 @@ async function setup() {
     store, events, intents, chains, shielded, relayer, gate, bank, boxKey: await randomBoxKey(), now: () => NOW * 1000,
     wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
   });
-  const server = http.createServer(createApp({ api, auth, events })).listen(0);
+  const guardians = new EmailGuardians({ store, events, api, fetchModulus: async () => testModulus() });
+  const server = http.createServer(createApp({ api, auth, events, guardians, inboundSecret: "inbound-secret" })).listen(0);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls, chainNonce };
 }
@@ -399,6 +404,69 @@ test("a bank account at Noah: IBAN into the vault's wallet, payouts approved by 
     const q = await A.proposals(vault.id).get(asked.proposalId);
     assert.equal(q.kind, "bank.payout");
     assert.match(q.title, /^Ops agent asks: pay 4.72 EUR to Atelier Dupont SAS/);
+  } finally {
+    server.close();
+  }
+});
+
+test("Bitcoin owners sign in and approve; mailbox guardians enroll and recover the vault by email", async () => {
+  const { baseUrl, server, api } = await setup();
+  try {
+    // A Bitcoin owner: its address, and a signature proving the key behind it.
+    const sk = "22".repeat(32);
+    const pub = Buffer.from(secp256k1.getPublicKey(Buffer.from(sk, "hex"), true)).toString("hex");
+    const btcAddress = bitcoinAddresses(pub).segwit;
+    const [a] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl, account: a });
+    const box = await randomBoxKey();
+    const vault = await A.vaults.create({ name: "Mixed", owners: [{ address: a.address, name: "Alex" }, { name: "Satoshi", bitcoin: { address: btcAddress, signature: signBitcoinMessage(sk, `Euthyna owner: ${btcAddress}`) } }], threshold: 2, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    assert.deepEqual(vault.owners.map((o) => o.kind), ["ethereum", "bitcoin"]);
+    assert.equal(vault.owners[1].address, btcAddress);
+    // It signs in with its wallet (BIP-137) and sees the vault.
+    const anon = new EuthynaClient({ baseUrl });
+    const { message } = await anon.post("/v1/auth/challenge", { bitcoinAddress: btcAddress });
+    const { token } = await anon.post("/v1/auth/token", { message, signature: signBitcoinMessage(sk, message) });
+    const S = new EuthynaClient({ baseUrl, token });
+    assert.equal((await S.vaults.list()).data[0].id, vault.id);
+    await assert.rejects(anon.post("/v1/auth/token", { message, signature: signBitcoinMessage("33".repeat(32), message) }), (e) => e.status === 401);
+
+    // A mailbox guardian: one email to enroll.
+    const enroll = await A.post(`/v1/vaults/${vault.id}/guardians/email`);
+    assert.equal(enroll.to, "proof@recover.euthyna.io");
+    const inbound = (raw) => fetch(`${baseUrl}/v1/inbound/email`, { method: "POST", headers: { "content-type": "message/rfc822", "x-euthyna-inbound": "inbound-secret" }, body: raw }).then((r) => r.json());
+    assert.equal((await fetch(`${baseUrl}/v1/inbound/email`, { method: "POST", body: "x" })).status, 401);
+    assert.equal((await inbound(await signedEmail(0n, "Alice <alice@example.com>", enroll.subject))).status, "verified");
+    const g = await A.get(`/v1/vaults/${vault.id}/guardians/email/${enroll.id}`);
+    assert.deepEqual([g.status, g.mailbox, g.provider], ["verified", "a•••@example.com", "example.com"]);
+
+    // The owners make it the guardian (Ethereum + Bitcoin approvals).
+    const change = await A.owners(vault.id).change({ guardians: [{ guardian: enroll.id, name: "Lawyer" }], guardianThreshold: 1, recoveryDelayDays: 0 });
+    await A.proposals(vault.id).approve(change.id, a);
+    const sig = signBitcoinMessage(sk, bitcoinMessage(change.digest));
+    const done = await S.post(`/v1/vaults/${vault.id}/proposals/${change.id}/approvals`, { bitcoin: { signature: sig } });
+    assert.equal(done.approvals.length, 2);
+    await assert.rejects(S.post(`/v1/vaults/${vault.id}/proposals/${change.id}/approvals`, { bitcoin: { signature: signBitcoinMessage("44".repeat(32), bitcoinMessage(change.digest)) } }), (e) => e.status === 422);
+    await idle(api);
+    await api.tick(); // applies the change (no delay)
+    await idle(api);
+    assert.equal((await A.vaults.get(vault.id)).guardians[0].kind, "email");
+
+    // Keys lost: whoever recovers asks; the guardian approves by email.
+    const fresh = privateKeyToAccount(generatePrivateKey());
+    const rec = await anon.post("/v1/recoveries", { vault: vault.id, owners: [{ address: fresh.address }], threshold: 1 });
+    assert.equal(rec.emailGuardians.subject, `euthyna approve ${rec.digest}`);
+    await assert.rejects(anon.post("/v1/recoveries", { vault: vault.id, owners: [{ address: fresh.address }], threshold: 1 }), (e) => e.status === 409);
+    const mallory = await inbound(await signedEmail(BigInt(rec.digest), "Mallory <mallory@example.com>", rec.emailGuardians.subject));
+    assert.match(mallory.error.message, /not a guardian/);
+    const approved = await inbound(await signedEmail(BigInt(rec.digest), "Alice <alice@example.com>", rec.emailGuardians.subject));
+    assert.equal(approved.status, "approved");
+    await idle(api);
+    await api.tick();
+    await idle(api);
+    const after = await A.vaults.get(vault.id).catch(() => null);
+    const N = await EuthynaClient.signIn({ baseUrl, account: fresh });
+    assert.equal((await N.vaults.get(vault.id)).owners[0].address.toLowerCase(), fresh.address.toLowerCase());
+    assert.equal(after, null); // the previous owner lost access
   } finally {
     server.close();
   }

@@ -24,6 +24,7 @@ import { Intents } from "./intents.mjs";
 import { Store } from "./store.mjs";
 import { VaultApi } from "./vault_api.mjs";
 import { Noah, VaultBank } from "./bank.mjs";
+import { EmailGuardians } from "./email_guardians.mjs";
 
 const env = process.env;
 const log = (m) => console.log(new Date().toISOString(), m);
@@ -64,7 +65,8 @@ api = new VaultApi({
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
   gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q) },
 });
-const handler = createApp({ api, auth, events, cors: env.CORS_ORIGIN ?? "*" });
+const guardians = new EmailGuardians({ store, events, api, address: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", log });
+const handler = createApp({ api, auth, events, guardians, inboundSecret: env.INBOUND_SECRET ?? null, recoveryAddress: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", cors: env.CORS_ORIGIN ?? "*" });
 const port = Number(env.PORT ?? 8790);
 createServer({ relayer, adapters, shielded: env.LEGACY_SHIELDED ? shielded : undefined, api: handler }).listen(port, () => log(`Euthyna API on :${port} (${Object.keys(chains).length} EVM chains, store ${env.STORE_FILE})`));
 

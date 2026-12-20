@@ -177,7 +177,13 @@ export function compilePermission(p, ctx, source) {
       // One address on every EVM chain: the destination wallet is this account's own address.
       return list.map((id) => ({ chainId: Number(id), wallet: ctx.self }));
     };
-    return tag(customize(preset(p, q, ctx, chainId, toks, dest, wei), p, chainId, ctx));
+    // Other functions of the protocol's contracts the owners chose (`extraFunctions`): their own
+    // conditions only, like any contract.
+    const extras = (p.extraFunctions ?? []).flatMap((x, k) => {
+      if (!x?.to || !x?.function) throw bad(`${p.protocol}.extraFunctions[${k}]: { to, function, where? }`);
+      return compilePermission({ type: "call", chain: chainId, to: x.to, function: x.function, where: x.where, maxValue: x.maxValue, label: x.label ?? `${p.protocol} ${x.function.split("(")[0]}` }, ctx, source);
+    });
+    return [...tag(customize(preset(p, q, ctx, chainId, toks, dest, wei), p, chainId, ctx)), ...extras];
   } catch (e) {
     if (e.status) throw e;
     throw bad(`permissions[${source}]: ${e.message}`);
@@ -343,6 +349,8 @@ export function protocolFunctions(p, { chains } = {}) {
   return {
     functions: actions.map((l) => ({ name: l.origin.name, label: l.origin.label ?? l.origin.name, signature: sigOf(l.origin.fn), target: l.origin.target, enforced: describeWhere(l.origin.where, nameOf), parameters: flatInputs(l.origin.inputs), maxValue: String(l.origin.maxValue ?? 0), enabled: !Array.isArray(p.functions) || p.functions.includes(l.origin.name) })),
     approvals: approvals.map((l) => `${l.origin.label} to ${(l.origin.where?.spender?.values ?? []).map(short).join(", ")}`),
+    // The contracts these functions call: the editor lists all their other functions.
+    contracts: [...new Set(actions.map((l) => l.origin.target))],
     leaves: leaves.length,
   };
 }

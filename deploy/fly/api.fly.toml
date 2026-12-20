@@ -8,7 +8,7 @@ primary_region = "fra"
 
 [env]
   PORT = "8790"
-  STORE_FILE = "/data/store.json"
+  STORE_FILE = "/data/store-v7.json"
   CORS_ORIGIN = "https://app.euthyna.io,https://euthyna.io,http://localhost:5173"
   PROVER_URL = "http://euthyna-prover.flycast:3000"
   STARKNET_RPC = "https://api.zan.top/public/starknet-sepolia/rpc/v0_10"

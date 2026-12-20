@@ -35,3 +35,10 @@ test("what the editor shows of a preset", () => {
   assert.ok(d.functions[0].enforced.includes("amount counts against the budget"));
   assert.equal(d.approvals.length, 1);
 });
+
+test("other functions of a protocol's contract, with the owners' own conditions", () => {
+  const leaves = compilePermission({ protocol: "uniswap", chain: 8453, params: { tokensIn: ["USDC"], tokensOut: ["WETH"] }, functions: ["exactInputSingle"], extraFunctions: [{ to: ROUTER, function: "multicall(uint256 deadline,bytes[] data)", where: { deadline: { lte: "9999999999" } } }] }, ctx, 0);
+  assert.equal(leaves.length, 3);
+  assert.equal(leaves[2].label, "uniswap multicall");
+  assert.equal(protocolFunctions({ protocol: "uniswap", chain: 8453, params: { tokensIn: ["USDC"], tokensOut: ["WETH"] } }).contracts[0], ROUTER);
+});

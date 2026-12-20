@@ -18,6 +18,7 @@
 //! - `conditions`: Zodiac-style permissions (target, function, parameter conditions) in a tree.
 //! - `role_tree`: roles as Merkle leaves, and wallet paths that name no vault.
 //! - `shielded_vaults`: multisigs that are only commitments; owners' approvals checked in proofs.
+pub mod bitcoin;
 pub mod conditions;
 pub mod email;
 pub mod eth_tx;

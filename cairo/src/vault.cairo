@@ -25,6 +25,8 @@ pub const SIGNER_ETHEREUM: u8 = 1;
 pub const SIGNER_PASSKEY: u8 = 2;
 /// An email guardian (`email` module): DKIM-signed email whose subject holds the digest.
 pub const SIGNER_EMAIL: u8 = 3;
+/// A Bitcoin wallet (`bitcoin` module): BIP-137 message signature of the digest.
+pub const SIGNER_BITCOIN: u8 = 4;
 pub const OWNER_STARKNET: u8 = SIGNER_STARKNET;
 pub const OWNER_ETHEREUM: u8 = SIGNER_ETHEREUM;
 pub const OWNER_PASSKEY: u8 = SIGNER_PASSKEY;
@@ -245,6 +247,9 @@ pub fn is_valid_signer_signature(signer: Owner, digest: felt252, signature: Span
                 && crate::webauthn::verify(signer.id, digest, @webauthn),
             None => false,
         };
+    }
+    if signer.kind == SIGNER_BITCOIN {
+        return crate::bitcoin::verify_bitcoin_approval(signer.id, digest, signature);
     }
     if signer.kind == SIGNER_EMAIL {
         let mut data = signature;

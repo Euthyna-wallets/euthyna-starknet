@@ -251,18 +251,20 @@ fn from_address(header: @ByteArray, at: u32) -> ByteArray {
 }
 
 fn hex_digest(digest: felt252) -> ByteArray {
-    let v: u256 = digest.into();
+    // 64 nibbles, lowest first, then written highest first.
+    let mut v: u256 = digest.into();
+    let mut nibbles: Array<u8> = array![];
+    let mut i: u32 = 0;
+    while i != 64 {
+        nibbles.append((v % 16).try_into().unwrap());
+        v /= 16;
+        i += 1;
+    }
     let mut out: ByteArray = "0x";
-    let mut i: u32 = 64;
-    while i != 0 {
-        i -= 1;
-        let mut d = v;
-        let mut k = 0;
-        while k != i {
-            d /= 16;
-            k += 1;
-        }
-        let nibble: u8 = (d % 16).try_into().unwrap();
+    let mut k: u32 = 64;
+    while k != 0 {
+        k -= 1;
+        let nibble = *nibbles[k];
         out.append_byte(if nibble < 10 {
             nibble + 48
         } else {
