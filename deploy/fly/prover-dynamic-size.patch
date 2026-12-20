@@ -1,0 +1,78 @@
+diff --git a/crates/starknet_transaction_prover/src/proving/prover.rs b/crates/starknet_transaction_prover/src/proving/prover.rs
+index f4be0185c..925abbf1e 100644
+--- a/crates/starknet_transaction_prover/src/proving/prover.rs
++++ b/crates/starknet_transaction_prover/src/proving/prover.rs
+@@ -7,7 +7,7 @@ use std::sync::Arc;
+ 
+ use cairo_vm::types::builtin_name::BuiltinName;
+ use cairo_vm::vm::runners::cairo_pie::CairoPie;
+-use privacy_prove::{privacy_recursive_prove, RecursiveProverPrecomputes};
++use privacy_prove::{privacy_recursive_prove, privacy_recursive_prove_large, RecursiveProverPrecomputes};
+ use starknet_api::transaction::fields::Proof;
+ use starknet_proof_verifier::ProgramOutput;
+ 
+@@ -32,23 +32,54 @@ pub(crate) async fn prove(
+     cairo_pie: CairoPie,
+     precomputes: Arc<RecursiveProverPrecomputes>,
+ ) -> Result<ProverOutput, ProvingError> {
++    // Euthyna: the size is chosen per transaction. The small (precomputed, fast) prover has a fixed
++    // trace size; a transaction that does not fit, or uses builtins it lacks, goes to the large
++    // prover, whose proofs the same network verifier accepts.
+     let unsupported_builtins =
+         unsupported_builtin_usage(&cairo_pie.execution_resources.builtin_instance_counter);
+-    if !unsupported_builtins.is_empty() {
+-        return Err(ProvingError::UnsupportedBuiltins { unsupported_builtins });
+-    }
++    let n_steps = cairo_pie.execution_resources.n_steps;
++    let small_fits = unsupported_builtins.is_empty() && n_steps < small_prover_max_steps();
++    let proof_output = if small_fits {
++        let pie = cairo_pie.clone();
++        let small = spawn_blocking_in_current_span(move || {
++            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                privacy_recursive_prove(pie, precomputes).map_err(|e| e.to_string())
++            }))
++            .unwrap_or_else(|_| Err("the small prover panicked".to_string()))
++        })
++        .await
++        .map_err(ProvingError::TaskJoin)?;
++        match small {
++            Ok(out) => ProverOutput {
++                proof: Proof::from(out.proof),
++                program_output: ProgramOutput::from(out.output_preimage),
++            },
++            Err(error) => {
++                tracing::info!(n_steps, %error, "small prover failed, proving with the large prover");
++                prove_large(cairo_pie).await?
++            }
++        }
++    } else {
++        tracing::info!(n_steps, ?unsupported_builtins, "proving with the large prover");
++        prove_large(cairo_pie).await?
++    };
++    Ok(proof_output)
++}
++
++/// Steps above which the small prover is not even tried (`SMALL_PROVER_MAX_STEPS`; by default it is
++/// always tried first, and the large prover takes over only if it fails).
++fn small_prover_max_steps() -> usize {
++    std::env::var("SMALL_PROVER_MAX_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX)
++}
+ 
+-    let proof_output = spawn_blocking_in_current_span(move || {
+-        privacy_recursive_prove(cairo_pie, precomputes).map_err(|e| e.to_string())
++async fn prove_large(cairo_pie: CairoPie) -> Result<ProverOutput, ProvingError> {
++    let out = spawn_blocking_in_current_span(move || {
++        privacy_recursive_prove_large(cairo_pie).map_err(|e| e.to_string())
+     })
+     .await
+     .map_err(ProvingError::TaskJoin)?
+     .map_err(ProvingError::ProverExecution)?;
+-
+-    let proof = Proof::from(proof_output.proof);
+-    let program_output = ProgramOutput::from(proof_output.output_preimage);
+-
+-    Ok(ProverOutput { proof, program_output })
++    Ok(ProverOutput { proof: Proof::from(out.proof), program_output: ProgramOutput::from(out.output_preimage) })
+ }
+ 
+ /// The builtins that `privacy_recursive_prove` fails to prove, in report order. The privacy

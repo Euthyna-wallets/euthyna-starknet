@@ -6,10 +6,10 @@ use euthyna_starknet::wallets::{solana_owner_id, starknet_wallet_message_hash, v
 
 const DIGEST: felt252 = 0x1234abcd;
 const ACCOUNT: felt252 = 0x5ca1ab1e;
-const SOL_ID: felt252 = 0x29b6b077fc1d15f3f908c68eaad2f3f157b40fc9c31b75d19c0b751db2dbd89;
+const SOL_ID: felt252 = 0x6ad4a1f3d0cdff44362c0d038c97f6b58e5de6d6f6335878352cd6fdddf7763;
 
 fn sol_sig() -> Array<felt252> {
-    array![0xd0224ab71a016baf8520a332c9778737, 0xd04ab232742bb4ab3a1368bd4615e4e6, 0x3d1067c8bf45d23c644c0f32e55ca45, 0x3d60f37d62c65310359f45bc27d0f8d3, 0x20c269d93b71131dede95b4068c6e605, 0x887a308e80c1ce58a391d0379340d3df]
+    array![0xe6e41546bd68133aabb42b7432b24ad0, 0x378777c932a32085af6b011ab74a22d0, 0xa05d04dcc4e14d0b58473b7c722913aa, 0x4dd66d0ad6c644dd62f5613f3b6644e7, 0xd3f8d027bc459f351053c6627df3603d, 0x45ca552ef3c044c6235df48b7c06d103, 0xdfd3409337d091a358cec1808e307a88, 0x5e6c668405be9ed1d13713bd969c220]
 }
 
 #[test]

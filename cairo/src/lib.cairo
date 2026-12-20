@@ -20,6 +20,7 @@
 //! - `shielded_vaults`: multisigs that are only commitments; owners' approvals checked in proofs.
 pub mod bitcoin;
 pub mod conditions;
+pub mod ed25519;
 pub mod email;
 pub mod eth_tx;
 pub mod fact_registry;

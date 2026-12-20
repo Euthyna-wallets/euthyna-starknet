@@ -106,8 +106,9 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   was refused by the proof (`PARAMETER_NOT_ALLOWED`); the allowed one (recipient = the role's own
   wallet on Arbitrum Sepolia) was proved (24 s), signed by NEAR, mined on Base Sepolia and filled on
   Arbitrum Sepolia into that wallet. Proofs run with 4 threads here (memory: up to ~26 GB with 16).
-- **Owners of every kind** (2026-12-20): hub v8 `0x02376039…9dd3`, shielded vaults `0x0670e183…b11d`,
-  gate `0x00f380ec…850d`, NEAR arm `signer-v10.euthyna-sn-377231.testnet` (keys deleted).
+- **Owners of every kind** (2026-12-20): hub v9 `0x00c4bfea…2542`, shielded vaults `0x018f19ab…849f`,
+  gate `0x01a0198a…14dc`, NEAR arm `signer-v11.euthyna-sn-377231.testnet` (keys deleted). A native
+  Solana approval (ed25519 in the proof, 1.45M steps) proved in 31 s.
   `wallets_live.mjs`: a payment approved by an Ethereum, a Starknet (Braavos-style account asked
   inside the proof) and a Solana wallet, 3 of 3. `email_guardian_live.mjs`: a mailbox enrolled by
   a real DKIM-signed email, then a recovery approved by a second email, proved, applied.

@@ -22,7 +22,8 @@ export function base58Encode(bytes) {
   return out;
 }
 const felt = (x) => "0x" + BigInt(x).toString(16);
-const split = (buf) => { const n = BigInt("0x" + toHex(buf)); return [felt(n & ((1n << 128n) - 1n)), felt(n >> 128n)]; };
+const le = (buf) => BigInt("0x" + (Buffer.from(buf).reverse().toString("hex") || "0"));
+const splitN = (n) => [felt(n & ((1n << 128n) - 1n)), felt(n >> 128n)];
 
 // ── Starknet wallets ──
 export const STARKNET_CHAINS = { SN_SEPOLIA: shortString.encodeShortString("SN_SEPOLIA"), SN_MAIN: shortString.encodeShortString("SN_MAIN") };
@@ -59,28 +60,23 @@ export const solanaMessage = (digest) => "0x" + BigInt(digest).toString(16).padS
 export function solanaOwnerId(address) {
   const key = base58Decode(address);
   if (key.length !== 32) throw new Error("a Solana address is 32 bytes");
-  const [lo, hi] = split(key);
+  const [lo, hi] = splitN(le(key));
   return felt(hash.computePoseidonHashOnElements([shortString.encodeShortString("EUTHYNA_SOL_OWNER_V1"), lo, hi]));
 }
 const sigBytes = (signature) => (signature instanceof Uint8Array ? Buffer.from(signature) : /^[0-9a-fA-F]{128}$/.test(signature) ? Buffer.from(signature, "hex") : /^[A-Za-z0-9+/=]{86,88}$/.test(signature) && signature.includes("=") ? Buffer.from(signature, "base64") : base58Decode(signature));
 export function verifySolanaMessage(address, message, signature) {
   try { return ed25519.verify(sigBytes(signature), Buffer.from(message), base58Decode(address)); } catch { return false; }
 }
+/** Cairo `verify_solana_approval` input: key, its x-coordinate, R, S (little-endian numbers). */
 export function solanaSignatureFelts(address, signature) {
   const s = sigBytes(signature);
   if (s.length !== 64) throw new Error("an ed25519 signature is 64 bytes");
-  return [...split(base58Decode(address)), ...split(s.subarray(0, 32)), ...split(s.subarray(32))];
+  const key = base58Decode(address);
+  const x = ed25519.Point.fromHex(toHex(key)).toAffine().x;
+  return [...splitN(le(key)), ...splitN(x), ...splitN(le(s.subarray(0, 32))), ...splitN(le(s.subarray(32)))];
 }
 export function signSolanaMessage(secret, message) {
   return Buffer.from(ed25519.sign(Buffer.from(message), Buffer.from(secret, "hex"))).toString("hex");
 }
 export const solanaAddress = (secret) => base58Encode(ed25519.getPublicKey(Buffer.from(secret, "hex")));
 
-/** The message whose (deterministic) ed25519 signature gives a Solana wallet its approval key. */
-export const solanaKeyMessage = (address) => `Euthyna approval key for the Solana wallet ${address}.\n\nSign this only on app.euthyna.io: this signature approves for your wallet in Euthyna.`;
-export const solanaBindingMessage = (address, key) => `Euthyna owner: ${address} key ${key.toLowerCase()}`;
-/** The approval key (secp256k1, hex) from the signature of solanaKeyMessage. */
-export async function solanaApprovalKey(signatureBytes) {
-  const { keccak256 } = await import("viem");
-  return keccak256(Uint8Array.from(signatureBytes));
-}
