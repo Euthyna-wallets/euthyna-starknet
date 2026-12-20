@@ -67,14 +67,13 @@ export function starknetSigner(s, what) {
   return { owner: v.owner(5, id), identity: `snw:0x${id.toString(16)}`, display: `0x${id.toString(16).padStart(64, "0")}` };
 }
 
-/** A Solana wallet. ed25519 is too heavy for the privacy prover (its trace is bounded), so the wallet
- *  approves through a key derived from one deterministic signature of `solanaKeyMessage(address)`
- *  (an Ethereum-style secp256k1 key, checked in the proof like an Ethereum owner). The wallet
- *  binds that key to itself by signing "Euthyna owner: <address> key <key address>". */
+/** A Solana wallet that signed the message "Euthyna owner: <address>". It approves by signing
+ *  "0x<digest>"; the proof checks the ed25519 signature (cairo/src/wallets.cairo). */
 export function solanaSigner(s, what) {
-  if (!s?.address || !s?.signature || !/^0x[0-9a-fA-F]{40}$/.test(s.key ?? "")) throw bad(`${what}.solana: { address, key, signature } of "Euthyna owner: <address> key <key>"`);
-  if (!wo.verifySolanaMessage(s.address, wo.solanaBindingMessage(s.address, s.key), s.signature)) throw bad(`${what}.solana: the signature is not from ${s.address}`);
-  return { owner: v.owner(v.OWNER_ETHEREUM, s.key), identity: `eth:${s.key.toLowerCase()}`, display: s.address, via: "solana" };
+  if (!s?.address || !s?.signature) throw bad(`${what}.solana: { address, signature } of "Euthyna owner: <address>"`);
+  if (!wo.verifySolanaMessage(s.address, `Euthyna owner: ${s.address}`, s.signature)) throw bad(`${what}.solana: the signature is not from ${s.address}`);
+  const id = BigInt(wo.solanaOwnerId(s.address));
+  return { owner: v.owner(6, id), identity: `sol:0x${id.toString(16)}`, display: s.address };
 }
 
 const ethOwner = (o, what) => {
@@ -361,7 +360,7 @@ export class VaultApi {
     return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
-  async approve(vaultId, id, { address, signature, signer, bitcoin, starknet }) {
+  async approve(vaultId, id, { address, signature, signer, bitcoin, starknet, solana }) {
     const p = this.rawProposal(vaultId, id);
     let who = signer ?? { kind: 1, id: address };
     let felts;
@@ -370,6 +369,11 @@ export class VaultApi {
       if (!Array.isArray(starknet.signature) || !(await this.verifyStarknet(starknet.address, `0x${BigInt(p.digest).toString(16)}`, starknet.signature))) throw unprocessable("approval_refused", "starknet: the account does not accept this signature");
       who = { kind: 5, id: BigInt(starknet.address) };
       felts = wo.starknetSignatureFelts(starknet.signature);
+    } else if (solana) {
+      const message = wo.solanaMessage(p.digest);
+      if (!solana.address || !wo.verifySolanaMessage(solana.address, message, solana.signature)) throw unprocessable("approval_refused", `solana: not a signature of "${message}" by ${solana.address}`);
+      who = { kind: 6, id: BigInt(wo.solanaOwnerId(solana.address)) };
+      felts = wo.solanaSignatureFelts(solana.address, solana.signature);
     } else if (bitcoin) {
       // BIP-137 signature of the digest as a message: the key recovered is the owner.
       const message = btc.bitcoinMessage(p.digest);

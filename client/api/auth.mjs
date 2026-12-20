@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { ec, hash } from "starknet";
 import { verifyMessage } from "viem";
 import { bitcoinAddresses, bitcoinOwnerId, recoverBitcoinSigner } from "../bitcoin_owner.mjs";
-import { starknetApprovalTypedData, textDigest, verifyStarknetWallet } from "../wallet_owners.mjs";
+import { base58Decode, solanaOwnerId, starknetApprovalTypedData, textDigest, verifySolanaMessage, verifyStarknetWallet } from "../wallet_owners.mjs";
 import { forbidden, unauthorized, bad } from "./http.mjs";
 import { newId } from "./store.mjs";
 
@@ -24,7 +24,13 @@ const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const b64u = (s) => Buffer.from(s).toString("base64url");
 
 /** `eth:0x…` (lowercase) or `stark:0x…` (the role key's public key). */
-export function identityOf({ address, starkKey, bitcoinAddress, starknetAddress }) {
+export function identityOf({ address, starkKey, bitcoinAddress, starknetAddress, solanaAddress }) {
+  if (solanaAddress) {
+    let ok = false;
+    try { ok = base58Decode(solanaAddress).length === 32; } catch {}
+    if (!ok) throw bad("solanaAddress: a Solana address (base58)");
+    return `soladdr:${solanaAddress}`;
+  }
   if (starknetAddress) {
     if (!/^0x[0-9a-fA-F]{1,64}$/.test(starknetAddress)) throw bad("starknetAddress: a Starknet account address");
     return `snw:0x${BigInt(starknetAddress).toString(16)}`;
@@ -48,6 +54,7 @@ export const ownerIdentity = (o) => {
   if (kind === 4n) return `btc:0x${BigInt(o.id).toString(16)}`;
   if (kind === 3n) return `email:0x${BigInt(o.id).toString(16)}`;
   if (kind === 5n) return `snw:0x${BigInt(o.id).toString(16)}`;
+  if (kind === 6n) return `sol:0x${BigInt(o.id).toString(16)}`;
   return `kind${kind}:0x${BigInt(o.id).toString(16)}`;
 };
 
@@ -102,6 +109,9 @@ export class Auth {
       const digest = textDigest(message);
       const sig = Array.isArray(signature) ? signature : [];
       ok = Boolean(this.starknet) && sig.length > 0 && (this.starknet.verify ? await this.starknet.verify(id, digest, sig) : await verifyStarknetWallet({ ...this.starknet, account: id, digest, signature: sig }));
+    } else if (kind === "soladdr") {
+      ok = verifySolanaMessage(id, message, signature ?? "");
+      if (ok) identity = `sol:0x${BigInt(solanaOwnerId(id)).toString(16)}`;
     } else if (kind === "btcaddr") {
       // A Bitcoin wallet signs the message (BIP-137): the key it recovers must be the address's.
       try {

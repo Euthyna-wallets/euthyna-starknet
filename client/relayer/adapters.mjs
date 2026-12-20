@@ -8,47 +8,35 @@ import { createPublicClient, http } from "viem";
 import { vaultWallet } from "../vault.mjs";
 import { RoleTree } from "../gate.mjs";
 import { ROLE_LEAF_SELECTOR, roleLeavesIn } from "../roles.mjs";
+import { gasPlanner } from "./gas.mjs";
 
 const expand = (p) => p.replace(/^~/, os.homedir());
-
-/** Fee caps: Sepolia public nodes cannot always estimate fees for Sierra 1.10 classes
- *  (see README), so the relayer bounds them from the current L2 gas price. */
-async function bounds(rpcUrl, l2 = 80_000_000n) {
-  const latest = await fetch(rpcUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_getBlockWithTxHashes", params: ["latest"] }),
-  }).then((r) => r.json());
-  // L1 prices move a lot on Sepolia (data gas from 2e9 to 9e10 fri): twice the current one.
-  const atLeast = (floor, price) => {
-    const twice = BigInt(price ?? 0) * 2n;
-    return twice > floor ? twice : floor;
-  };
-  return {
-    resourceBounds: {
-      l1_gas: { max_amount: 0n, max_price_per_unit: atLeast(70_000_000_000_000n, latest.result.l1_gas_price?.price_in_fri) },
-      l2_gas: { max_amount: l2, max_price_per_unit: (BigInt(latest.result.l2_gas_price.price_in_fri) * 105n) / 100n },
-      l1_data_gas: { max_amount: 20_000n, max_price_per_unit: atLeast(2_000_000_000n, latest.result.l1_data_gas_price?.price_in_fri) },
-    },
-  };
-}
 
 export async function makeAdapters(env) {
   const rpcUrl = env.STARKNET_RPC ?? "https://api.zan.top/public/starknet-sepolia";
   const provider = new RpcProvider({ nodeUrl: rpcUrl });
   const key = JSON.parse(fs.readFileSync(expand(env.STARKNET_KEY_FILE ?? "~/.starknet-credentials/sepolia-deployer.json"), "utf8"));
   const account = new Account({ provider, address: key.address, signer: key.private_key });
+  const gas = gasPlanner({
+    fetchBlock: () => provider.getBlockWithTxHashes("latest"),
+    estimate: async (calls, extra) => {
+      const e = await account.estimateInvokeFee(calls, { ...extra, skipValidate: true });
+      return { l2Gas: e.resourceBounds.l2_gas.max_amount, l1DataGas: e.resourceBounds.l1_data_gas.max_amount };
+    },
+    log: (m) => console.log(new Date().toISOString(), m),
+  });
+  /** Executes and waits; a revert is an error (so running out of gas is retried with more). */
+  const execute = (key, calls, extra = {}) => gas.send(key, calls, extra, async (resourceBounds) => {
+    const { transaction_hash } = await account.execute(calls, { ...extra, resourceBounds });
+    const receipt = await provider.waitForTransaction(transaction_hash);
+    if (receipt.execution_status && receipt.execution_status !== "SUCCEEDED") throw new Error(`reverted: ${receipt.revert_reason ?? transaction_hash}`);
+    return { transactionHash: transaction_hash, receipt };
+  });
 
   const starknet = {
     rpcUrl,
     async invoke(calls) {
-      const { transaction_hash } = await account.execute(
-        calls.map((c) => ({ ...c, calldata: c.calldata.map((x) => num.toHex(x)) })),
-        await bounds(rpcUrl, BigInt(env.INVOKE_GAS ?? 80_000_000)),
-      );
-      const receipt = await provider.waitForTransaction(transaction_hash);
-      if (receipt.execution_status && receipt.execution_status !== "SUCCEEDED") throw new Error(`reverted: ${receipt.revert_reason ?? transaction_hash}`);
-      return { transactionHash: transaction_hash, receipt };
+      return execute(`invoke:${calls.map((c) => c.entrypoint).join(",")}`, calls.map((c) => ({ ...c, calldata: c.calldata.map((x) => num.toHex(x)) })));
     },
     async finality(txHash) {
       return (await provider.getTransactionStatus(txHash)).finality_status;
@@ -113,20 +101,18 @@ export async function makeAdapters(env) {
     },
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
     async publish(calldata, { proof, proofFacts }) {
-      const { transaction_hash } = await account.execute({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts, ...(await bounds(rpcUrl, BigInt(env.PUBLISH_GAS ?? 1_200_000_000))) });
-      const r = await provider.waitForTransaction(transaction_hash);
-      if (r.execution_status !== "SUCCEEDED") throw new Error(`publish reverted: ${r.revert_reason}`);
-      lastBlock = (await minedIn(transaction_hash)).block_number;
-      return { transactionHash: transaction_hash, blockNumber: lastBlock };
+      const { transactionHash } = await execute("shielded:publish_batch", { contractAddress: env.SHIELDED_VAULTS, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts });
+      lastBlock = (await minedIn(transactionHash)).block_number;
+      return { transactionHash, blockNumber: lastBlock };
     },
     async create(commitment, blob) {
-      const { transaction_hash } = await account.execute({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "create", calldata: [commitment, BigInt(blob.length), ...blob].map((x) => num.toHex(x)) }, await bounds(rpcUrl, 50_000_000n));
-      await provider.waitForTransaction(transaction_hash);
-      lastBlock = (await minedIn(transaction_hash)).block_number;
-      return { transactionHash: transaction_hash, blockNumber: lastBlock };
+      const { transactionHash } = await execute("shielded:create", { contractAddress: env.SHIELDED_VAULTS, entrypoint: "create", calldata: [commitment, BigInt(blob.length), ...blob].map((x) => num.toHex(x)) });
+      lastBlock = (await minedIn(transactionHash)).block_number;
+      return { transactionHash, blockNumber: lastBlock };
     },
   };
   const prover = {
+    gas,
     async prove({ block, virtualTx }) {
       const res = await fetch(env.PROVER_URL ?? "http://127.0.0.1:3000", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_proveTransaction", params: { block_id: { block_number: block }, transaction: virtualTx } }), signal: AbortSignal.timeout(900_000) });
       const out = await res.json();
@@ -146,11 +132,9 @@ export async function makeAdapters(env) {
     provingBlock: () => shielded.provingBlock(),
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
     async publish(calldata, { proof, proofFacts }) {
-      const { transaction_hash } = await account.execute({ contractAddress: GATE, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts, ...(await bounds(rpcUrl, BigInt(env.PUBLISH_GAS ?? 1_200_000_000))) });
-      const r = await provider.waitForTransaction(transaction_hash);
-      if (r.execution_status !== "SUCCEEDED") throw new Error(`publish reverted: ${r.revert_reason}`);
-      lastBlock = (await minedIn(transaction_hash)).block_number;
-      return { transactionHash: transaction_hash, receipt: r };
+      const { transactionHash, receipt } = await execute("gate:publish_batch", { contractAddress: GATE, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts });
+      lastBlock = (await minedIn(transactionHash)).block_number;
+      return { transactionHash, receipt };
     },
     async roleTree() {
       const latest = await provider.getBlockNumber();

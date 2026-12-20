@@ -15,6 +15,7 @@
 //           starknet.blockTimestamp(block) -> its timestamp (budget windows roll at it).
 import { num } from "starknet";
 import * as g from "../gate.mjs";
+import { virtualBounds } from "./gas.mjs";
 
 const ERC20_TRANSFER = "a9059cbb";
 
@@ -157,17 +158,17 @@ export class Bundler {
         return { seed: this.random.felt(), root: roots[this.random.int(roots.length)], domain: BigInt(t.domain), chain: BigInt(t.chain) };
       });
       const layout = randomLayout(items.length + padding, padding, this.random.int);
-      const virtualTx = {
+      const virtualTx = (l2) => ({
         type: "INVOKE", version: "0x3", sender_address: num.toHex(this.gate),
         calldata: g.authorizeBatchExecuteCalldata(this.gate, items.map((i) => i.request), { dummies, layout }).map((x) => num.toHex(x)),
         signature: [], nonce: "0x0",
-        resource_bounds: { l1_gas: { max_amount: "0x0", max_price_per_unit: "0x0" }, l2_gas: { max_amount: "0x3b9aca00", max_price_per_unit: "0x0" }, l1_data_gas: { max_amount: "0x0", max_price_per_unit: "0x0" } },
+        resource_bounds: virtualBounds(l2),
         tip: "0x0", paymaster_data: [], account_deployment_data: [], nonce_data_availability_mode: "L1", fee_data_availability_mode: "L1",
-      };
+      });
       const t0 = Date.now();
       let proved;
       try {
-        proved = await this.prover.prove({ block, virtualTx });
+        proved = this.prover.gas ? await this.prover.gas.prove(`gate:${items.length}`, (l2) => this.prover.prove({ block, virtualTx: virtualTx(l2) })) : await this.prover.prove({ block, virtualTx: virtualTx(1_000_000_000n) });
       } catch (e) {
         e.fromProver = true;
         throw e;

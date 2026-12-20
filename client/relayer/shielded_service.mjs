@@ -16,6 +16,7 @@ import * as sh from "../shielded.mjs";
 import { sealState } from "../state_box.mjs";
 import * as v from "../vault.mjs";
 import { evmTxHash } from "./core.mjs";
+import { virtualBounds } from "./gas.mjs";
 
 const hex = (x) => `0x${BigInt(x).toString(16)}`;
 const SIGNERS = { owners: "owners", guardians: "guardians" };
@@ -194,12 +195,13 @@ export class ShieldedService {
       const next = sh.nextState(p.state, p.action, { newSalt, now });
       const blob = await sealState({ state: next, recipients: p.recipients });
       const request = { state: p.state, action: p.action, approvals: p.approvals, newSalt, blobHash: sh.blobHash(blob) };
-      const virtualTx = {
+      const virtualTx = (l2) => ({
         type: "INVOKE", version: "0x3", sender_address: hex(this.contract), calldata: sh.authorizeActionsCalldata(this.contract, [request]).map(hex), signature: [], nonce: "0x0",
-        resource_bounds: { l1_gas: { max_amount: "0x0", max_price_per_unit: "0x0" }, l2_gas: { max_amount: "0x3b9aca00", max_price_per_unit: "0x0" }, l1_data_gas: { max_amount: "0x0", max_price_per_unit: "0x0" } },
+        resource_bounds: virtualBounds(l2),
         tip: "0x0", paymaster_data: [], account_deployment_data: [], nonce_data_availability_mode: "L1", fee_data_availability_mode: "L1",
-      };
-      const proved = await this.prover.prove({ block, virtualTx });
+      });
+      // The run's gas cap grows when the proved run needs more (prover.gas), none fixed.
+      const proved = this.prover.gas ? await this.prover.gas.prove(`shielded:${Object.keys(p.action)[0]}`, (l2) => this.prover.prove({ block, virtualTx: virtualTx(l2) })) : await this.prover.prove({ block, virtualTx: virtualTx(1_000_000_000n) });
       const entries = sh.decodeBatchMessage(proved.messages[0].payload);
       if (entries[0].newCommitment !== sh.stateCommitment(next)) throw new Error("next state mismatch");
       const published = await this.starknet.publish(sh.publishBatchCalldata(entries, [blob]), proved);
