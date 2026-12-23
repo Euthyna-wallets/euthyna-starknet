@@ -76,18 +76,21 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
     return ctx.principal.identity;
   };
   const by = (ctx) => (ctx.principal.kind === "key" ? `key:${ctx.principal.key.id}` : ctx.principal.identity);
-  const memberFor = (ctx) => {
+  /** Every role the signed-in member key holds (or the one of a member's API key). */
+  const membershipsOf = (ctx) => {
     const p = ctx.principal;
-    let list;
     if (p.kind === "key") {
       if (!p.key.memberId) throw forbidden("this key is not a member's key");
-      list = [store.get("members", p.key.memberId)].filter(Boolean);
-    } else if (p.identity.startsWith("stark:")) {
-      list = store.list("members", (m) => ["active", "paused", "pending"].includes(m.status) && `stark:0x${BigInt(m.publicKey).toString(16)}` === p.identity);
-    } else throw forbidden("sign in with the member's key, or use its API key");
+      return [store.get("members", p.key.memberId)].filter(Boolean);
+    }
+    if (p.identity.startsWith("stark:")) return store.list("members", (m) => ["active", "paused", "pending"].includes(m.status) && `stark:0x${BigInt(m.publicKey).toString(16)}` === p.identity);
+    throw forbidden("sign in with the member's key, or use its API key");
+  };
+  const memberFor = (ctx) => {
+    const list = membershipsOf(ctx);
     const wanted = ctx.req.headers["euthyna-member"] ?? ctx.query.get("member");
     const m = wanted ? list.find((x) => x.id === wanted) : list.length === 1 ? list[0] : null;
-    if (!m) throw list.length > 1 ? bad("several memberships: set the `Euthyna-Member` header") : forbidden("not a member");
+    if (!m) throw list.length > 1 ? bad(`several roles under this key: set the \`Euthyna-Member\` header (${list.map((x) => x.id).join(", ")}), see GET /v1/member/roles`) : forbidden("not a member");
     return m;
   };
   const page = (ctx, items) => paginate(items, ctx.query);
@@ -225,6 +228,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
     return { member: mine, account: store.get("vaults", m.vaultId)?.name ?? null, signing: leaf ? { chainId, gate: api.gate.address, leaf: leaf.leaf } : null, role: { id: role.id, name: role.name, spec: role.live ?? role.draft, permissions: leaf ? leaf.permissions.map((p, i) => ({ index: i, label: p.label, chain: p.chainId, target: p.target, selector: `0x${Number(p.selector ?? 0).toString(16).padStart(8, "0")}` })) : [] } };
   };
   r.add("GET", "/v1/member", (ctx) => memberRole(memberFor(ctx)), { auth: "member", tag: "Member", summary: "My role: what I may do, my budget, my wallet" });
+  r.add("GET", "/v1/member/roles", async (ctx) => ({ data: await Promise.all(membershipsOf(ctx).map((m) => memberRole(m))) }), { auth: "member", tag: "Member", summary: "Every role my key holds (one key, several roles): pick one with the `Euthyna-Member` header" });
   r.add("GET", "/v1/member/balances", async (ctx) => {
     const m = memberFor(ctx);
     return { data: await api.balancesOf(store.get("roles", m.roleId).wallet.address, ctx.query.get("chain") ?? undefined) };

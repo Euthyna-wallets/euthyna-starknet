@@ -108,14 +108,20 @@ async function mcp() {
   let cfg = await refresh().catch(() => load());
   const baseUrl = apiOf(cfg);
   const pkg = await packageUrl(baseUrl);
-  const { server, addMember, addAdmin, safe, z } = euthynaServer({
+  const { server, addMember, addAdmin, safe, z, forgetRoles } = euthynaServer({
     baseUrl,
     version: VERSION,
     memberConfig: (privateKey) => ({ command: "npx", args: ["-y", pkg ?? "euthyna-agent", "mcp"], env: { EUTHYNA_API_URL: baseUrl, EUTHYNA_MEMBER_KEY: privateKey, EUTHYNA_HOME: path.join(home(), "agents", short(privateKey).replace(/…/, "-")) } }),
   });
+  let activeRoles = -1;
   const activate = () => {
-    const m = (cfg.connections ?? []).find((c) => c.kind === "member" && c.status === "active");
-    if (env.EUTHYNA_MEMBER_KEY || m) addMember(new EuthynaClient({ baseUrl, memberKey: env.EUTHYNA_MEMBER_KEY ?? cfg.key.privateKey, member: env.EUTHYNA_MEMBER ?? m?.member }));
+    // Every role this agent holds, with its one key; new ones are found when it asks (fresh).
+    const members = (cfg.connections ?? []).filter((c) => c.kind === "member" && c.status === "active");
+    if (members.length !== activeRoles) {
+      activeRoles = members.length;
+      forgetRoles();
+    }
+    if (env.EUTHYNA_MEMBER_KEY || members.length) addMember(new EuthynaClient({ baseUrl, memberKey: env.EUTHYNA_MEMBER_KEY ?? cfg.key.privateKey, ...(env.EUTHYNA_MEMBER ? { member: env.EUTHYNA_MEMBER } : {}) }));
     const k = (cfg.connections ?? []).find((c) => c.kind === "key" && c.status === "active" && c.apiKey);
     if (env.EUTHYNA_ADMIN_KEY || k) addAdmin(new EuthynaClient({ baseUrl, apiKey: env.EUTHYNA_ADMIN_KEY ?? k.apiKey }), env.EUTHYNA_VAULT ?? k?.vault);
   };

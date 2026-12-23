@@ -74,7 +74,7 @@ const intents = new Intents({ chains, payees: (vaultId, id) => api.usablePayee(v
 api = new VaultApi({
   store, events, intents, chains, shielded, relayer, boxKey, bank,
   // What tokens are worth when a role is made: Pragma's oracle, public prices, the chain's pools.
-  prices: new Prices({ quote: (asset) => poolPrice(intents, asset), ...(env.STARKNET_MAINNET_RPC ? { starknetRpc: env.STARKNET_MAINNET_RPC } : {}), log }), solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
+  prices: new Prices({ quote: (asset) => poolPrice(intents, asset), ...(env.STARKNET_MAINNET_RPC ? { starknetRpc: env.STARKNET_MAINNET_RPC } : {}), ...(env.COINGECKO_API_KEY ? { coingecko: { key: env.COINGECKO_API_KEY, plan: env.COINGECKO_PLAN ?? "demo" } } : {}), log }), solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
   gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submitMany: (build) => bundler.submitMany(build), prices: gateChain.prices, isBudgetNote: gateChain.isBudgetNote, refreshPrices: (rules) => publishLane(() => gateChain.refreshPrices(rules)) },
 });

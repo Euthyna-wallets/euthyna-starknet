@@ -146,8 +146,9 @@ Rules that do not depend on the role:
   their maximum. No other cap is needed; `limits.maxValuePerTx` and `limits.maxNetworkFee` (ETH)
   add one per transaction, `limits.finalityAboveUsd` makes large payments wait for Ethereum.
 - Prices are found, not typed. When a role is made (and each time it is proposed), the service looks
-  for the price of each token its budget counts: Pragma's oracle (ETH, BTC), else public market prices
-  by token address, else the chain's own Uniswap pools. The role's `prices` says which, from where and
+  for the price of each token its budget counts: Pragma's oracle (ETH, BTC), else CoinGecko by token
+  address (when the service has a key: `COINGECKO_API_KEY`, `COINGECKO_PLAN=demo|pro`), else public
+  market prices by token address (DefiLlama), else the chain's own Uniswap pools. The role's `prices` says which, from where and
   when. The owners approve them with the role.
   - A token with a live price on Starknet (`live: true`) counts at that price when the proof is made.
   - The others count at the price the owners approved: the budget then amounts to a number of tokens.
@@ -187,6 +188,11 @@ POST /v1/member/requests/:id/signature { r, s }      (the member's Stark signatu
 - `GET /v1/member` returns the role, permissions, budget left and wallet.
 - `GET /v1/member/balances` returns the wallet's balances.
 - With the client, `agent.member.send(intent)` creates and signs the request in one call.
+- One key can hold several roles (one per role; each request names its role's leaf, so a signature
+  for one role is worth nothing for another, and each role keeps its own budget).
+  `GET /v1/member/roles` lists them; the `Euthyna-Member: mem_…` header (or `agent.as("mem_…")`)
+  picks one. The MCP server serves them all: without `role`, a request goes under the role whose
+  rules allow it.
 
 ## Outside the rules: the owners decide
 
@@ -380,7 +386,8 @@ wallet address from it and from the NEAR contracts it pins (`verify.mjs isWallet
 sends funds there.
 
 `POST …/pairings/:id/cancel` refuses the agent: its proposal is cancelled and the role made for it
-deleted. `GET /v1/agent` gives the current package and command. Claims are limited to 20 codes per
+deleted. `GET /v1/agent` gives the current package and command. An agent that already has a key takes another
+role with another code: the same key, a new role. Claims are limited to 20 codes per
 address every 10 minutes.
 
 ## Agents over MCP

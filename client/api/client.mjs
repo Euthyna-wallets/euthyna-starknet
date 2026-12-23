@@ -88,6 +88,13 @@ export class EuthynaClient {
     this.member = memberApi(this);
   }
 
+  /** The same member key, acting under one of its roles (`mem_…`). */
+  as(member) {
+    const c = new EuthynaClient({ baseUrl: this.baseUrl, apiKey: this.apiKey, token: this.token, memberKey: this.memberKey, member, fetch: this.fetchFn });
+    c.ownToken = this.ownToken;
+    return c;
+  }
+
   /** Owner sign-in: `account` = { address, signMessage({ message }) } (viem account or wallet client). */
   static async signIn({ baseUrl, account, fetch: f }) {
     const c = new EuthynaClient({ baseUrl, fetch: f });
@@ -294,6 +301,8 @@ function memberApi(c) {
   };
   const api = {
     me: () => c.get("/v1/member"),
+    /** Every role this key holds: [{ member, role, signing, ... }] (one key, several roles). */
+    roles: () => c.get("/v1/member/roles"),
     balances: (chain) => c.get(`/v1/member/balances${q({ chain })}`),
     /** Checks without asking: every check the proof would make. */
     check: (intent) => c.post("/v1/member/requests", { intent, dryRun: true }),

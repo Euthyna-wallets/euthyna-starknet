@@ -306,3 +306,31 @@ test("prices: the oracle, then the market, then the chain's pools; unknown stays
   assert.equal(decimal(0.00000385), "0.00000385");
   assert.equal(decimal(46762.5949488), "46762.5949488");
 });
+
+test("prices: CoinGecko with its key, before the public market prices", async () => {
+  const at = Math.floor(NOW);
+  const asked = [];
+  const p = new Prices({
+    now: () => NOW * 1000, oracle: async () => null, coingecko: { key: "CG-test", plan: "pro" },
+    fetch: async (url, init) => {
+      asked.push({ url: String(url), key: init?.headers?.["x-cg-pro-api-key"] });
+      if (String(url).includes("token_price/base")) return new Response(JSON.stringify({ "0xaaa": { usd: 0.25, last_updated_at: at } }));
+      if (String(url).includes("simple/price?ids=ethereum")) return new Response(JSON.stringify({ ethereum: { usd: 1516.1, last_updated_at: at } }));
+      if (String(url).includes("token_price/solana")) return new Response(JSON.stringify({ jupyiwryjfskuphf3ewpweyzxlmhlnvypn: {} }));
+      return new Response(JSON.stringify({ coins: {} }));
+    },
+  });
+  const a = await p.of({ key: "a", address: "0xAAA", chainId: 8453, decimals: 18 });
+  assert.deepEqual([a.usd, a.source], ["0.25", "coingecko"]);
+  assert.equal(asked[0].key, "CG-test");
+  assert.match(asked[0].url, /^https:\/\/pro-api\.coingecko\.com\/api\/v3\/simple\/token_price\/base\?contract_addresses=0xAAA/);
+  // The chain's own coin; a test network's coin is the real one's.
+  assert.deepEqual([(await p.of({ key: "eth", address: null, chainId: 84532, symbol: "ETH", decimals: 18 })).usd], ["1516.1"]);
+  // Nothing at CoinGecko: the next source is asked (here none).
+  assert.equal(await p.of({ key: "z", address: "0xzzz", chainId: 8453, decimals: 18 }), null);
+  // Without a key, CoinGecko is never called.
+  const calls = [];
+  const q = new Prices({ now: () => NOW * 1000, oracle: async () => null, fetch: async (url) => { calls.push(String(url)); return new Response(JSON.stringify({ coins: {} })); } });
+  await q.of({ key: "a", address: "0xaaa", chainId: 8453, decimals: 18 });
+  assert.ok(calls.every((u) => !u.includes("coingecko")));
+});
