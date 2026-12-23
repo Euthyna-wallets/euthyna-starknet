@@ -50,8 +50,8 @@ export function agentBuild(dir = path.join(path.dirname(fileURLToPath(import.met
   }
 }
 
-/** The client's address as Fly (or Cloudflare) saw it: claims are counted per address. */
-const clientIp = (req) => String(req.headers["fly-client-ip"] ?? req.headers["cf-connecting-ip"] ?? req.socket?.remoteAddress ?? "?");
+/** The client's address (through Cloudflare, the one it saw): claims are counted per address. */
+const clientIp = (req) => String(req.headers["cf-connecting-ip"] ?? req.headers["fly-client-ip"] ?? req.socket?.remoteAddress ?? "?");
 
 export function createApp({ api, auth, events, guardians = null, inboundSecret = null, recoveryAddress = "proof@recover.euthyna.io", cors = "*", version = "1.0.0", publicUrl = "https://api.euthyna.io", agent = agentBuild() }) {
   const r = new Router();
@@ -100,7 +100,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("POST", "/v1/protocols/:id/functions", (ctx) => protocolFunctions({ ...ctx.body, protocol: ctx.params.id }, { chains: api.chains }), { auth: "any", tag: "Roles", summary: "A protocol's functions for these parameters: what each enforces, its parameters", body: { chain: 8453, params: { tokensIn: ["USDC"], tokensOut: ["WETH"] }, functions: ["exactInputSingle"] } });
   r.add("GET", "/v1/abi/:chain/:address", async (ctx) => {
     if (!/^0x[0-9a-fA-F]{40}$/.test(ctx.params.address)) throw bad("address: an EVM address");
-    return contractAbi(ctx.params.chain, ctx.params.address);
+    return contractAbi(ctx.params.chain, ctx.params.address, { raw: ctx.query.get("abi") === "1" });
   }, { auth: "any", tag: "Roles", summary: "A verified contract's functions (Sourcify, through proxies), for custom permissions" });
   r.add("GET", "/v1/events/types", () => ({ data: EVENT_TYPES }), { auth: "public", tag: "Webhooks", summary: "Event types" });
   r.add("POST", "/v1/auth/challenge", (ctx) => auth.challenge(ctx.body), { auth: "public", tag: "Auth", summary: "Get a sign-in message", body: { address: "0x… (owner, Ethereum)", bitcoinAddress: "bc1q… (owner, Bitcoin)", starknetAddress: "0x… (owner, Starknet wallet)", starkKey: "0x… (member)" } });
@@ -122,6 +122,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   }, { auth: "any", tag: "Vaults", summary: "Create a vault (hidden: only its commitment goes on chain)", body: { name: "Treasury", owners: [{ address: "0x…", name: "Alex" }], threshold: 2, guardians: [{ address: "0x…" }], guardianThreshold: 1, adminDelayHours: 24, recoveryDelayDays: 7, boxKey: "0x… your own box key (reads the state from the chain)" } });
   r.add("GET", "/v1/vaults/:vault", (ctx) => api.vaultView(vaultFor(ctx, "read")), { tag: "Vaults", scope: "read", summary: "A vault: owners, threshold, guardians, wallets" });
   r.add("PATCH", "/v1/vaults/:vault", (ctx) => { const doc = vaultFor(ctx, "manage"); return api.rename(doc.id, ctx.body, { owner: ctx.scopes.has("owner") }); }, { tag: "Vaults", scope: "manage", summary: "Rename, name owners (labels only)", body: { name: "Treasury", names: { "eth:0x…": "Alex" } } });
+  r.add("GET", "/v1/vaults/:vault/state", (ctx) => { const doc = vaultFor(ctx, "approve"); person(ctx); return { state: toWire(doc.state) }; }, { tag: "Vaults", scope: "owner", summary: "The account's current state (owners and guardians, their own session): the device checks its wallets and owners itself (verify.mjs isWalletOf)" });
   r.add("POST", "/v1/vaults/:vault/box-keys", (ctx) => { const doc = vaultFor(ctx, "approve"); return api.addBoxKey(doc.id, person(ctx), ctx.body.boxKey); }, { tag: "Vaults", scope: "owner", summary: "Give my own box key: the next states are sealed for it too", body: { boxKey: "0x…" } });
   r.add("GET", "/v1/vaults/:vault/balances", (ctx) => ({ data: api.balances(vaultFor(ctx, "read").id, { chain: ctx.query.get("chain") ?? undefined }) }), { tag: "Vaults", scope: "read", summary: "Balances of the vault's wallet, per chain" });
 
