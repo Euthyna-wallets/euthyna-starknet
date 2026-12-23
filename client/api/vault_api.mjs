@@ -470,8 +470,12 @@ export class VaultApi {
     const built = await this.intents.build(doc.id, body, { from, minNonce: this.nextNonce(from, chainId) });
     const { tx, view, signingHash } = built;
     const action = { SignEvm: { walletSecret: this.walletSecretOf(doc.state), tx } };
-    const title = bank ? `Pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
-    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}), ...(app ? { app } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
+    // A call without data sends the chain's coin: said as a payment.
+    const coin = !view.data || view.data === "0x";
+    const named = (to) => this.payeeAt(doc.id, to)?.name ?? doc.state.config.owners.map((o) => this.personOf(doc, o)).find((o) => o.address?.toLowerCase() === String(to).toLowerCase())?.name ?? short(to);
+    const said = bank ? `Pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : coin ? `Send ${formatUnits(BigInt(tx.value), 18)} ${this.chains[chainId]?.symbol ?? "ETH"} to ${named(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
+    const title = app?.name ? `${said} · ${app.name}` : said;
+    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" || coin ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}), ...(app ? { app } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
   /** A message a dApp asks the account's EVM wallet to sign (`personal_sign`, EIP-712): read in
