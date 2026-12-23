@@ -14,6 +14,10 @@ const readRaw = (req, limit = 1_000_000) =>
 // The Euthyna API over HTTP: every route, who may call it, and the OpenAPI document built from the
 // same table (GET /v1/openapi.json). See docs/API.md.
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Pairings, TEMPLATES } from "./pairings.mjs";
 import { Auth, need, publicKey, scopesOn, identityOf } from "./auth.mjs";
 import { publicChain } from "./chains.mjs";
 import { EVENT_TYPES, publicWebhook } from "./events.mjs";
@@ -35,8 +39,23 @@ import { openapi } from "./openapi.mjs";
 import { contractAbi } from "./abi.mjs";
 
 /** `api`: VaultApi; `auth`: Auth; `events`: Events; `cors`: allowed origin(s). */
-export function createApp({ api, auth, events, guardians = null, inboundSecret = null, recoveryAddress = "proof@recover.euthyna.io", cors = "*", version = "1.0.0" }) {
+/** The agent's command line, as built by scripts/build_agent.mjs: { version, file } or null. */
+export function agentBuild(dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "agent")) {
+  try {
+    const { version } = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+    const file = path.join(dir, `euthyna-agent-${version}.tgz`);
+    return fs.existsSync(file) ? { version, file } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The client's address as Fly (or Cloudflare) saw it: claims are counted per address. */
+const clientIp = (req) => String(req.headers["fly-client-ip"] ?? req.headers["cf-connecting-ip"] ?? req.socket?.remoteAddress ?? "?");
+
+export function createApp({ api, auth, events, guardians = null, inboundSecret = null, recoveryAddress = "proof@recover.euthyna.io", cors = "*", version = "1.0.0", publicUrl = "https://api.euthyna.io", agent = agentBuild() }) {
   const r = new Router();
+  const agentPackage = agent ? { version: agent.version, url: `${publicUrl}/v1/agent/${path.basename(agent.file)}`, file: agent.file } : null;
   const idem = new Idempotency();
   const store = api.store;
 
@@ -292,6 +311,18 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
     return page(ctx, store.list("deliveries", (d) => d.webhookId === h.id));
   }, { tag: "Webhooks", scope: "manage", summary: "Recent deliveries" });
 
+  // ---------- agents: one code, one command (pairings.mjs)
+  const pairings = new Pairings({ api, auth, events, agent: () => agentPackage });
+  const agentInfo = () => (agentPackage ? { version: agentPackage.version, package: agentPackage.url, command: `npx -y ${agentPackage.url}`, mcp: { command: "npx", args: ["-y", agentPackage.url, "mcp"] } } : { version: null });
+  r.add("GET", "/v1/agent", () => agentInfo(), { auth: "public", tag: "Agents", summary: "The agent's command line (npx): its version, package and MCP server" });
+  r.add("POST", "/v1/pairings/claim", (ctx) => pairings.claim(ctx.body, clientIp(ctx.req)), { auth: "public", tag: "Agents", summary: "An agent claims the code an owner gave it, with its name and its own public key (Stark): under a role, this proposes its role to the owners", body: { code: "ABCD-EFGH", name: "Claude Code", publicKey: "0x… (the agent's Stark public key; it keeps the private key)", client: "euthyna-agent/1.0.0" } });
+  r.add("POST", "/v1/pairings/:id/status", (ctx) => pairings.status(ctx.params.id, String(ctx.body.secret ?? "")), { auth: "public", tag: "Agents", summary: "The agent asks where it is (with the secret its claim returned). An API key is given here, once", body: { secret: "eps_…" } });
+  r.add("POST", "/v1/vaults/:vault/pairings", async (ctx) => { const doc = vaultFor(ctx, "manage"); return { status: 201, body: await pairings.create(doc.id, ctx.body, by(ctx), { owner: ctx.scopes.has("owner") }) }; }, { tag: "Agents", scope: "manage", summary: `A code to connect one agent (valid an hour, shown once) and the command it runs. Templates: ${Object.keys(TEMPLATES).join(", ")} (assistant and admin: an owner only)`, body: { template: "payments | trading | role | assistant | admin", name: "Claude Code", budgetUsd: "50", periodDays: 1, chain: 8453, tokens: ["USDC"], recipients: ["pay_…", "0x…"], role: "rol_… (template role)" } });
+  r.add("GET", "/v1/vaults/:vault/pairings", (ctx) => ({ data: pairings.list(vaultFor(ctx, "manage").id) }), { tag: "Agents", scope: "manage", summary: "Agents connecting, and connected through a code" });
+  r.add("GET", "/v1/vaults/:vault/pairings/:id", (ctx) => pairings.view(pairings.get(vaultFor(ctx, "manage").id, ctx.params.id)), { tag: "Agents", scope: "manage", summary: "One: claimed by which agent, its proposal, active" });
+  r.add("POST", "/v1/vaults/:vault/pairings/:id/accept", (ctx) => pairings.accept(vaultFor(ctx, "owner").id, ctx.params.id), { tag: "Agents", scope: "owner", summary: "Confirm the agent that claimed an assistant or admin code: it gets its API key" });
+  r.add("POST", "/v1/vaults/:vault/pairings/:id/cancel", (ctx) => pairings.cancel(vaultFor(ctx, "manage").id, ctx.params.id, by(ctx)), { tag: "Agents", scope: "manage", summary: "Refuse the agent, or withdraw the code (a waiting proposal is cancelled)" });
+
   // ---------- handler
   const handler = async (req, res) => {
     const origin = req.headers.origin;
@@ -301,6 +332,11 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
     if (req.method === "OPTIONS") return res.writeHead(204).end();
     const url = new URL(req.url, "http://api");
+    // The agent's package (npx): one immutable file per version.
+    if (req.method === "GET" && agentPackage && url.pathname === new URL(agentPackage.url).pathname) {
+      res.writeHead(200, { "Content-Type": "application/gzip", "Cache-Control": "public, max-age=31536000, immutable" });
+      return res.end(fs.readFileSync(agentPackage.file));
+    }
     const m = r.match(req.method, url.pathname.replace(/\/$/, "") || "/");
     try {
       if (m === "method") throw new ApiError(405, "method_not_allowed", "method not allowed");

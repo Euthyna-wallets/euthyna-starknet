@@ -168,6 +168,18 @@ export class EuthynaClient {
     };
   }
 
+  /** Connecting agents with a code (pairings): the owner's side. */
+  pairings(vault) {
+    const base = `/v1/vaults/${vault}/pairings`;
+    return {
+      create: (body) => this.post(base, body),
+      list: () => this.get(base),
+      get: (id) => this.get(`${base}/${id}`),
+      accept: (id) => this.post(`${base}/${id}/accept`),
+      cancel: (id) => this.post(`${base}/${id}/cancel`),
+    };
+  }
+
   proposals(vault) {
     const base = `/v1/vaults/${vault}/proposals`;
     const api = {
@@ -184,7 +196,7 @@ export class EuthynaClient {
       approve: async (id, account, pinned = {}) => {
         const [p, signing] = await Promise.all([api.get(id), api.signing(id)]);
         const chainId = pinned.chainId ?? signing.chainId;
-        const { ok, problems, digest, typedData } = checkApproval({ signing, vault, chainId: typeof chainId === "object" ? chainId.$n : chainId, contract: pinned.contract ?? signing.contract?.$n ?? signing.contract, shown: p });
+        const { ok, problems, digest, typedData } = checkApproval({ signing, vault, chainId: typeof chainId === "object" ? chainId.$n : chainId, contract: pinned.contract ?? signing.contract?.$n ?? signing.contract, shown: { ...p, message: p.details?.message } });
         if (!ok) throw new Error(`not signed: ${problems.join(" ")}`);
         const signature = account.signTypedData ? await account.signTypedData(typedData) : await account.signMessage({ message: { raw: digest } });
         return this.post(`${base}/${id}/approvals`, { address: account.address, signature, ...(account.signTypedData ? { typed: true } : {}) });

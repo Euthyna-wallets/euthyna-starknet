@@ -67,6 +67,21 @@ fees, and returns the decoded transaction and what is signed.
 
 `GET /v1/chains` lists the chains and tokens served. A vault has one address on every EVM chain.
 
+Owners can also have the account's wallet sign a message for a dApp (WalletConnect `personal_sign`
+and `eth_signTypedData_v4`). It is read in words before anyone approves; what cannot be read safely
+is refused (a permit for another account, an order paying someone else, typed data for another
+network):
+
+```json
+{ "type": "message", "chain": 8453, "message": "text or 0x bytes", "app": { "name": "Uniswap", "url": "https://app.uniswap.org" } }
+{ "type": "typed_data", "chain": 8453, "typedData": { "domain": {}, "types": {}, "primaryType": "Permit", "message": {} } }
+```
+
+The owners approve its hash (`SignForeign`, their wallet shows "Sign raw data with the account"); the
+console reads the message on their device and checks that it hashes to what they sign
+(`verify.mjs`, `messages.mjs`). Once signed, `result.signature` holds the 65-byte signature the dApp
+gets, and the webhook `message.signed` fires.
+
 ## Owners approve proposals
 
 1. `POST /v1/vaults/:vault/proposals` with an intent and an optional `note`. The answer holds the
@@ -340,6 +355,30 @@ explorer }], reason, chargedUsd, createdAt, seconds }`. A swap is one line thoug
 transactions, with what it really brought. `status`: `waiting_owners`, `in_progress`, `done`,
 `refused`, `rejected`, `failed`, `reverted`. The account's log stays at `GET …/events`.
 
+## Connect an agent with one code
+
+1. An owner picks what the agent may do and gets a code (valid an hour, shown once) and the command
+   the agent runs: `POST /v1/vaults/:vault/pairings`.
+   - `payments`: pays the `recipients` given, in the `tokens` given, within `budgetUsd` per
+     `periodDays`.
+   - `trading`: swaps on Uniswap between the `tokens` given, within the budget.
+   - `role`: an existing `role`.
+   - `assistant` (`read`, `propose`) and `admin` (`read`, `propose`, `manage`): an API key. Owners
+     only.
+2. The agent runs `npx -y https://api.euthyna.io/v1/agent/euthyna-agent-<version>.tgz connect
+   ABCD-EFGH` (or calls the MCP tool `euthyna_connect`). Its key is made on its machine and never
+   leaves it (`~/.euthyna/agent.json`, mode 600). The claim (`POST /v1/pairings/claim`) sends the
+   agent's name and public key.
+3. Under a role, the claim is the proposal that gives the agent its role: the owners approve it with
+   one signature. For an API key, an owner confirms the agent (`POST …/pairings/:id/accept`); the key
+   is made when the agent picks it up (`POST /v1/pairings/:id/status`), and shown only then.
+4. The agent adds the MCP server once: `claude mcp add euthyna -- npx -y <package> mcp` (Codex,
+   Cursor and others alike). Its tools appear as its connections are approved.
+
+`POST …/pairings/:id/cancel` refuses the agent: its proposal is cancelled and the role made for it
+deleted. `GET /v1/agent` gives the current package and command. Claims are limited to 20 codes per
+address every 10 minutes.
+
 ## Agents over MCP
 
 `node client/mcp/server.mjs` (stdio) has two profiles, by the key it is given (both work together):
@@ -367,11 +406,12 @@ Admin tools:
 What an API key cannot do alone: approve anything; use a payee it added, or change a payee's name or
 address (an owner confirms: `POST …/payees/:id/confirm` or `/reject`); resume a paused member.
 
-`euthyna_member_add` makes the new agent's key on the machine and writes its MCP configuration to
+`euthyna_agent_invite` gives an admin agent a code for another agent (templates `payments`,
+`trading`, `role`): the simplest way to add one. `euthyna_member_add` makes the new agent's key on the machine and writes its MCP configuration to
 `~/.euthyna/agents/<member>.json` (mode 600): the key never enters the conversation.
 
 ## Not in this version
 
-- Typed-data requests (CoW orders, Hyperliquid actions).
+- Typed-data requests by members (CoW orders, Hyperliquid actions). Owners can sign typed data.
 - Solana and Bitcoin intents. The SDK supports them; the API does not yet.
 - Passkey owners' sessions.

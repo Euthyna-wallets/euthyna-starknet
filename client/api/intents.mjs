@@ -3,8 +3,11 @@
 //   { type: "call", chain, to, function: "deposit(address token,uint256 amount)", args: [...], value?: "0.01" | valueRaw, gas? }
 //   { type: "call", chain, to, data: "0x…", value?, gas? }
 //   { type: "transaction", chain, transaction: { to, data, value, gas?, nonce?, maxFeePerGas?, maxPriorityFeePerGas? } }
+//   { type: "message", chain, message: "text" | 0x… } and { type: "typed_data", chain, typedData }: what a dApp
+//   asks the account's wallet to sign (owners' proposals only, `message`)
 // The service fills the nonce, gas and fees, and returns what will be signed, decoded.
 import { createPublicClient, decodeFunctionData, encodeFunctionData, erc20Abi, formatUnits, http, isAddress, keccak256, parseAbiItem, parseUnits, serializeTransaction } from "viem";
+import { messageHash, parseTypedData, personalMessage } from "../messages.mjs";
 import { bad } from "./errors.mjs";
 
 const big = (x, what) => {
@@ -32,6 +35,18 @@ export class Intents {
     this.payees = payees ?? (() => null);
     this.payeeAt = payeeAt ?? (() => null);
     this.learned = new Map();
+  }
+
+  /** A message to sign: `{ type: "message", chain, message }` (personal_sign: a text or 0x bytes)
+   *  or `{ type: "typed_data", chain, typedData }` (EIP-712). -> { chain, message, hash } */
+  message(intent) {
+    const chain = this.chain(intent.chain);
+    try {
+      const message = intent.type === "typed_data" ? { typed: parseTypedData(intent.typedData) } : { personal: personalMessage(intent.message).hex };
+      return { chain, message, hash: messageHash(message) };
+    } catch (e) {
+      throw bad(e.message);
+    }
   }
 
   /** A token outside the catalog, read on its chain: `{ symbol, decimals, address }`. */

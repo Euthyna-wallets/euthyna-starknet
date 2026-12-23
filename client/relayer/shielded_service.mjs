@@ -66,9 +66,10 @@ export class ShieldedService {
   }
 
   watch(p) {
-    const { walletSecret, domain, chain } = sh.signatureOf(p.action);
+    const { walletSecret, domain, chain, hash } = sh.signatureOf(p.action);
     const path = v.walletPath({ vault: p.state.id, walletSecret, domain, chain });
-    const { key } = this.relayer.expect({ path, domain, foreign: p.foreign });
+    // A message (`foreign.digest`): the signature itself is the result, nothing is broadcast.
+    const { key } = p.foreign?.digest ? this.relayer.expectSignature({ path, hash }) : this.relayer.expect({ path, domain, foreign: p.foreign });
     p.requestKey = key;
     if (p.blockNumber !== undefined) this.relayer.cursor = Math.min(this.relayer.cursor ?? p.blockNumber, p.blockNumber);
   }
@@ -88,6 +89,7 @@ export class ShieldedService {
     const asked = sh.signatureOf(action);
     // The signature request must be what the owners see.
     if (asked?.domain === 0n && foreign?.evmTx && evmTxHash(foreign.evmTx) !== asked.hash) throw new Error("evmTx does not match the payload");
+    if (foreign?.digest && (asked?.domain !== 0n || BigInt(foreign.digest) !== asked.hash)) throw new Error("digest does not match the payload");
     const id = String(this.next++);
     const { who, list, threshold } = approversOf(state, action);
     if (after !== undefined) {

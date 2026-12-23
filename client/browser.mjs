@@ -14,5 +14,6 @@ export * as protocols from "./protocols/index.mjs";
 export * as disclosure from "./disclosure.mjs";
 export * as clearSigning from "./clear_signing.mjs";
 export * as verify from "./verify.mjs";
+export * as messages from "./messages.mjs";
 export * as roleSpecs from "./api/roles.mjs";
 export * as explain from "./api/explain.mjs";

@@ -4,3 +4,4 @@ node_modules/
 strk20-integration/.work/
 signed_tx.hex
 *.log
+client/dist/

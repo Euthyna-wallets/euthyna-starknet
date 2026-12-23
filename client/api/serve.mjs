@@ -79,7 +79,7 @@ api = new VaultApi({
   gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submitMany: (build) => bundler.submitMany(build), prices: gateChain.prices, isBudgetNote: gateChain.isBudgetNote, refreshPrices: (rules) => publishLane(() => gateChain.refreshPrices(rules)) },
 });
 const guardians = new EmailGuardians({ store, events, api, address: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", log });
-const handler = createApp({ api, auth, events, guardians, inboundSecret: env.INBOUND_SECRET ?? null, recoveryAddress: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", cors: env.CORS_ORIGIN ?? "*" });
+const handler = createApp({ api, auth, events, guardians, inboundSecret: env.INBOUND_SECRET ?? null, recoveryAddress: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", cors: env.CORS_ORIGIN ?? "*", publicUrl: env.PUBLIC_URL ?? "https://api.euthyna.io" });
 const port = Number(env.PORT ?? 8790);
 createServer({ relayer, adapters, shielded: env.LEGACY_SHIELDED ? shielded : undefined, api: handler }).listen(port, () => log(`Euthyna API on :${port} (${Object.keys(chains).length} EVM chains, store ${env.STORE_FILE})`));
 

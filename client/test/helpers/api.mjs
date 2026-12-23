@@ -63,7 +63,7 @@ export async function setup({ evm = {} } = {}) {
       return { proof: "p", proofFacts: [], messages: [{ payload: [1n, sh.BATCH_TAG, 1n, 7n, sh.stateCommitment(next), 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n] }] };
     },
   };
-  const relayer = { done: new Map(), expected: [], expect(x) { this.expected.push(x); return { key: `k${this.expected.length}` }; } };
+  const relayer = { done: new Map(), expected: [], expect(x) { this.expected.push(x); return { key: `k${this.expected.length}` }; }, expectSignature(x) { this.expected.push({ ...x, kind: "signature" }); return { key: `k${this.expected.length}` }; } };
   const shielded = new ShieldedService({ starknet, prover, relayer, contract: 0x5e1e1dn, store: store.kv("shielded"), background: true });
   const exec = shielded.execute.bind(shielded);
   shielded.execute = (id) => {

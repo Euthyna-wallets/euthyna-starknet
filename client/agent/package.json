@@ -1,0 +1,21 @@
+{
+  "name": "euthyna-agent",
+  "version": "1.0.0",
+  "description": "Connect an AI agent to an Euthyna account with one code, and serve it the account's tools (MCP).",
+  "type": "module",
+  "bin": {
+    "euthyna-agent": "cli.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://euthyna.io",
+  "keywords": [
+    "euthyna",
+    "mcp",
+    "ai-agent",
+    "wallet",
+    "multisig"
+  ]
+}

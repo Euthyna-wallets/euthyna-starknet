@@ -22,6 +22,7 @@ import { contractAbi } from "./abi.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
 import { NO_CAP, compileRole, describe, foreignTokens, makeContext, priceNeeds } from "./roles.mjs";
 import { newId } from "./store.mjs";
+import { readMessage } from "../messages.mjs";
 
 const hex = (x) => `0x${BigInt(x).toString(16)}`;
 const usd = (micro) => formatUnits(BigInt(micro ?? 0), 6);
@@ -298,7 +299,7 @@ export class VaultApi {
       waitingFor: p.approvers.filter((o) => !p.approvals.some((a) => BigInt(a.signer.kind) === BigInt(o.kind) && BigInt(a.signer.id) === BigInt(o.id))).map((o) => ({ address: addr(o), name: name(o) })),
       createdBy: p.meta?.createdBy ?? null, createdAt: p.createdAt ?? null, publishedAt: p.publishedAt ?? null, after: p.after ?? null, replacedBy: p.replacedBy ?? null,
       starknetTransaction: p.transactionHash ?? null, error: p.error ?? p.reason ?? null, progress: this.progressOf(p, result),
-      result: sh.signatureOf(p.action) ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
+      result: p.foreign?.digest ? { status: result?.signature ? "signed" : p.status === "published" ? "signing" : null, signature: result?.signature ?? null } : sh.signatureOf(p.action) ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
     };
   }
 
@@ -308,7 +309,7 @@ export class VaultApi {
     const s = p.stages ?? {};
     const at = { queued: s.approved, proof: s.proving, publish: s.publishing, sign: p.publishedAt, done: s.signed };
     const sign = Boolean(sh.signatureOf(p.action));
-    const reached = p.status === "failed" ? "failed" : ["cancelled", "stale"].includes(p.status) ? p.status : p.status === "pending" ? "approvals" : ["approved", "queued"].includes(p.status) ? "queued" : p.status === "proving" ? (s.publishing ? "publish" : "proof") : !sign || typeof result?.broadcast === "string" ? "done" : result?.broadcast?.error ? "failed" : "sign";
+    const reached = p.status === "failed" ? "failed" : ["cancelled", "stale"].includes(p.status) ? p.status : p.status === "pending" ? "approvals" : ["approved", "queued"].includes(p.status) ? "queued" : p.status === "proving" ? (s.publishing ? "publish" : "proof") : !sign || typeof result?.broadcast === "string" || (p.foreign?.digest && result?.signature) ? "done" : result?.broadcast?.error ? "failed" : "sign";
     const gap = (a, b) => (a && b ? Math.max(0, Math.round((Date.parse(b) - Date.parse(a)) / 1000)) : null);
     const took = { proof: gap(s.proving, s.publishing), publish: gap(s.publishing, p.publishedAt), sign: sign ? gap(p.publishedAt, s.signed) : null };
     return { step: reached, seconds: at[reached] ? gap(at[reached], new Date().toISOString()) : null, took, ...(reached === "failed" ? { failed: p.status === "published" ? "sign" : s.publishing ? "publish" : "proof" } : {}) };
@@ -326,6 +327,12 @@ export class VaultApi {
     const plain = (type, headline, rows = [], more = {}) => ({ type, headline, about: null, rows, warnings: [], contract: null, function: null, why: null, ...more });
     const rules = (spec) => [...allowedBy(spec, about).map((value, k) => ({ label: k ? "" : "On its own, it may", value })), ...(budgetOf(spec) ? [{ label: "Up to", value: budgetOf(spec) }] : []), { label: "Beyond that", value: spec?.outsideRules === "refuse" ? "Refused" : "It asks the owners" }];
 
+    if (p.foreign?.digest) {
+      const chain = this.chains[Number(view.chain)] ?? null;
+      const read = view.read ?? readMessage(view.message, this.messageContext(chain, view.from));
+      const asker = view.app ? `Asked by ${view.app.name ?? "a dApp"}${view.app.url ? ` (${view.app.url})` : ""}. ` : "";
+      return plain(read.kind, read.headline, read.rows, { about: `${asker}The account's wallet signs it once the owners approve; no transaction is sent.`, warnings: read.warnings, network: chain?.name ?? null, digest: view.digest });
+    }
     if (p.foreign?.evmTx) {
       const tx = p.foreign.evmTx;
       const chain = this.chains[Number(tx.chainId)] ?? null;
@@ -449,10 +456,14 @@ export class VaultApi {
     return { intent: { type: "transfer", chain: out.chain, asset: out.token, amount: out.amount, to: out.depositAddress }, bank: { ...out, payee: payee ? { id: payee.id, name: payee.name } : null } };
   }
 
-  /** A payment or a contract call from the vault's wallet (or a bank payout). */
+  /** A payment or a contract call from the vault's wallet (or a bank payout, or a message a dApp
+   *  asks it to sign). `app`: { name, url } of the dApp that asks, shown to the owners. */
   async proposeTransaction(vaultId, raw, by) {
     const doc = this.vault(vaultId);
+    if (raw?.type === "message" || raw?.type === "typed_data") return this.proposeMessage(doc, raw, by);
+    const app = appOf(raw?.app);
     const { intent: body, bank } = await this.bankIntent(doc, raw);
+    delete body.app;
     if (bank) Object.assign(body, { note: raw.note });
     const from = doc.wallets.evm;
     const chainId = Number(body.chain);
@@ -460,7 +471,30 @@ export class VaultApi {
     const { tx, view, signingHash } = built;
     const action = { SignEvm: { walletSecret: this.walletSecretOf(doc.state), tx } };
     const title = bank ? `Pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
-    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
+    return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}), ...(app ? { app } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
+  }
+
+  /** A message a dApp asks the account's EVM wallet to sign (`personal_sign`, EIP-712): read in
+   *  words (or refused), the owners approve its hash, the vault signs it; the proposal's
+   *  `result.signature` is what the dApp gets. */
+  async proposeMessage(doc, raw, by) {
+    const { chain, message, hash } = this.intents.message(raw);
+    const from = doc.wallets.evm;
+    let read;
+    try {
+      read = readMessage(message, this.messageContext(chain, from));
+    } catch (e) {
+      throw bad(`refused: ${e.message}`);
+    }
+    const app = appOf(raw.app);
+    const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state), domain: 0n, chain: BigInt(chain.id), payload: hash.slice(2) } };
+    const title = `${read.headline}${app?.name ? ` · ${app.name}` : ""}`;
+    return this.propose(doc.id, { action, foreign: { digest: hash }, meta: { kind: "message", title, view: { type: raw.type, chain: chain.id, from, message, read, digest: hash, ...(app ? { app } : {}) }, note: raw.note ?? null, createdBy: by, from } });
+  }
+
+  messageContext(chain, account) {
+    const tokenAt = (a) => Object.values(chain?.tokens ?? {}).find((x) => String(x.address).toLowerCase() === String(a).toLowerCase()) ?? null;
+    return { account, chainId: chain?.id, tokenAt, amountOf: (raw, x) => (x ? `${formatUnits(BigInt(raw), x.decimals)} ${x.symbol}` : `${BigInt(raw)} units of an unknown token`) };
   }
 
   /** What an owner signs, whole: their device recomputes the digest from it (verify.mjs) instead of
@@ -1345,7 +1379,8 @@ export class VaultApi {
         this.shielded.persist();
         const vaultId = hex(p.state.id);
         const hash = typeof p.result.broadcast === "string" ? p.result.broadcast : null;
-        this.events.emit(vaultId, hash ? "transaction.broadcast" : "transaction.signed", { proposal: p.id, transactionHash: hash, error: p.result.broadcast?.error ?? null });
+        if (p.foreign?.digest) this.events.emit(vaultId, "message.signed", { proposal: p.id, signature: p.result.signature ?? null });
+        else this.events.emit(vaultId, hash ? "transaction.broadcast" : "transaction.signed", { proposal: p.id, transactionHash: hash, error: p.result.broadcast?.error ?? null });
       }
     }
     for (const r of this.store.list("requests", (x) => x.status === "published" && x.requestKey)) {
@@ -1382,6 +1417,8 @@ const whyNot = (checks) => {
   return c ? WHY[c.label] ?? (c.label.startsWith("Parameters allowed by ") ? `a value is outside the rule "${c.label.slice(22)}"` : c.label) : undefined;
 };
 const short = (a) => (a ? `${String(a).slice(0, 6)}…${String(a).slice(-4)}` : "?");
+/** The dApp that asks (a label the owners see): { name, url } or null. */
+const appOf = (a) => (a && typeof a === "object" && (a.name || a.url) ? { name: String(a.name ?? "").slice(0, 80) || null, url: /^https?:\/\//.test(String(a.url ?? "")) ? String(a.url).slice(0, 200) : null } : null);
 const capped = (x) => (BigInt(x) >= NO_CAP ? null : formatUnits(BigInt(x), 18));
 /** A spec as people write it: what the service adds to it (`priced`) is never taken from outside. */
 const clean = (spec) => {

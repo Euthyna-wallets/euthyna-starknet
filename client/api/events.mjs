@@ -9,11 +9,12 @@ import { newId } from "./store.mjs";
 
 export const EVENT_TYPES = [
   "proposal.created", "proposal.approved", "proposal.executed", "proposal.failed", "proposal.cancelled", "proposal.stale",
-  "transaction.signed", "transaction.broadcast", "transaction.reverted",
+  "transaction.signed", "transaction.broadcast", "transaction.reverted", "message.signed",
   "request.created", "request.refused", "request.escalated", "request.rejected", "request.executed", "request.failed",
   "role.updated", "member.added", "member.removed", "member.paused",
   "payee.created", "payee.updated", "payee.deleted", "payee.proposed", "payee.confirmed",
   "vault.created", "owners.changed", "recovery.started", "bank.opened", "guardian.verified", "guardian.key_changed", "api_key.created", "api_key.revoked",
+  "agent.claimed", "agent.connected",
 ];
 const BACKOFF = [60, 300, 1800, 7200, 43200];
 
