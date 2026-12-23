@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Euthyna MCP server, for an AI agent. Two profiles, one or both at once:
+// Euthyna MCP server, for an AI agent. Simplest: `npx -y <package> connect CODE` with the code an
+// owner gives (agent/cli.mjs), which serves the same tools. Here, from environment variables, with
+// two profiles, one or both at once:
 //
 //   user    EUTHYNA_MEMBER_KEY=0x…   acts under its role: swaps, payments, calls. Outside its rules,
 //                                    the owners decide. The key signs here and never leaves.
@@ -11,14 +13,10 @@
 //   EUTHYNA_API_KEY  the agent's API key (optional with EUTHYNA_MEMBER_KEY, which signs in by itself);
 //                    with EUTHYNA_VAULT and no EUTHYNA_ADMIN_KEY, it is read as the admin key
 //   node mcp/server.mjs   (stdio)
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
-import { EuthynaClient, generateMemberKey } from "../api/client.mjs";
+import { EuthynaClient } from "../api/client.mjs";
+import { euthynaServer } from "./tools.mjs";
 
 const env = process.env;
 const baseUrl = env.EUTHYNA_API_URL ?? "https://api.euthyna.io";
@@ -27,174 +25,11 @@ const agentKey = env.EUTHYNA_API_KEY !== adminKey ? env.EUTHYNA_API_KEY : undefi
 const me = env.EUTHYNA_MEMBER_KEY || agentKey ? new EuthynaClient({ baseUrl, apiKey: agentKey, memberKey: env.EUTHYNA_MEMBER_KEY, member: env.EUTHYNA_MEMBER }) : null;
 const admin = adminKey ? new EuthynaClient({ baseUrl, apiKey: adminKey }) : null;
 if (!me && !admin) {
-  console.error("Set EUTHYNA_MEMBER_KEY (an agent under a role) and/or EUTHYNA_ADMIN_KEY (an admin agent).");
+  console.error("Set EUTHYNA_MEMBER_KEY (an agent under a role) and/or EUTHYNA_ADMIN_KEY (an admin agent), or connect with a code: npx -y <package> connect CODE (see app.euthyna.io, Agents).");
   process.exit(1);
 }
-
-const server = new McpServer({ name: "euthyna", version: "1.1.0" });
-const out = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
-const safe = (fn) => async (args) => {
-  try {
-    return out(await fn(args ?? {}));
-  } catch (e) {
-    return { isError: true, content: [{ type: "text", text: `${e.code ?? "error"}: ${e.message}` }] };
-  }
-};
-const defined = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
-
-const intent = {
-  type: z.enum(["transfer", "call", "transaction"]).describe("transfer: send a token; call: a contract function; transaction: raw to/data/value"),
-  chain: z.number().int().describe("EVM chain id, e.g. 8453 (Base)"),
-  asset: z.string().optional().describe("transfer: ETH, a token symbol (USDC) or its address"),
-  amount: z.string().optional().describe('transfer: decimal amount, e.g. "12.5"'),
-  to: z.string().optional().describe("recipient or contract address, or a payee id (pay_…)"),
-  function: z.string().optional().describe('call: signature with names, e.g. "deposit(address token,uint256 amount)"'),
-  args: z.array(z.any()).optional().describe("call: arguments in order (numbers as strings)"),
-  data: z.string().optional().describe("call: raw calldata instead of function/args"),
-  value: z.string().optional().describe("call: ETH sent, decimal"),
-  transaction: z.object({ to: z.string(), data: z.string().optional(), value: z.string().optional(), gas: z.string().optional() }).optional(),
-};
-const pick = (a) => Object.fromEntries(Object.entries(a).filter(([k, v]) => v !== undefined && k in intent));
-
-// ---------------------------------------------------------------- user: under a role
-
-if (me) {
-  server.tool("euthyna_role", "What I may do: my role's permissions, limits, budget left and the wallet I act on", {}, safe(() => me.member.me()));
-  server.tool("euthyna_balances", "Balances of the wallet I act on (every served chain, or one)", { chain: z.number().int().optional() }, safe(({ chain }) => me.member.balances(chain)));
-
-  // Swaps take one to four transactions, about a minute each: they run here, the agent follows.
-  const swaps = new Map();
-  const brief = (id) => {
-    const { quote, ...s } = swaps.get(id).state;
-    return { swap: id, ...s, minimum: `${quote.buy.minimum} ${quote.buy.symbol}`, ...(s.status === "running" ? { next: "call euthyna_swap_status with this id until it is done" } : {}) };
-  };
-  const follow = async (id, ms = 45_000) => {
-    const job = swaps.get(id);
-    if (!job) throw new Error("unknown swap (this server restarted?): see euthyna_requests");
-    await Promise.race([job.done, new Promise((r) => setTimeout(r, ms))]);
-    if (job.error) throw job.error;
-    return job.state ? brief(id) : { swap: id, status: "running", next: "call euthyna_swap_status with this id" };
-  };
-  server.tool(
-    "euthyna_swap",
-    'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: finds the price (Uniswap v3), then does the approval, the swap, and wraps or unwraps ETH. It must fit my role. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
-    {
-      chain: z.number().int().describe("EVM chain id, e.g. 8453 (Base)"),
-      sell: z.string().describe("token sold: ETH, USDC, or an address"),
-      buy: z.string().describe("token bought"),
-      amount: z.string().describe('how much is sold, decimal, e.g. "100"'),
-      slippagePercent: z.number().optional().describe("how far the price may move, default 1"),
-      quoteOnly: z.boolean().optional().describe("only the price and the steps, nothing sent"),
-      askOwners: z.boolean().optional().describe("if it is outside my role, ask the owners to approve it instead of stopping"),
-      note: z.string().optional(),
-    },
-    safe(async ({ quoteOnly, askOwners, note, ...swap }) => {
-      if (quoteOnly) return me.member.quoteSwap(defined(swap));
-      const id = `swap_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-      const job = { state: null, error: null };
-      swaps.set(id, job);
-      job.done = me.member.swap(defined(swap), { note, askOwners, onProgress: (s) => { job.state = s; } }).catch((e) => { job.error = e; });
-      return follow(id);
-    }),
-  );
-  server.tool("euthyna_swap_status", "Where a swap is (waits up to 45 s for it to finish): the step running, then what was bought", { id: z.string().describe("swap_…") }, safe(({ id }) => follow(id)));
-
-  server.tool("euthyna_check", "Check a transaction against my role without sending it: every check the proof makes", intent, safe((a) => me.member.check(pick(a))));
-  server.tool(
-    "euthyna_send",
-    "Send a payment or a contract call under my role: checked, signed with my key, proved, signed on its chain and broadcast. Outside my rules it goes to the owners for approval (status awaiting_approval), or is refused if my role says so. For a swap, use euthyna_swap.",
-    { ...intent, note: z.string().optional(), wait: z.boolean().optional().describe("wait up to 45 s for the result (a proof takes about a minute: then poll euthyna_request)") },
-    safe(async (a) => {
-      const r = await me.member.send(pick(a), { note: a.note });
-      if (!a.wait || ["refused", "rejected", "failed", "awaiting_approval"].includes(r.status)) return r;
-      return me.member.wait(r.id, { timeoutMs: 45_000 }).catch(async () => ({ ...(await me.member.get(r.id)), hint: "still running: call euthyna_request with this id" }));
-    }),
-  );
-  server.tool("euthyna_request", "Status of one of my requests (executed: has the transaction hash)", { id: z.string() }, safe(({ id }) => me.member.get(id)));
-  server.tool("euthyna_requests", "My recent requests", { limit: z.number().int().optional() }, safe(({ limit }) => me.member.requests({ limit })));
-}
-
-// ---------------------------------------------------------------- admin: the account itself
-
-if (admin) {
-  let found = env.EUTHYNA_VAULT;
-  const vault = async () => (found ??= (await admin.me()).vaults[0]);
-  const on = (fn) => safe(async (a) => fn(await vault(), a));
-  const approve = "It becomes a proposal: the owners approve it in the console.";
-  const proposal = (p) => p && { id: p.id, title: p.title, status: p.status, threshold: p.threshold, next: "the owners approve it at app.euthyna.io (Approvals)" };
-
-  server.tool("euthyna_vault", "The account: owners, threshold, guardians, wallets", {}, on((v) => admin.vaults.get(v)));
-  server.tool("euthyna_vault_balances", "The account's balances", { chain: z.number().int().optional() }, on((v, { chain }) => admin.vaults.balances(v, chain)));
-  server.tool("euthyna_transactions", "What moved on the account, latest first: payments, swaps, calls; by whom, status, amounts, links", { limit: z.number().int().optional() }, on((v, { limit }) => admin.transactions(v, { limit: limit ?? 20 })));
-  server.tool("euthyna_activity", "The account's log, latest first (proposals, approvals, roles, members...)", { limit: z.number().int().optional() }, on((v, { limit }) => admin.events(v, { limit: limit ?? 30 })));
-
-  server.tool("euthyna_propose", `Propose a payment or a contract call from the account. ${approve}`, { ...intent, note: z.string().optional() }, on((v, a) => admin.proposals(v).create({ ...pick(a), note: a.note })));
-  server.tool("euthyna_proposals", "Proposals and their status (pending, published...)", { status: z.string().optional() }, on((v, { status }) => admin.proposals(v).list({ status })));
-  server.tool("euthyna_proposal", "One proposal: what it does in words, the decoded transaction, approvals, result", { id: z.string() }, on(async (v, { id }) => { const [p, explanation] = await Promise.all([admin.proposals(v).get(id), admin.proposals(v).explain(id).catch(() => null)]); return { explanation, ...p }; }));
-  server.tool("euthyna_proposal_cancel", "Withdraw a proposal the owners have not executed", { id: z.string() }, on((v, { id }) => admin.proposals(v).cancel(id)));
-
-  // Roles: what an agent or a person may do on its own.
-  const spec = {
-    name: z.string().optional(),
-    description: z.string().optional(),
-    permissions: z.array(z.record(z.string(), z.any())).optional().describe(
-      'What the role may do. A protocol: { "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC","ETH"], "tokensOut": ["USDC","ETH"] } } (see euthyna_protocols for ids and params). Transfers: { "type": "transfer", "chain": 8453, "tokens": ["USDC"], "recipients": ["pay_…" or "0x…"] }. Any contract: { "type": "call", "chain": 8453, "to": "0x…", "function": "deposit(address token,uint256 amount)", "where": { "token": { "oneOf": ["USDC"] }, "amount": { "lte": "100", "token": "USDC" } } }.',
-    ),
-    limits: z.record(z.string(), z.any()).optional().describe('{ "budget": { "amountUsd": "500", "periodDays": 1 }, "prices": { "WETH": "3000" }, "maxValuePerTx": "0.1", "maxNetworkFee": "0.01", "expiresAt": "2027-03-18T00:00:00Z" }. prices: USD per token that is not a stablecoin (ETH uses WETH\'s). maxValuePerTx: ETH sent per transaction, needed to sell ETH.'),
-    outsideRules: z.enum(["ask_owners", "refuse"]).optional().describe("what happens outside the rules (default: the owners are asked)"),
-  };
-  server.tool("euthyna_protocols", "Protocols a role can be given, their chains, parameters and known tokens", { chain: z.number().int().optional() }, safe(async ({ chain }) => {
-    const p = await admin.protocols();
-    const data = p.data.filter((x) => x.available !== false && (!chain || x.chains.includes(chain))).map(({ logo: _l, ...x }) => x);
-    return { protocols: data, tokens: Object.fromEntries(Object.entries(p.tokens).filter(([c]) => !chain || Number(c) === chain).map(([c, t]) => [c, t.map((x) => x.symbol)])), chainNames: p.chainNames };
-  }));
-  server.tool("euthyna_roles", "The account's roles: permissions, limits, members, unpublished changes (or one role with id)", { id: z.string().optional() }, on((v, { id }) => (id ? admin.roles(v).get(id) : admin.roles(v).list())));
-  server.tool("euthyna_role_create", "Create a role (a draft: it gives nothing to anyone until a member is added and the owners approve)", { ...spec, name: z.string(), separateWallet: z.boolean().optional().describe("its own wallet instead of the account's") }, on((v, { separateWallet, ...s }) => admin.roles(v).create({ ...defined(s), ...(separateWallet ? { wallet: "separate" } : {}) })));
-  server.tool("euthyna_role_update", `Change a role's rules (only the fields given; permissions and limits are replaced whole), then publish it to its members. ${approve}`, { id: z.string(), ...spec }, on(async (v, { id, ...s }) => {
-    const role = await admin.roles(v).update(id, defined(s));
-    if (!role.changes.length) return { role, proposals: [], note: "nothing changes" };
-    const { role: after, proposals } = await admin.roles(v).publish(id);
-    return { role: after, proposals: proposals.map(proposal) };
-  }));
-  server.tool("euthyna_role_test", "Would this role allow this transaction? Every check the proof makes, nothing sent", { role: z.string(), ...intent }, on((v, { role, ...a }) => admin.roles(v).simulate(role, { intent: pick(a) })));
-  server.tool("euthyna_role_delete", "Delete a role that has no member left", { id: z.string() }, on((v, { id }) => admin.roles(v).delete(id)));
-
-  // Members: agents and people under a role.
-  server.tool("euthyna_members", "Owners, guardians, and the agents and people under a role (status, budget used)", {}, on((v) => admin.members(v).list()));
-  server.tool(
-    "euthyna_member_add",
-    `Give a role to an agent or a person. For a new agent, its key is made on this machine and saved to a file with its MCP configuration: the key itself is never shown. ${approve}`,
-    { role: z.string().describe("rol_…"), name: z.string(), kind: z.enum(["agent", "person"]).optional(), publicKey: z.string().optional().describe("the member's own public key, if it already has one (a person gets it at app.euthyna.io/member)") },
-    on(async (v, { role, name, kind = "agent", publicKey }) => {
-      if (kind === "person" && !publicKey) throw new Error("a person gives their public key (app.euthyna.io/member)");
-      const key = publicKey ? null : generateMemberKey();
-      const r = await admin.members(v).add(role, { name, kind, publicKey: publicKey ?? key.publicKey });
-      let saved = null;
-      if (key) {
-        const dir = env.EUTHYNA_AGENTS_DIR ?? path.join(os.homedir(), ".euthyna", "agents");
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        saved = path.join(dir, `${r.member.id}.json`);
-        const config = { mcpServers: { euthyna: { command: "node", args: [fileURLToPath(import.meta.url)], env: { EUTHYNA_API_URL: baseUrl, EUTHYNA_MEMBER_KEY: key.privateKey } } } };
-        fs.writeFileSync(saved, JSON.stringify(config, null, 2), { mode: 0o600 });
-      }
-      return { member: r.member, proposal: proposal(r.proposal), ...(saved ? { configFile: saved, hint: "the agent's MCP configuration, with its key: put it in the agent's host. It works once the owners approve." } : {}) };
-    }),
-  );
-  server.tool("euthyna_member_pause", "Stop a member at once (its requests are refused). Only an owner can resume it.", { id: z.string() }, on((v, { id }) => admin.members(v).pause(id)));
-  server.tool("euthyna_member_remove", `Take a member's role away. ${approve}`, { id: z.string() }, on(async (v, { id }) => { const r = await admin.members(v).remove(id); return { member: r.member, proposal: proposal(r.proposal) }; }));
-  server.tool("euthyna_member_requests", "What members asked for, and what happened (all, or one member)", { member: z.string().optional() }, on((v, { member }) => admin.members(v).requests(member)));
-
-  // Payees: names for addresses and IBANs. An owner confirms what comes from here.
-  server.tool("euthyna_payees", "Payees of the account (unconfirmed: waits for an owner)", {}, on((v) => admin.payees(v).list()));
-  const payee = { name: z.string().optional(), address: z.string().optional().describe("0x… address"), iban: z.string().optional().describe("or a bank account"), holderType: z.enum(["Business", "Individual"]).optional(), chains: z.array(z.number().int()).optional(), email: z.string().optional(), reference: z.string().optional() };
-  server.tool("euthyna_payee_save", "Add a payee, or change one (id). An owner confirms it in the console before it can be used; until then a changed payee keeps its current name and address.", { id: z.string().optional(), ...payee }, on((v, { id, ...b }) => (id ? admin.payees(v).update(id, defined(b)) : admin.payees(v).create(defined(b)))));
-  server.tool("euthyna_payee_delete", "Delete a payee", { id: z.string() }, on((v, { id }) => admin.payees(v).delete(id)));
-
-  // Owners.
-  const person = z.object({ identity: z.string().optional().describe("someone already there: the identity given by euthyna_vault"), address: z.string().optional().describe("a new Ethereum owner"), name: z.string().optional() });
-  server.tool("euthyna_owners_change", `Change the owners, the signatures needed, the guardians or the delays (only the fields given; the lists are replaced whole). ${approve} It then waits the account's delay.`, {
-    owners: z.array(person).optional(), threshold: z.number().int().optional(), guardians: z.array(person).optional(), guardianThreshold: z.number().int().optional(), adminDelayHours: z.number().optional(), recoveryDelayDays: z.number().optional(),
-  }, on(async (v, a) => proposal(await admin.owners(v).change(defined(a)))));
-}
-
+const memberConfig = (privateKey) => ({ command: "node", args: [fileURLToPath(import.meta.url)], env: { EUTHYNA_API_URL: baseUrl, EUTHYNA_MEMBER_KEY: privateKey } });
+const { server, addMember, addAdmin } = euthynaServer({ baseUrl, memberConfig });
+if (me) addMember(me);
+if (admin) addAdmin(admin, env.EUTHYNA_VAULT);
 await server.connect(new StdioServerTransport());

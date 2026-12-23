@@ -7,6 +7,7 @@ import * as g from "./gate.mjs";
 import * as sh from "./shielded.mjs";
 import { deriveEthAddress } from "./mpc.mjs";
 import * as v from "./vault.mjs";
+import { messageHash } from "./messages.mjs";
 
 /** JSON that keeps big numbers exact. */
 export const toWire = (x) => JSON.parse(JSON.stringify(x, (_, y) => (typeof y === "bigint" ? { $n: y.toString() } : y)));
@@ -18,7 +19,8 @@ const digestOf = (x) => `0x${BigInt(x).toString(16).padStart(64, "0")}`;
 /**
  * `signing`: the service's answer; `vault`: the account's id, as the page knows it; `chainId` and
  * `contract`: Starknet's chain and the vaults contract, from the page's own configuration (never
- * from the service); `shown`: the proposal as displayed ({ digest, transaction }).
+ * from the service); `shown`: the proposal as displayed ({ digest, transaction, message }: a message
+ * a dApp asks to sign, `{ personal: 0x… } | { typed: {…} }`, read on the device with readMessage).
  * -> { ok, problems, digest, typedData, action, state }. Sign `digest` (or `typedData`), nothing else.
  */
 export function checkApproval({ signing, vault, chainId, contract, shown = {} }) {
@@ -37,6 +39,17 @@ export function checkApproval({ signing, vault, chainId, contract, shown = {} })
     const t = shown.transaction;
     const equal = t && tx && String(t.to).toLowerCase() === String(tx.to).toLowerCase() && same(t.value, tx.value) && String(t.data ?? "0x").toLowerCase() === String(tx.data ?? "0x").toLowerCase() && Number(t.chainId) === Number(tx.chainId) && same(t.gas, tx.gas) && same(t.maxFeePerGas, tx.maxFeePerGas);
     if (!equal) problems.push("The transaction shown is not the one you would approve.");
+  }
+  // A raw signature by the account's EVM wallet: only of the message shown.
+  const raw = action.SignForeign && same(action.SignForeign.domain, 0) ? action.SignForeign : null;
+  if (raw || shown.message) {
+    let asked = null;
+    try {
+      asked = shown.message ? BigInt(messageHash(shown.message)) : null;
+    } catch {
+      /* unreadable: refused below */
+    }
+    if (!raw || asked === null || !same(`0x${String(raw.payload).replace(/^0x/, "")}`, asked)) problems.push("The message shown is not the one the account would sign.");
   }
   const hired = action.RegisterRole ?? (action.SetRole && !same(action.SetRole.inner, 0) ? action.SetRole : null);
   if (hired && state) {
