@@ -1317,7 +1317,10 @@ export class VaultApi {
   /** The account's operations, latest first: payments, swaps (one line each), calls. */
   transactions(vaultId) {
     const id = hex(vaultId);
-    return transactionsOf({ requests: this.store.list("requests", (r) => r.vaultId === id), members: this.members(id), payments: this.listProposals(id), chains: this.chains });
+    const doc = this.vault(id);
+    const people = [...doc.state.config.owners, ...(doc.state.config.guardians ?? [])].map((o) => this.personOf(doc, o));
+    const nameOf = (a) => this.payeeAt(doc.id, a)?.name ?? people.find((o) => o.address?.toLowerCase() === String(a).toLowerCase())?.name ?? null;
+    return transactionsOf({ requests: this.store.list("requests", (r) => r.vaultId === id), members: this.members(id), payments: this.listProposals(id), chains: this.chains, nameOf });
   }
 
   /** Broadcast requests: mined or not, and what they moved (kept with the request). */

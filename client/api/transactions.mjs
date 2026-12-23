@@ -41,15 +41,29 @@ function swapIn(steps, chain) {
   };
 }
 
-const LABEL = { deposit: "Wrap ETH", withdraw: "Unwrap to ETH", approve: "Token approval", exactInputSingle: "Swap", exactOutputSingle: "Swap" };
-const stepLabel = (d, chain) => (d?.type === "transfer" ? `${readable(d.amount)} ${d.asset}` : LABEL[fnOf(d)] ?? `${fnOf(d) ?? "call"} on ${tokenOf(chain, d?.to).symbol}`);
+/** A call that only sends the chain's coin (no data): a payment. -> { amount, asset } or null */
+function coinSent(d, chain) {
+  if (!d || d.type === "transfer" || (d.data && d.data !== "0x") || d.valueRaw === undefined || BigInt(d.valueRaw) === 0n) return null;
+  return { amount: formatUnits(BigInt(d.valueRaw), 18), asset: chain?.symbol ?? "ETH" };
+}
 
-function describe(steps, chain) {
+const LABEL = { deposit: "Wrap ETH", withdraw: "Unwrap to ETH", approve: "Token approval", exactInputSingle: "Swap", exactOutputSingle: "Swap" };
+const stepLabel = (d, chain) => {
+  const sent = coinSent(d, chain);
+  return d?.type === "transfer" ? `${readable(d.amount)} ${d.asset}` : sent ? `${readable(sent.amount)} ${sent.asset}` : LABEL[fnOf(d)] ?? `${fnOf(d) ?? "call"} on ${tokenOf(chain, d?.to).symbol}`;
+};
+
+function describe(steps, chain, nameOf = () => null) {
   const d = steps[0].details ?? {};
   const swap = swapIn(steps, chain);
   if (swap) return { kind: "swap", ...swap, title: `${readable(swap.sell.amount ?? "?")} ${swap.sell.symbol} → ${swap.buy.amount ? `${readable(swap.buy.amount)} ` : ""}${swap.buy.symbol}` };
   if (steps.length > 1) return { kind: "batch", title: `${steps.length} transactions` };
   if (d.type === "transfer") return { kind: "payment", amount: d.amount, asset: d.asset, to: { address: d.to, name: d.payee?.name ?? null }, title: `${readable(d.amount)} ${d.asset} to ${d.payee?.name ?? short(d.to)}` };
+  const sent = steps.length === 1 ? coinSent(d, chain) : null;
+  if (sent) {
+    const name = d.payee?.name ?? nameOf(d.to);
+    return { kind: "payment", amount: sent.amount, asset: sent.asset, to: { address: d.to, name }, title: `${readable(sent.amount)} ${sent.asset} to ${name ?? short(d.to)}` };
+  }
   return { kind: "call", title: stepLabel(d, chain), to: { address: d.to ?? null, name: null } };
 }
 
@@ -62,8 +76,9 @@ function statusOf(steps) {
   return "in_progress";
 }
 
-/** `requests`, `members`: of the vault; `payments`: the owners' signed proposals (proposalView). */
-export function transactionsOf({ requests, members, payments, chains }) {
+/** `requests`, `members`: of the vault; `payments`: the owners' signed proposals (proposalView);
+ *  `nameOf(address)`: an owner's or a payee's name. */
+export function transactionsOf({ requests, members, payments, chains, nameOf = () => null }) {
   const who = new Map(members.map((m) => [m.id, { id: m.id, name: m.name, kind: m.kind }]));
   const groups = new Map();
   for (const r of requests) {
@@ -95,7 +110,7 @@ export function transactionsOf({ requests, members, payments, chains }) {
     const chain = chains[Number(p.transaction.chainId)];
     const status = p.status === "pending" ? "waiting_owners" : p.status === "failed" || p.result?.status === "broadcast_failed" ? "failed" : p.result?.transactionHash ? "done" : "in_progress";
     out.push({
-      id: `proposal_${p.id}`, ...describe([{ details: p.details ?? {} }], chain), status, chain: chain?.id ?? null, chainName: chain?.name ?? null, by: { id: null, name: "Owners", kind: "owners" },
+      id: `proposal_${p.id}`, ...describe([{ details: p.details ?? {} }], chain, nameOf), status, app: p.details?.app ?? null, chain: chain?.id ?? null, chainName: chain?.name ?? null, by: { id: null, name: "Owners", kind: "owners" },
       steps: [{ label: stepLabel(p.details ?? {}, chain), status, transactionHash: p.result?.transactionHash ?? null, explorer: p.result?.explorer ?? null }],
       explorer: p.result?.explorer ?? null, reason: p.error ?? p.result?.error ?? null, note: p.note, proposal: p.id, chargedUsd: null,
       createdAt: p.createdAt, doneAt: null, seconds: null, starknetTransaction: p.starknetTransaction,
