@@ -114,7 +114,20 @@ export async function makeAdapters(env) {
   const prover = {
     gas,
     async prove({ block, virtualTx }) {
-      const res = await fetch(env.PROVER_URL ?? "http://127.0.0.1:3000", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_proveTransaction", params: { block_id: { block_number: block }, transaction: virtualTx } }), signal: AbortSignal.timeout(900_000) });
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "starknet_proveTransaction", params: { block_id: { block_number: block }, transaction: virtualTx } });
+      const ask = () => fetch(env.PROVER_URL ?? "http://127.0.0.1:3000", { method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(900_000) });
+      // A prover that is waking up or restarting drops the connection: a proof has no side effect,
+      // so ask again (a timeout, or an answer that says no, is final).
+      const again = async (left) => {
+        try {
+          return await ask();
+        } catch (e) {
+          if (left <= 0 || e.name === "TimeoutError") throw new Error(`prover unreachable: ${e.cause?.code ?? e.message}`, { cause: e });
+          await new Promise((r) => setTimeout(r, 15_000));
+          return again(left - 1);
+        }
+      };
+      const res = await again(3);
       const out = await res.json();
       if (out.error) throw new Error(`prover: ${JSON.stringify(out.error).slice(0, 2000)}`);
       return { proof: out.result.proof, proofFacts: out.result.proof_facts, messages: out.result.l2_to_l1_messages };

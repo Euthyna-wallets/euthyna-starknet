@@ -36,13 +36,18 @@ log(`account ${vault.id.slice(0, 12)}…, wallet ${vault.wallets[0].address}`);
 
 const admin = await agent({ EUTHYNA_ADMIN_KEY: secret });
 const tokens = ["USDC", "ETH"];
-const role = await admin.call("euthyna_role_create", { name: "Trader", permissions: [{ protocol: "uniswap", chain: 84532, params: { tokensIn: tokens, tokensOut: tokens } }], limits: { budget: { amountUsd: "20", periodDays: 1 }, prices: { WETH: "3000" }, maxValuePerTx: "0.01", maxNetworkFee: "0.01" } });
+const role = await admin.call("euthyna_role_create", { name: "Trader", permissions: [{ protocol: "uniswap", chain: 84532, params: { tokensIn: tokens, tokensOut: tokens } }], limits: { budget: { amountUsd: "9", periodDays: 1 }, prices: { WETH: "3000" }, maxValuePerTx: "0.01", maxNetworkFee: "0.01" } });
 const added = await admin.call("euthyna_member_add", { role: role.id, name: "Trader agent" });
 log(`admin agent: role ${role.id}, member ${added.member.id} (${added.member.status}), key in a file`);
 await A.proposals(vault.id).approve(added.proposal.id, owner);
-await base.waitForTransactionReceipt({ hash: await createWalletClient({ account: funder, chain: baseSepolia, transport: http("https://sepolia.base.org") }).sendTransaction({ to: vault.wallets[0].address, value: parseEther("0.0012") }) });
-while ((await admin.call("euthyna_members")).data[0]?.status !== "active") await new Promise((r) => setTimeout(r, 4000));
-log("owner approved: the trader is active");
+for (;;) {
+  if ((await admin.call("euthyna_members")).data[0]?.status === "active") break;
+  const p = await admin.call("euthyna_proposal", { id: added.proposal.id });
+  if (p.status === "failed") throw new Error(`the role did not go on chain: ${p.error}`);
+  await new Promise((r) => setTimeout(r, 4000));
+}
+log("owner approved: the trader is active (proved)");
+await base.waitForTransactionReceipt({ hash: await createWalletClient({ account: funder, chain: baseSepolia, transport: http("https://sepolia.base.org") }).sendTransaction({ to: vault.wallets[0].address, value: parseEther("0.0008") }) });
 
 const trader = await agent(JSON.parse(fs.readFileSync(added.configFile, "utf8")).mcpServers.euthyna.env);
 const swap = async (args) => {
@@ -57,12 +62,12 @@ const swap = async (args) => {
   log(`${args.amount} ${args.sell} -> ${args.buy}: ${s.status}${s.bought ? `, got ${s.bought} ${s.explorer}` : ` (${s.reason})`}`);
   return s;
 };
-const one = await swap({ sell: "ETH", buy: "USDC", amount: "0.0005" });
+const one = await swap({ sell: "ETH", buy: "USDC", amount: "0.0003" });
 if (one.status !== "done") throw new Error(JSON.stringify(one, null, 1));
 const usdc = one.bought.split(" ")[0];
 const two = await swap({ sell: "USDC", buy: "ETH", amount: usdc });
 if (two.status !== "done") throw new Error(JSON.stringify(two, null, 1));
-const over = await swap({ sell: "ETH", buy: "USDC", amount: "0.02" });
+const over = await swap({ sell: "ETH", buy: "USDC", amount: "0.00045" });
 const role_ = await trader.call("euthyna_role");
 const b = (await trader.call("euthyna_balances", { chain: 84532 })).data[0];
 log(`budget used $${role_.member.budget.spentUsd} of $${role_.member.budget.limitUsd}; wallet: ${b.native.balance} ETH, ${b.tokens.map((t) => `${t.balance} ${t.symbol}`).join(", ")}; over: ${over.status}`);

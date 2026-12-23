@@ -106,6 +106,11 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   was refused by the proof (`PARAMETER_NOT_ALLOWED`); the allowed one (recipient = the role's own
   wallet on Arbitrum Sepolia) was proved (24 s), signed by NEAR, mined on Base Sepolia and filled on
   Arbitrum Sepolia into that wallet. Proofs run with 4 threads here (memory: up to ~26 GB with 16).
+- **Agentic** (2026-12-23, `agentic_live.mjs`): over MCP, an admin agent writes a trading role and
+  adds a trader; the owner approves; the trader swaps 0.0003 ETH -> 6.958309 USDC -> ETH on Uniswap
+  (Base Sepolia) with its key alone, each step proved and signed by NEAR (swaps `0xc5fb3817…af0f`,
+  `0x3508153a…d5e0`); a swap over its budget is stopped before anything is sent. Prover: sequencer
+  `1e9fb7a3c` (StarkWare changed the proof circuit; proofs of the earlier build are refused).
 - **Owners of every kind** (2026-12-20): hub v9 `0x00c4bfea…2542`, shielded vaults `0x018f19ab…849f`,
   gate `0x01a0198a…14dc`, NEAR arm `signer-v11.euthyna-sn-377231.testnet` (keys deleted). A native
   Solana approval (ed25519 in the proof, 1.45M steps) proved in 31 s.

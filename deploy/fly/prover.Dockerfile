@@ -1,7 +1,10 @@
-# The transaction prover (StarkWare's sequencer at 91dd392c5 with prover-dynamic-size.patch: the
+# The transaction prover (StarkWare's sequencer at 1e9fb7a3c, branch main-v0.14.4, with prover-dynamic-size.patch: the
 # small prover first, the large one when a transaction does not fit), built for any x86-64-v3 CPU (AVX2), under a supervisor that restarts it
 # when it is idle and still holds memory (each proof then starts fresh).
-ARG BASE=euthyna-tx-prover:v4
+# The network verifies one circuit at a time: when StarkWare changes it (privacy-prove in the
+# sequencer's Cargo.toml), older provers' proofs are refused ("The proof field in the invoke v3
+# transaction is invalid"): rebuild from the current main-v0.14.x with the patch.
+ARG BASE=euthyna-tx-prover:v5
 FROM ${BASE}
 COPY deploy/fly/prover-supervise.sh /app/supervise.sh
 ENTRYPOINT ["tini", "--", "sh", "/app/supervise.sh"]
