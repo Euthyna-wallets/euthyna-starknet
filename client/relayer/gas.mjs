@@ -1,7 +1,19 @@
 // Gas, nothing fixed: amounts come from the node's estimate when it gives one, otherwise from what
 // the same call used last time (its receipt), and double when a transaction runs out; prices follow
 // the latest block. The first guess for a call never seen is only a starting point.
-const OUT_OF_GAS = /out of gas|insufficient max|max_amount|exceed|Insufficient (max )?L2|L2Gas|l2_gas/i;
+
+/** What went wrong, without the transaction an RPC error repeats (its fields name every gas bound). */
+export function reasonOf(err) {
+  const b = err?.baseError ?? err?.cause?.baseError;
+  if (b) return `${b.message ?? ""}${b.data === undefined ? "" : ` ${typeof b.data === "string" ? b.data : JSON.stringify(b.data)}`}`.slice(0, 1500);
+  const m = String(err?.message ?? err);
+  const at = m.startsWith("RPC:") ? m.lastIndexOf("\n\n") : -1; // starknet.js: params, a blank line, the error
+  return (at > 0 ? m.slice(at).trim() : m).slice(0, 1500);
+}
+/** Only an amount of gas that was too small: anything else must surface as it is. */
+const GAS = "(l1[ _]?data[ _]?|l1[ _]?|l2[ _]?)?gas";
+const TOO_SMALL = [`out of ${GAS}`, `(insufficient|not enough|too low)[^.]{0,40}\\b${GAS}`, `\\bmax(imum)? ${GAS}[^.]{0,40}(too (low|small)|lower|less|smaller|exceeded)`, `exceed\\w*[^.]{0,30}\\b${GAS}[ _]?(limit|bound|amount)`].map((x) => new RegExp(x, "i"));
+export const ranOut = (err) => { const r = reasonOf(err); return !/balance/i.test(r) && TOO_SMALL.some((x) => x.test(r)); };
 
 export function gasPlanner({ fetchBlock, estimate = null, log = () => {} }) {
   const used = new Map(); // key -> { l2, l1Data }
@@ -21,7 +33,7 @@ export function gasPlanner({ fetchBlock, estimate = null, log = () => {} }) {
         const e = await estimate(calls, extra);
         return { l2: up(e.l2_gas_consumed ?? e.l2Gas, 50), l1Data: up((e.l1_data_gas_consumed ?? e.l1DataGas ?? 0) || 1, 50), from: "estimate" };
       } catch (err) {
-        log(`gas estimate for ${key}: ${String(err.message).slice(0, 120)}`);
+        log(`gas estimate for ${key}: ${reasonOf(err).slice(0, 300)}`);
       }
     }
     const last = used.get(key);
@@ -40,9 +52,13 @@ export function gasPlanner({ fetchBlock, estimate = null, log = () => {} }) {
         if (r?.l2_gas) used.set(key, { l2: BigInt(r.l2_gas), l1Data: BigInt(r.l1_data_gas ?? 0) });
         return out;
       } catch (err) {
-        if (attempt >= 6 || !OUT_OF_GAS.test(String(err.message))) throw err;
+        if (attempt >= 6 || !ranOut(err)) {
+          const reason = reasonOf(err);
+          log(`${key}: refused with ${a.l2} L2 gas (${a.from}): ${reason}`);
+          throw Object.assign(new Error(reason, { cause: err }), { reason });
+        }
         a = { l2: a.l2 * 2n, l1Data: a.l1Data * 2n, from: "doubled" };
-        log(`${key}: out of gas, again with ${a.l2} L2 gas`);
+        log(`${key}: ${reasonOf(err).slice(0, 160)}; again with ${a.l2} L2 gas`);
       }
     }
   }
@@ -54,7 +70,7 @@ export function gasPlanner({ fetchBlock, estimate = null, log = () => {} }) {
         const out = await run(cap);
         return out;
       } catch (err) {
-        if (attempt >= 4 || !OUT_OF_GAS.test(String(err.message))) throw err;
+        if (attempt >= 4 || !ranOut(err)) throw err;
         cap *= 4n;
         used.set(`virtual:${key}`, { l2: cap, l1Data: 0n });
         log(`${key}: the proved run needs more gas, cap ${cap}`);
