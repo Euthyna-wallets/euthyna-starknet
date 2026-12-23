@@ -7,6 +7,24 @@ Euthyna gives an AI agent financial infrastructure:
 
 People can work under roles too. Everything is an HTTP API (`docs/API.md`, `/v1/openapi.json`).
 
+## The fastest way: one code
+
+1. In the console, **Members → Connect an agent**: pick what it may do (payments, trading, an
+   existing role, assistant or admin) and its budget. You get a code, valid an hour.
+2. Give the agent the command shown:
+
+   ```sh
+   npx -y https://api.euthyna.io/v1/agent/euthyna-agent-1.0.0.tgz connect ABCD-EFGH
+   claude mcp add euthyna -- npx -y https://api.euthyna.io/v1/agent/euthyna-agent-1.0.0.tgz mcp
+   ```
+
+   The agent makes its own key on its machine; it never leaves it. An agent that already has the MCP
+   server only needs the code: it calls `euthyna_connect`.
+3. Back in the console, approve the agent: one signature for a role, one click for an API key. Its
+   tools appear in its MCP server.
+
+The rest of this page does the same by hand, with the API.
+
 ## 1. Owners: an account, its rules, an agent (5 minutes)
 
 In the console (`app.euthyna.io`), or with the API:
@@ -29,7 +47,7 @@ const role = await eu.roles(vault.id).create({
     { protocol: "aave", chain: 8453, params: { tokens: ["USDC"] } },
     { type: "transfer", chain: 8453, tokens: ["USDC"], recipients: ["pay_…"] },
   ],
-  limits: { budget: { amountUsd: "1000", periodDays: 1 }, prices: { WETH: "3000" } },
+  limits: { budget: { amountUsd: "1000", periodDays: 1 } }, // prices: found by the service
   outsideRules: "ask_owners", // anything else: a proposal for the owners
 });
 const { privateKey, apiKeySecret, member, proposal } = await eu.members(vault.id).add(role.id, { name: "Treasury agent", apiKey: { expiresInDays: 90 } });
