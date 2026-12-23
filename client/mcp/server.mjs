@@ -125,7 +125,8 @@ if (admin) {
 
   server.tool("euthyna_vault", "The account: owners, threshold, guardians, wallets", {}, on((v) => admin.vaults.get(v)));
   server.tool("euthyna_vault_balances", "The account's balances", { chain: z.number().int().optional() }, on((v, { chain }) => admin.vaults.balances(v, chain)));
-  server.tool("euthyna_activity", "What happened on the account, latest first", { limit: z.number().int().optional() }, on((v, { limit }) => admin.events(v, { limit: limit ?? 30 })));
+  server.tool("euthyna_transactions", "What moved on the account, latest first: payments, swaps, calls; by whom, status, amounts, links", { limit: z.number().int().optional() }, on((v, { limit }) => admin.transactions(v, { limit: limit ?? 20 })));
+  server.tool("euthyna_activity", "The account's log, latest first (proposals, approvals, roles, members...)", { limit: z.number().int().optional() }, on((v, { limit }) => admin.events(v, { limit: limit ?? 30 })));
 
   server.tool("euthyna_propose", `Propose a payment or a contract call from the account. ${approve}`, { ...intent, note: z.string().optional() }, on((v, a) => admin.proposals(v).create({ ...pick(a), note: a.note })));
   server.tool("euthyna_proposals", "Proposals and their status (pending, published...)", { status: z.string().optional() }, on((v, { status }) => admin.proposals(v).list({ status })));

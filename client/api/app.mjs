@@ -225,6 +225,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("GET", "/v1/vaults/:vault/bank/rails", async (ctx) => ({ data: await bank().rails(vaultFor(ctx, "read"), { country: ctx.query.get("country") ?? "FR", currency: ctx.query.get("currency") ?? "EUR" }) }), { tag: "Bank", scope: "read", summary: "Payout rails: limits, delay, rate, fee on 100" });
 
   // ---------- activity
+  r.add("GET", "/v1/vaults/:vault/transactions", (ctx) => page(ctx, api.transactions(vaultFor(ctx, "read").id)), { tag: "Activity", scope: "read", summary: "What moved, latest first: payments, swaps (one line each, with what was received), calls; by whom, status, links" });
   r.add("GET", "/v1/vaults/:vault/events", (ctx) => {
     const doc = vaultFor(ctx, "read");
     const types = ctx.query.get("type")?.split(",");

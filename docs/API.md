@@ -297,6 +297,14 @@ The role needs `{ "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": 
 also needs `limits.maxValuePerTx`. The role bounds the tokens, the amount (budget) and the recipient,
 not the price: `slippagePercent` (default 0.5) is the caller's choice.
 
+## What moved
+
+`GET /v1/vaults/:vault/transactions` (scope `read`): payments, swaps and calls, latest first, one line
+each: `{ kind, title, status, by, chainName, sell, buy, steps: [{ label, status, transactionHash,
+explorer }], reason, chargedUsd, createdAt, seconds }`. A swap is one line though it takes several
+transactions, with what it really brought. `status`: `waiting_owners`, `in_progress`, `done`,
+`refused`, `rejected`, `failed`, `reverted`. The account's log stays at `GET …/events`.
+
 ## Agents over MCP
 
 `node client/mcp/server.mjs` (stdio) has two profiles, by the key it is given (both work together):
@@ -313,7 +321,7 @@ User tools:
 - `euthyna_check`, `euthyna_send`, `euthyna_request`, `euthyna_requests`.
 
 Admin tools:
-- `euthyna_vault`, `euthyna_vault_balances`, `euthyna_activity`;
+- `euthyna_vault`, `euthyna_vault_balances`, `euthyna_transactions`, `euthyna_activity`;
 - `euthyna_propose`, `euthyna_proposals`, `euthyna_proposal`, `euthyna_proposal_cancel`;
 - `euthyna_protocols`, `euthyna_roles`, `euthyna_role_create`, `euthyna_role_update`,
   `euthyna_role_test`, `euthyna_role_delete`;

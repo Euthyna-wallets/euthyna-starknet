@@ -591,8 +591,10 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     for (const r of store.list("requests", (x) => x.status === "published" && !relayer.done.has(x.requestKey))) relayer.done.set(r.requestKey, { broadcast: chain.mine(r.transaction, r.from) });
     await api.tick();
   }, 10);
+  const opened = [];
   const mcp = async (env) => {
     const c = new McpClient({ name: "t", version: "1" });
+    opened.push(c);
     await c.connect(new StdioClientTransport({ command: "node", args: [new URL("../mcp/server.mjs", import.meta.url).pathname], env: { PATH: process.env.PATH, EUTHYNA_API_URL: baseUrl, EUTHYNA_AGENTS_DIR: dir, ...env } }));
     const call = async (name, args = {}) => { const o = await c.callTool({ name, arguments: args }); if (o.isError) throw new Error(o.content[0].text); return JSON.parse(o.content[0].text); };
     return { call, tools: async () => (await c.listTools()).tools.map((t) => t.name), close: () => c.close() };
@@ -678,6 +680,18 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     assert.equal(store.list("requests").length, before);
     assert.equal((await user.call("euthyna_swap", { chain: 84532, sell: "USDC", buy: "ETH", amount: "9999" })).status, "not_enough");
 
+    // The account's page: one line per swap, with what it brought, whoever made it.
+    const moved_ = await wait(async () => { const l = (await A.transactions(vault.id)).data.filter((x) => x.kind === "swap"); return l.length === 3 && l.every((x) => x.status === "done") && l; });
+    // (the test's clock stands still: no order to check)
+    assert.deepEqual(moved_.map((x) => x.title).sort(), ["0.05 ETH → 99.999999 USDC", "100 USDC → 0.0499999 ETH", "25 USDC → 0.0124999 ETH"]);
+    const firstSwap = moved_.find((x) => x.title.startsWith("100 USDC"));
+    assert.deepEqual(firstSwap.steps.map((x) => [x.label, x.status]), [["Token approval", "done"], ["Swap", "done"], ["Unwrap to ETH", "done"]]);
+    assert.equal(firstSwap.by.name, "Trading agent");
+    assert.match(firstSwap.explorer, /^https:\/\/sepolia\.basescan\.org\/tx\/0x/);
+    assert.equal(firstSwap.chargedUsd, "100");
+    assert.equal((await admin.call("euthyna_transactions", { limit: 2 })).data.length, 2);
+    await assert.rejects(agent.transactions(vault.id), (e) => e.status === 404); // members do not see the account
+
     // The admin agent may stop it at once; only an owner gives it back.
     await admin.call("euthyna_member_pause", { id: added.member.id });
     await assert.rejects(K.members(vault.id).resume(added.member.id), (e) => e.status === 403);
@@ -687,10 +701,9 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     const wider = await admin.call("euthyna_role_update", { id: role.id, limits: { ...limits, budget: { amountUsd: "1000", periodDays: 1 } } });
     assert.equal(wider.proposals.length, 1);
     assert.equal((await A.members(vault.id).get(added.member.id)).budget.limitUsd, "250");
-    await user.close();
-    await admin.close();
   } finally {
     clearInterval(loop);
+    await Promise.all(opened.map((c) => c.close()));
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

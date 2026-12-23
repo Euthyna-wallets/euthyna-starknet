@@ -15,6 +15,7 @@ import { verifyStark, ownerIdentity } from "./auth.mjs";
 import * as btc from "../bitcoin_owner.mjs";
 import * as wo from "../wallet_owners.mjs";
 import { quoteSwap, receiptOf } from "./swap.mjs";
+import { transactionsOf } from "./transactions.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
 import { compileRole, describe, makeContext } from "./roles.mjs";
 import { newId } from "./store.mjs";
@@ -775,7 +776,7 @@ export class VaultApi {
     // decide. The member's request follows the owners' proposal.
     const spec = role.live ?? role.draft;
     const canAsk = (spec.outsideRules ?? "ask_owners") === "ask_owners" && body.escalate !== false;
-    const reason = r.allowed ? null : r.checks.find((c) => !c.ok)?.label ?? "refused";
+    const reason = r.allowed ? null : whyNot(r.checks) ?? "refused";
     const req = {
       id: newId("req"), vaultId: doc.id, memberId: m.id, roleId: role.id, from, transaction: txJson(tx), details: view, note: body.note ?? null,
       checks: r.checks, permission: r.permission, chargedUsd: r.chargedUsd, charged: r.charged,
@@ -846,7 +847,7 @@ export class VaultApi {
       const bad = steps.findIndex((s) => !s.allowed);
       if (bad >= 0) {
         for (const [k, r] of reqs.entries()) {
-          const reason = k === bad || bad >= steps.length ? steps[bad].checks.find((c) => !c.ok)?.label ?? "refused" : "another step of the same batch is refused";
+          const reason = k === bad || bad >= steps.length ? whyNot(steps[bad].checks) ?? "refused" : "another step of the same batch is refused";
           set(r.id, { status: "refused", reason, ...(steps[k] ? { checks: steps[k].checks } : {}) });
           this.events.emit(m.vaultId, "request.refused", { request: r.id, member: m.id });
         }
@@ -935,7 +936,7 @@ export class VaultApi {
     const id = newId("bat");
     const reqs = built.map(({ tx, view }, k) => {
       const s = steps[k];
-      const reason = s ? s.checks.find((c) => !c.ok)?.label ?? null : "a step before it is refused";
+      const reason = s ? whyNot(s.checks) ?? null : "a step before it is refused";
       return {
         id: newId("req"), vaultId: doc.id, memberId: m.id, roleId: role.id, from, transaction: txJson(tx), details: view, note: body.note ?? null, batch: { id, index: k, size: built.length },
         checks: s?.checks ?? [], permission: s?.permission ? { index: s.permission.index, label: s.permission.label } : null, chargedUsd: s?.chargedUsd ?? "0", charged: s?.charged ?? 0n,
@@ -1049,6 +1050,31 @@ export class VaultApi {
     return this.payee(vaultId, id);
   }
 
+  // ------------------------------------------------------------------ what moved
+
+  /** The account's operations, latest first: payments, swaps (one line each), calls. */
+  transactions(vaultId) {
+    const id = hex(vaultId);
+    return transactionsOf({ requests: this.store.list("requests", (r) => r.vaultId === id), members: this.members(id), payments: this.listProposals(id), chains: this.chains });
+  }
+
+  /** Broadcast requests: mined or not, and what they moved (kept with the request). */
+  async settle() {
+    this.settling ??= new Set();
+    const open = this.store.list("requests", (r) => r.status === "executed" && r.transactionHash && !r.settled && !this.settling.has(r.id)).slice(0, 10);
+    await Promise.all(open.map(async (r) => {
+      this.settling.add(r.id);
+      try {
+        const { status, transfers } = await receiptOf(this.intents, { chainId: Number(r.transaction.chainId), hash: r.transactionHash, wallet: r.from });
+        if (status === "pending") return;
+        this.store.update("requests", r.id, { settled: { status, transfers, at: new Date(this.now()).toISOString() } });
+        if (status === "reverted") this.events.emit(r.vaultId, "transaction.reverted", { request: r.id, member: r.memberId, transactionHash: r.transactionHash });
+      } finally {
+        this.settling.delete(r.id);
+      }
+    }));
+  }
+
   // ------------------------------------------------------------------ swaps
 
   /** Prices a swap from the wallet a member acts on, with the transactions it takes. */
@@ -1119,11 +1145,18 @@ export class VaultApi {
         this.events.emit(r.vaultId, "request.executed", { request: r.id, member: r.memberId, transactionHash: hash, approvedByOwners: true });
       }
     }
+    this.settle().catch((e) => this.log(`receipts: ${e.message}`));
     await this.applyDue();
     await this.events.deliver();
   }
 }
 
+/** Why a check failed, in words (the checks' labels say what should hold). */
+const WHY = { "Role valid": "the role has expired", "Chain allowed": "this chain is not in the role", "ETH sent within the limit": "more ETH than the role may send at once", "Network fee within the limit": "the network fee is over the role's limit", "Function allowed": "this action is not in the role", "Within the budget": "over the budget" };
+const whyNot = (checks) => {
+  const c = checks.find((x) => !x.ok);
+  return c ? WHY[c.label] ?? (c.label.startsWith("Parameters allowed by ") ? `a value is outside the rule "${c.label.slice(22)}"` : c.label) : undefined;
+};
 const short = (a) => (a ? `${String(a).slice(0, 6)}…${String(a).slice(-4)}` : "?");
 const clean = (spec) => JSON.parse(JSON.stringify(spec ?? {}));
 const rolesStatus = (draft, live) => (!live ? "draft" : JSON.stringify(draft) === JSON.stringify(live) ? "active" : "changed");
