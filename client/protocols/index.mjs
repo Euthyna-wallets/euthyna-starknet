@@ -5,7 +5,7 @@
 import * as evm from "./evm.mjs";
 import * as off from "./offchain.mjs";
 import * as sol from "./solana.mjs";
-export { TOKENS, CHAINS, tokenList, bytes32 } from "./tokens.mjs";
+export { TOKENS, CHAINS, PriceBook, tokenList, bytes32, usd18 } from "./tokens.mjs";
 export { evm, off as offchain, sol as solana };
 
 export const CATALOG = [

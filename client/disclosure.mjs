@@ -10,7 +10,7 @@
 //   wallet is the vault's (`paymentReceipt` / `verifyReceipt`).
 import { hash, shortString } from "starknet";
 import { openState, sealState } from "./state_box.mjs";
-import { encodeState, stateCommitment, vaultId } from "./shielded.mjs";
+import { encodeState, firstState, stateCommitment } from "./shielded.mjs";
 import { walletPath } from "./vault.mjs";
 import { payloadTargets } from "./role_payloads.mjs";
 import { encodePolicy } from "./gate.mjs";
@@ -54,22 +54,23 @@ export async function discloseStates({ events, boxKey, auditorPub, fromBlock = 0
   return out;
 }
 
-/** The auditor's side: opens each item, checks it is the state committed on chain. */
+/** The auditor's side: opens each item, checks it is a state of the chain: out of a proven action
+ *  (`isState`), or a first state that is the one its seed and configuration give. */
 export async function verifyDisclosedStates({ items, auditorKey, isState }) {
   const states = [];
+  const real = async (st, commitment) => (BigInt(st.nonce) === 0n ? stateCommitment(firstState(st)) === commitment : isState(commitment));
   for (const item of items) {
     const opened = await openState({ blob: item.blob, boxKey: auditorKey });
-    if (!opened || stateCommitment(opened.state) !== item.commitment || !(await isState(item.commitment))) throw new Error(`item at block ${item.block} does not match the chain`);
+    if (!opened || stateCommitment(opened.state) !== item.commitment || !(await real(opened.state, item.commitment))) throw new Error(`item at block ${item.block} does not match the chain`);
     states.push({ ...opened, block: item.block });
   }
   return states;
 }
 
 /** One wallet, nothing else: the auditor recomputes the path and follows it. */
-export const walletDisclosure = ({ idSeed, walletSecret, domain = 0n, chain }) => {
-  const id = vaultId(idSeed);
-  return { vaultId: id, walletSecret: BigInt(walletSecret), domain: BigInt(domain), chain, path: walletPath({ vault: id, walletSecret, domain, chain }) };
-};
+export const walletDisclosure = ({ vaultId, walletSecret, domain = 0n, chain }) => ({
+  vaultId: BigInt(vaultId), walletSecret: BigInt(walletSecret), domain: BigInt(domain), chain, path: walletPath({ vault: vaultId, walletSecret, domain, chain }),
+});
 export const verifyWalletDisclosure = (d) => walletPath({ vault: d.vaultId, walletSecret: d.walletSecret, domain: d.domain, chain: d.chain }) === BigInt(d.path);
 
 /** A receipt for one payment: the payload, its entry (from the batch or the hub's

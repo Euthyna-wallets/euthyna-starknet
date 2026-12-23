@@ -16,6 +16,13 @@ const le64 = (data, offset) => {
   for (let i = 7; i >= 0; i--) v = v * 256n + BigInt(data[offset + i]);
   return v;
 };
+/** `amount` base units in budget units (USD, 6 decimals), rounded up; `price`: USD with 18 decimals
+ *  per whole token. */
+export const priceIn = (amount, price, decimals) => {
+  const unit = pow(10n, BigInt(decimals) + 12n);
+  return (BigInt(amount) * BigInt(price) + unit - 1n) / unit;
+};
+const ADDRESS_BOUND = 1n << 160n;
 const toBudget = (amount, decimals) => (decimals >= 6n ? (amount + pow(10n, decimals - 6n) - 1n) / pow(10n, decimals - 6n) : amount * pow(10n, 6n - decimals));
 
 function read(src, param) {
@@ -39,13 +46,13 @@ function dynamic(src, param) {
 }
 const isLogic = (op) => [OP.AND, OP.OR, OP.NOR, OP.ARRAY_SOME, OP.ARRAY_EVERY, OP.MATCHES].includes(op);
 
-function children(cs, i, op, src, selfWord, element, acc) {
+function children(cs, i, op, src, ctx, element, acc) {
   let anyOk = false;
   let all = true;
   for (let j = i + 1; j < cs.length; j++) {
     if (cs[j].parent !== i) continue;
     const branch = { charged: 0n };
-    const ok = evalNode(cs, j, src, selfWord, element, branch);
+    const ok = evalNode(cs, j, src, ctx, element, branch);
     if (ok) {
       if (!anyOk || op === OP.AND) acc.charged += branch.charged;
       anyOk = true;
@@ -55,16 +62,16 @@ function children(cs, i, op, src, selfWord, element, acc) {
   return op === OP.AND ? all : op === OP.OR ? anyOk : !anyOk;
 }
 
-function evalNode(cs, i, src, selfWord, element, acc) {
+function evalNode(cs, i, src, ctx, element, acc) {
   const n = cs[i];
   const op = Number(n.op);
   const value = BigInt(n.value ?? 0);
   const param = Number(n.param ?? 0);
   if (op === OP.PASS) return true;
-  if (op === OP.AND || op === OP.OR || op === OP.NOR) return children(cs, i, op, src, selfWord, element, acc);
+  if (op === OP.AND || op === OP.OR || op === OP.NOR) return children(cs, i, op, src, ctx, element, acc);
   if (op === OP.MATCHES) {
     if (src.kind !== "abi") throw new Error("BAD_CONDITIONS");
-    return children(cs, i, OP.AND, { ...src, base: src.base + Number(word(src.data, src.base + 32 * param)) }, selfWord, element, acc);
+    return children(cs, i, OP.AND, { ...src, base: src.base + Number(word(src.data, src.base + 32 * param)) }, ctx, element, acc);
   }
   if (op === OP.ARRAY_SOME || op === OP.ARRAY_EVERY) {
     const { at, len } = dynamic(src, param);
@@ -72,28 +79,27 @@ function evalNode(cs, i, src, selfWord, element, acc) {
     let result = op === OP.ARRAY_EVERY;
     for (let k = 0; k < len; k++) {
       const branch = { charged: 0n };
-      const ok = children(cs, i, OP.AND, src, selfWord, word(src.data, at + 32 * k), branch);
+      const ok = children(cs, i, OP.AND, src, ctx, word(src.data, at + 32 * k), branch);
       if (op === OP.ARRAY_SOME && ok) { acc.charged += branch.charged; result = true; break; }
       if (op === OP.ARRAY_EVERY) { if (!ok) { result = false; break; } acc.charged += branch.charged; }
     }
     return result;
   }
   if (op === OP.VALUE_LTE) return src.value <= value;
-  if (op === OP.VALUE_PRICED) {
-    acc.charged += (src.value * value + 10n ** 18n - 1n) / 10n ** 18n;
-    return true;
-  }
   if (op === OP.EQ_BYTES || op === OP.LEN_LTE) {
     const { at, len } = dynamic(src, param);
     if (op === OP.LEN_LTE) return BigInt(len) <= value;
     return BigInt(keccak256(src.data.subarray(at, at + len))) === value;
   }
   const w = element ?? read(src, param);
+  // A word that is no address is refused outright, whatever the rule around it.
+  if ((op === OP.EQ_ADDRESS || (op === OP.EQ_SELF && src.kind === "abi")) && w >= ADDRESS_BOUND) throw new Error("PARAMETER_NOT_ALLOWED");
   switch (op) {
-    case OP.EQ: return w === value;
+    case OP.EQ:
+    case OP.EQ_ADDRESS: return w === value;
     case OP.GT: return w > value;
     case OP.LT: return w < value;
-    case OP.EQ_SELF: return w === selfWord;
+    case OP.EQ_SELF: return w === ctx.self;
     case OP.BITMASK: {
       const two120 = 1n << 120n;
       const shift = value >> 240n;
@@ -101,8 +107,9 @@ function evalNode(cs, i, src, selfWord, element, acc) {
     }
     case OP.ALLOWANCE: acc.charged += toBudget(w, value); return true;
     case OP.ALLOWANCE_PRICED: {
-      const unit = pow(10n, value % 256n);
-      acc.charged += (w * (value >> 8n) + unit - 1n) / unit;
+      const price = ctx.prices?.[Number(value >> 8n)];
+      if (!price) throw new Error("NO_PRICE");
+      acc.charged += priceIn(w, price, value % 256n);
       return true;
     }
     default: throw new Error("BAD_CONDITIONS");
@@ -116,43 +123,53 @@ function checkShape(cs) {
   });
 }
 
-export function evaluate(conditions, src, selfWord) {
+/** `context`: `{ self (the role's wallet as a number), prices (the policy's, resolved) }`. */
+export function evaluate(conditions, src, context) {
   if (!conditions.length) return { ok: true, charged: 0n };
   checkShape(conditions);
   const acc = { charged: 0n };
   try {
-    return { ok: evalNode(conditions, 0, src, BigInt(selfWord ?? 0), undefined, acc), charged: acc.charged };
+    return { ok: evalNode(conditions, 0, src, { ...context, self: BigInt(context?.self ?? 0) }, undefined, acc), charged: acc.charged };
   } catch (e) {
     return { ok: false, error: e.message, charged: 0n };
   }
 }
 
-/** Would `tx` ({ chainId, to, value, data }) pass `permission` (evm)? `{ ok, charged, reason }`. */
-export function checkCall(permission, tx, selfAddress) {
+/** Would `tx` ({ chainId, to, value, data }) pass `permission` (evm)? `{ ok, charged, reason }`.
+ *  `context`: `{ self, prices, coin }`, `coin` being the price of the chain's coin (the native value
+ *  sent away is charged at it). */
+export function checkCall(permission, tx, { self, prices, coin } = {}) {
   if (Number(permission.chainId) !== Number(tx.chainId) || BigInt(permission.target) !== BigInt(tx.to)) return { ok: false, reason: "FUNCTION_NOT_ALLOWED" };
-  if (BigInt(tx.value ?? 0) > BigInt(permission.maxValue ?? 0)) return { ok: false, reason: "VALUE_OVER_LIMIT" };
-  if (permission.anyFunction) return { ok: true, charged: 0n };
+  const value = BigInt(tx.value ?? 0);
+  if (value > BigInt(permission.maxValue ?? 0)) return { ok: false, reason: "VALUE_OVER_LIMIT" };
+  if (value > 0n && !permission.keepsValue && !coin) return { ok: false, reason: "NO_PRICE" };
+  const sent = permission.keepsValue || value === 0n ? 0n : priceIn(value, coin, 18);
   const data = hexToBytes(tx.data ?? "0x");
+  if (permission.call === "any") return { ok: true, charged: sent };
+  if (permission.call === "transfer") return data.length ? { ok: false, reason: "FUNCTION_NOT_ALLOWED" } : { ok: true, charged: sent };
   if (data.length < 4 || Number(BigInt(`0x${bytesToHex(data.subarray(0, 4))}`)) !== Number(permission.selector)) return { ok: false, reason: "FUNCTION_NOT_ALLOWED" };
-  const r = evaluate(permission.conditions, { kind: "abi", data, base: 4, value: BigInt(tx.value ?? 0) }, BigInt(selfAddress ?? 0));
-  return r.ok ? r : { ...r, reason: r.error ?? "PARAMETER_NOT_ALLOWED" };
+  const r = evaluate(permission.conditions, { kind: "abi", data, base: 4, value }, { self, prices });
+  return r.ok ? { ok: true, charged: r.charged + sent } : { ...r, reason: r.error ?? "PARAMETER_NOT_ALLOWED" };
 }
 
+/** What an EVM transaction's network fee counts in the budget, at its maximum. */
+export const feeCharge = (tx, coin) => priceIn(BigInt(tx.gas) * BigInt(tx.maxFeePerGas), coin, 18);
+
 /** Typed data: `encoded` (encodeData hex) against a typed permission. */
-export function checkTyped(permission, { domainSeparator, encoded }, selfAddress) {
+export function checkTyped(permission, { domainSeparator, encoded }, { self, prices } = {}) {
   if (BigInt(permission.domainSeparator) !== BigInt(domainSeparator)) return { ok: false, reason: "FUNCTION_NOT_ALLOWED" };
   const data = hexToBytes(encoded);
   if (word(data, 0) !== BigInt(permission.typeHash)) return { ok: false, reason: "FUNCTION_NOT_ALLOWED" };
-  const r = evaluate(permission.conditions, { kind: "abi", data, base: 32, value: 0n }, BigInt(selfAddress ?? 0));
+  const r = evaluate(permission.conditions, { kind: "abi", data, base: 32, value: 0n }, { self, prices });
   return r.ok ? r : { ...r, reason: r.error ?? "PARAMETER_NOT_ALLOWED" };
 }
 
 /** One Solana instruction `{ program, accounts (bigint keys), data (hex) }`. */
-export function checkSolana(permission, ix) {
+export function checkSolana(permission, ix, { prices } = {}) {
   if (BigInt(permission.program) !== BigInt(ix.program)) return { ok: false, reason: "FUNCTION_NOT_ALLOWED" };
   const data = hexToBytes(ix.data);
   const prefix = hexToBytes(permission.dataPrefix ?? "0x");
   if (data.length < prefix.length || prefix.some((b, i) => data[i] !== b)) return { ok: false, reason: "FUNCTION_NOT_ALLOWED" };
-  const r = evaluate(permission.conditions, { kind: "solana", data, accounts: ix.accounts.map(BigInt) }, BigInt(permission.selfKey ?? 0));
+  const r = evaluate(permission.conditions, { kind: "solana", data, accounts: ix.accounts.map(BigInt) }, { self: permission.selfKey ?? 0, prices });
   return r.ok ? r : { ...r, reason: r.error ?? "PARAMETER_NOT_ALLOWED" };
 }

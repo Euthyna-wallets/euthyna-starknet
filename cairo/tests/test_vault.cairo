@@ -1,6 +1,8 @@
 use core::num::traits::Zero;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
-use euthyna_starknet::gate_policy::{BudgetRule, Erc20Limit, GatePolicy, gate_policy_commitment};
+use euthyna_starknet::gate_policy::{
+    BudgetRule, ChainRule, Erc20Limit, GatePolicy, PriceRule, gate_policy_commitment,
+};
 use euthyna_starknet::private_role_account::{
     IAccountDispatcher, IAccountDispatcherTrait, SIG_KIND_VAULT,
 };
@@ -35,8 +37,8 @@ use snforge_std::signature::stark_curve::{
 };
 use snforge_std::signature::{KeyPairTrait, SignerTrait};
 use snforge_std::{
-    CheatSpan, ContractClassTrait, DeclareResultTrait, EventSpyAssertionsTrait, MessageToL1SpyTrait,
-    cheat_caller_address, cheat_proof_facts, cheat_resource_bounds, declare, spy_events,
+    CheatSpan, ContractClassTrait, DeclareResultTrait, EventSpyAssertionsTrait, EventSpyTrait,
+    MessageToL1SpyTrait, cheat_caller_address, cheat_proof_facts, cheat_resource_bounds, declare, spy_events,
     spy_messages_to_l1, start_cheat_block_number_global, start_cheat_block_timestamp_global,
     start_cheat_caller_address, stop_cheat_caller_address,
 };
@@ -99,7 +101,8 @@ fn setup() -> Setup {
         .deploy(
             @array![
                 (*vault_class.class_hash).into(),
-                (*declare("SharedGate").unwrap().contract_class().class_hash).into(), 0, 450, 0,
+                (*declare("SharedGate").unwrap().contract_class().class_hash).into(), 0, 450, 120, 0,
+                0,
             ],
         )
         .unwrap();
@@ -331,16 +334,19 @@ fn test_proposal_executes_once() {
 }
 
 #[test]
-#[feature("safe_dispatcher")]
-fn test_same_signature_request_cannot_be_emitted_twice() {
+fn test_the_same_signature_is_requested_once() {
     let s = setup();
     let id = alice_proposes(s, @sign_action(4));
     bob_approves(s, id);
     vault_d(s).execute(id, sign_action(4));
     let id2 = alice_proposes(s, @sign_action(4));
     bob_approves(s, id2);
-    let err = vault_safe(s).execute(id2, sign_action(4)).unwrap_err();
-    assert_eq!(*err.at(0), 'ALREADY_REQUESTED');
+    // Asked again: nothing more happens (it does not fail, see `VaultHub::first_time`).
+    let mut spy = spy_events();
+    vault_d(s).execute(id2, sign_action(4));
+    for (from, _) in spy.get_events().events {
+        assert!(from != s.hub);
+    }
 }
 
 #[test]
@@ -553,7 +559,7 @@ fn supplier() -> EthAddress {
 fn gate_policy() -> GatePolicy {
     GatePolicy {
         expires_at: NOW + 30 * DAY,
-        chain_ids: array![11155111].span(),
+        chains: array![ChainRule { id: 11155111, native: 0 }].span(),
         max_value: 0,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
@@ -565,6 +571,7 @@ fn gate_policy() -> GatePolicy {
             .span(),
         erc20_recipients: array![supplier()].span(),
         budget: BudgetRule { period: 0, limit: 0 },
+        prices: array![PriceRule { pair: 0, reference: 1 }].span(),
         conditions: array![].span(),
         permissions_root: 0,
         permissions_depth: 0,

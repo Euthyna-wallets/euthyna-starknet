@@ -102,8 +102,7 @@ form a custom permission's `function` takes.
       "where": { "memo": { "maxLength": 64 } },
       "$spend": { "token": "token", "amount": "amount", "tokens": ["USDC", "WETH"] } }
   ],
-  "limits": { "budget": { "amountUsd": "1000", "periodDays": 1 }, "prices": { "WETH": "3000", "ETH": "3000" },
-              "maxValuePerTx": "0", "maxNetworkFee": "0.01", "expiresAt": "2027-03-18T00:00:00Z", "finalityAboveUsd": "25000" }
+  "limits": { "budget": { "amountUsd": "1000", "periodDays": 1 }, "expiresAt": "2027-03-18T00:00:00Z" }
 }
 ```
 
@@ -128,7 +127,19 @@ the account's own address.
 
 Rules that do not depend on the role:
 - The budget applies per member. Each member's budget note is its own.
-- Non-stable tokens count at the prices the owners set in `limits.prices`.
+- The budget counts everything that leaves: tokens spent, the chain's coin sent, and network fees at
+  their maximum. No other cap is needed; `limits.maxValuePerTx` and `limits.maxNetworkFee` (ETH)
+  add one per transaction, `limits.finalityAboveUsd` makes large payments wait for Ethereum.
+- Prices are found, not typed. When a role is made (and each time it is proposed), the service looks
+  for the price of each token its budget counts: Pragma's oracle (ETH, BTC), else public market prices
+  by token address, else the chain's own Uniswap pools. The role's `prices` says which, from where and
+  when. The owners approve them with the role.
+  - A token with a live price on Starknet (`live: true`) counts at that price when the proof is made.
+  - The others count at the price the owners approved: the budget then amounts to a number of tokens.
+  - None found: the role is refused until the owners give one (`limits.prices: { "PEPE": "0.0000038" }`),
+    or drop the token. A price is never guessed, and never zero.
+- Any token works: a symbol of the catalog, or its address (its symbol and decimals are read on chain).
+  In transfers, the chain's coin too (`"tokens": ["ETH"]`).
 - `wallet: "vault"` (default): the role acts on the vault's own wallet, as a Zodiac module acts on
   its Safe. `"separate"`: the role gets its own sub-account.
 
@@ -204,9 +215,20 @@ holder at Noah. It is opt-in, per vault.
 |---|---|---|---|
 | Starknet wallet (Ready/Argent, Braavos, any SNIP-6 account) | `{ "starknet": { "address": "0x… account", "signature": [felts] } }`: typed data `Approval { digest: starknet_keccak("Euthyna owner: <address>") }` | `{ starknetAddress }` challenge; sign `typedData` (digest = starknet_keccak of the message) | `{ starknet: { address, signature } }`: typed data `Approval { digest }` |
 | Solana wallet (Phantom, Solflare, Backpack) | `{ "solana": { "address", "signature": "<ed25519 of \"Euthyna owner: <address>\">" } }` | `{ solanaAddress }` challenge, signed as a message | `{ solana: { address, signature } }`: signature of the message `0x<digest>` |
-| Ethereum wallet | `{ "address": "0x…" }` | `{ address }` challenge, EIP-191 | `{ address, signature }`: personal_sign of `digest` |
+| Ethereum wallet | `{ "address": "0x…" }` | `{ address }` challenge, EIP-191 | `{ address, signature, typed: true }`: the action itself as typed data (below); or `{ address, signature }`: personal_sign of `digest` |
 | Bitcoin wallet | `{ "bitcoin": { "address": "bc1q…", "signature": "<BIP-137 of \"Euthyna owner: <address>\">" } }` (or `{ publicKey }`) | `{ bitcoinAddress }` challenge, BIP-137 message signature | `{ bitcoin: { signature } }`: BIP-137 signature of the message `0x<digest>` |
-| Mailbox (guardians, ZK Email) | `{ "guardian": "gdn_…" }` once enrolled | — | an email to the recovery address whose subject holds `0x<digest>` |
+| Mailbox (guardians, ZK Email) | `{ "guardian": "gdn_…" }` once enrolled | — | an email to the recovery address whose subject is exactly `euthyna approve 0x<digest>` |
+
+**What the wallet shows is what is approved.** An Ethereum owner signs the action as EIP-712 typed
+data (`client/clear_signing.mjs`): `TokenPayment { network, token, to, amount, … }`, `Payment`,
+`ContractCall`, `Owners`, `Recovery`, or `AccountChange` in words. The proof builds that message again
+from the action (`cairo/src/clear_signing.cairo`): a site or a server that shows one thing and submits
+another gets a signature that is worth nothing.
+
+For the other wallets, and for what a role allows, `GET …/proposals/:id/signing` gives everything an
+approval commits to. `checkApproval` and `checkRole` (`client/verify.mjs`) compute the digest again on
+the owner's device and compare it with what is shown. The SDK's `approve` and the console do it before
+any signature.
 
 A Starknet wallet signs SNIP-12 typed data (revision 1, domain `Euthyna` / `1` / `SN_SEPOLIA` or
 `SN_MAIN`, type `Approval(digest: felt)`). The proof calls the account's own `is_valid_signature`
@@ -235,20 +257,24 @@ signature is checked against the provider's key. The guardian's id is
 never the address. The owners then propose it in the guardians (`owners/changes`).
 
 To recover, anyone with the account's id calls `POST /v1/recoveries { vault, owners, threshold }`
-(public). The answer gives the subject each mailbox guardian sends
-(`euthyna approve 0x<digest>`); Ethereum or Bitcoin guardians approve the proposal like owners do.
-The proof checks each email inside, then the change waits `recoveryDelayDays`: the owners can
-cancel it with `owners/changes/cancel`. `GET /v1/recoveries/:vault/:id` gives the progress.
+(public). It changes nothing by itself, and several requests can wait side by side. The answer gives
+the subject each mailbox guardian sends, exactly (`euthyna approve 0x<digest>`; a reply approves
+nothing); wallet guardians approve the proposal like owners do. The proof checks each email inside,
+then the recovery waits `recoveryDelayDays`: the owners can cancel it with `owners/changes/cancel`.
+`GET /v1/recoveries/:vault/:id` gives the progress. A mailbox is bound to its provider's key: if the
+provider replaces it, the event `guardian.key_changed` says to add the guardian again.
 
 ## Owners and recovery
 
 - `POST /v1/vaults/:vault/owners/changes` proposes new owners, threshold, guardians or delays. Once
   approved, the change waits `adminDelayHours`, then the service applies it.
-- `POST …/owners/changes/cancel` proposes to cancel a pending change or recovery.
+- `POST …/owners/changes/cancel { what: "change" | "recovery" }` proposes to cancel the one that waits.
+  The owners' change and the guardians' recovery wait side by side: guardians cannot stop the change
+  that removes them, and their recovery goes with them.
 - `POST /v1/vaults/:vault/recovery` is for guardians: it proposes new owners, applied after
   `recoveryDelayDays` unless the owners cancel.
-- `POST …/box-keys` adds an owner's box key, so that owner can read the vault's state from the
-  chain.
+- `POST …/box-keys` gives your own box key (from your own session), so you can read the vault's state
+  from the chain. Nobody can give one for someone else.
 
 ## Webhooks
 
@@ -293,9 +319,8 @@ const s = await agent.member.swap({ chain: 8453, sell: "USDC", buy: "ETH", amoun
 ```
 
 The role needs `{ "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC", "ETH"],
-"tokensOut": ["USDC", "ETH"] } }`. `"ETH"` in a list adds the right to wrap or unwrap it; selling ETH
-also needs `limits.maxValuePerTx`. The role bounds the tokens, the amount (budget) and the recipient,
-not the price: `slippagePercent` (default 0.5) is the caller's choice.
+"tokensOut": ["USDC", "ETH"] } }`. `"ETH"` in a list adds the right to wrap or unwrap it. The role bounds the tokens, the amount (budget)
+and the recipient, not the price: `slippagePercent` (default 0.5) is the caller's choice.
 
 ## What a proposal does, in words
 

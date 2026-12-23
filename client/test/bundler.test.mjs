@@ -9,7 +9,7 @@ const GATE = 0x6a7en;
 const USDC = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
 const SUPPLIER = "0x2222222222222222222222222222222222222222";
 const policy = {
-  expiresAt: 2_000_000_000, chainIds: [8453], maxValue: 0, maxGasCost: 10n ** 16n, allowedTargets: [],
+  expiresAt: 2_000_000_000, chains: [{ id: 8453, native: 0 }], prices: [{ pair: null, reference: 3000n * 10n ** 18n }], maxValue: 0, maxGasCost: 10n ** 16n, allowedTargets: [],
   erc20Limits: [{ token: USDC, maxAmount: 10_000_000n, countsInBudget: true, decimals: 6 }],
   erc20Recipients: [SUPPLIER], budget: { period: 86400, limit: 15_000_000n }, conditions: [], salt: 7n,
 };

@@ -8,11 +8,31 @@
 //            before the swap runs); what came above it stays as WETH and joins the next one
 import { erc20Abi, formatUnits, maxUint256, parseAbi, parseEventLogs, parseUnits } from "viem";
 import { UNISWAP } from "../protocols/evm.mjs";
-import { ApiError, bad } from "./http.mjs";
+import { ApiError, bad } from "./errors.mjs";
 
 const FEES = [100, 500, 3000, 10000];
 const QUOTER = parseAbi(["function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96) params) view returns (uint256 amountOut,uint160 sqrtPriceX96After,uint32 ticksCrossed,uint256 gasEstimate)"]);
 export const SWAP_FN = "exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96) params)";
+
+/** USD per whole token from the chain's own pools (against USDC, or WETH then USDC), or null. */
+export async function poolPrice(intents, { chainId, address, decimals }) {
+  const chain = intents.chains[chainId];
+  const uni = UNISWAP[chainId];
+  const usdc = chain?.tokens.USDC;
+  if (!uni || !usdc) return null;
+  const c = intents.client(chain);
+  const best = async (tokenIn, amountIn, tokenOut) => {
+    const outs = await Promise.all(FEES.map((fee) => c.readContract({ address: uni.quoter, abi: QUOTER, functionName: "quoteExactInputSingle", args: [{ tokenIn, tokenOut, amountIn, fee, sqrtPriceLimitX96: 0n }] }).then((r) => BigInt(Array.isArray(r) ? r[0] : r)).catch(() => 0n)));
+    return outs.reduce((a, b) => (b > a ? b : a), 0n);
+  };
+  const one = 10n ** BigInt(decimals);
+  const usd = (raw) => (raw > 0n ? formatUnits(raw, usdc.decimals) : null);
+  if (address.toLowerCase() === usdc.address.toLowerCase()) return "1";
+  const direct = await best(address, one, usdc.address);
+  if (direct > 0n || address.toLowerCase() === uni.weth.toLowerCase()) return usd(direct);
+  const weth = await best(address, one, uni.weth);
+  return weth > 0n ? usd(await best(uni.weth, weth, usdc.address)) : null;
+}
 
 export async function quoteSwap(intents, from, body = {}) {
   const chain = intents.chain(body.chain);

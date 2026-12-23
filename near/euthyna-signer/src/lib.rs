@@ -12,6 +12,11 @@
 //! No owner, no admin method, no upgrade: once deployed, the account's full-access keys are
 //! deleted. Changing the hub means deploying a new signer arm (new derived addresses).
 //!
+//! Nothing is stored but the configuration: storage would have to be paid for, for ever, by an
+//! account nobody controls any more, and signatures would stop the day it runs out. Relaying the
+//! same request again costs its caller a call and gives another signature of the same payload,
+//! which allows nothing more (a transaction runs once).
+//!
 //! Flow of `sign(sign_payload, message)`:
 //! 1. Anyone passes the MPC foreign-tx payload (Starknet tx id, finality, one `Log` extractor and the
 //!    log values) and, for ed25519, the message whose keccak256 the vault bound in the event.
@@ -20,7 +25,7 @@
 //!    asks the MPC network to verify it (`verify_foreign_transaction`): nodes read Starknet
 //!    themselves.
 //! 3. On success it requests the signature on the vault path: secp256k1 (EVM, Bitcoin) or ed25519
-//!    (Solana).
+//!    (Solana); the MPC network's answer is the answer of the call.
 use near_mpc_sdk::foreign_chain::starknet::{
     StarknetExtractedValue, StarknetExtractor, StarknetFelt, StarknetFinality,
 };
@@ -28,8 +33,7 @@ use near_mpc_sdk::foreign_chain::{
     DomainId, ExtractedValue, ForeignChainRpcRequest, ForeignTxPayloadVersion,
     ForeignTxSignPayload, VerifyForeignTransactionRequestArgs, VerifyForeignTransactionResponse,
 };
-use near_mpc_sdk::sign::{Payload, SignRequestArgs, SignatureRequestResponse};
-use near_sdk::store::LookupSet;
+use near_mpc_sdk::sign::{Payload, SignRequestArgs};
 use near_sdk::{
     env, ext_contract, near, require, AccountId, Gas, NearToken, PanicOnDefault, Promise,
     PromiseError,
@@ -37,7 +41,6 @@ use near_sdk::{
 
 const MPC_CALL_GAS: Gas = Gas::from_tgas(15);
 const ON_VERIFIED_GAS: Gas = Gas::from_tgas(40);
-const ON_SIGNED_GAS: Gas = Gas::from_tgas(10);
 const MPC_DEPOSIT: NearToken = NearToken::from_yoctonear(1);
 /// Vault-side curve ids (`euthyna_starknet::vault::DOMAIN_*`).
 pub const CURVE_SECP256K1: u64 = 0;
@@ -58,17 +61,6 @@ pub struct SignRequest {
     pub curve: u64,
     /// secp256k1: the 32-byte hash to sign; ed25519: keccak256 of the message (big-endian).
     pub payload_hash: [u8; 32],
-}
-
-impl SignRequest {
-    /// Replay key: one signature per (path, curve, payload).
-    pub fn id(&self) -> [u8; 32] {
-        let mut bytes = Vec::with_capacity(72);
-        bytes.extend_from_slice(&self.path_id);
-        bytes.extend_from_slice(&self.curve.to_be_bytes());
-        bytes.extend_from_slice(&self.payload_hash);
-        env::keccak256_array(&bytes)
-    }
 }
 
 #[near(serializers = [json])]
@@ -92,7 +84,6 @@ pub struct EuthynaSigner {
     foreign_tx_domain: u64,
     secp256k1_domain: u64,
     ed25519_domain: u64,
-    signed: LookupSet<[u8; 32]>,
 }
 
 /// `starknet_keccak(name)`: keccak256 truncated to 250 bits (Cairo `selector!`).
@@ -213,7 +204,6 @@ impl EuthynaSigner {
             foreign_tx_domain,
             secp256k1_domain,
             ed25519_domain,
-            signed: LookupSet::new(b"s"),
         }
     }
 
@@ -235,15 +225,11 @@ impl EuthynaSigner {
         derivation_path(&parse_felt(&path_id))
     }
 
-    pub fn is_signed(&self, request: SignRequest) -> bool {
-        self.signed.contains(&request.id())
-    }
-
-    /// Anyone can relay a vault request; the MPC network verifies it on Starknet.
+    /// Anyone can relay a vault request; the MPC network verifies it on Starknet. Returns the MPC
+    /// network's signature.
     /// `message`: hex of the ed25519 message (Solana transaction message), none for secp256k1.
-    pub fn sign(&mut self, sign_payload: ForeignTxSignPayload, message: Option<String>) -> Promise {
+    pub fn sign(&self, sign_payload: ForeignTxSignPayload, message: Option<String>) -> Promise {
         let request = self.parse_request(&sign_payload);
-        require!(!self.signed.contains(&request.id()), "already signed");
         let mpc_payload = Self::mpc_payload(&request, message.as_deref());
         let expected_payload_hash = sign_payload
             .compute_msg_hash()
@@ -267,7 +253,7 @@ impl EuthynaSigner {
 
     #[private]
     pub fn on_verified(
-        &mut self,
+        &self,
         request: SignRequest,
         mpc_payload: Payload,
         expected_payload_hash: [u8; 32],
@@ -292,22 +278,6 @@ impl EuthynaSigner {
             .with_static_gas(MPC_CALL_GAS)
             .with_attached_deposit(MPC_DEPOSIT)
             .sign(SignRequestArgs { path, payload: mpc_payload, domain_id: DomainId(domain) })
-            .then(
-                Self::ext(env::current_account_id())
-                    .with_static_gas(ON_SIGNED_GAS)
-                    .on_signed(request.id()),
-            )
-    }
-
-    #[private]
-    pub fn on_signed(
-        &mut self,
-        request_id: [u8; 32],
-        #[callback_result] result: Result<SignatureRequestResponse, PromiseError>,
-    ) -> SignatureRequestResponse {
-        let signature = result.unwrap_or_else(|_| env::panic_str("MPC signing failed"));
-        self.signed.insert(request_id);
-        signature
     }
 }
 

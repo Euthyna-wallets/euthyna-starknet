@@ -1,7 +1,8 @@
-// Email guardians (phase 7): a guardian approves a recovery by sending an email whose subject holds
-// the approval digest. This module builds what the proof checks (`cairo/src/email.cairo`) from the
-// raw email: the DKIM-signed header block (relaxed canonicalization), the offsets of its `from:`
-// and `subject:` lines, and the RSA steps of `s^65537 mod n`.
+// Email guardians (phase 7): a guardian approves a recovery by sending an email whose subject is
+// exactly `approvalSubject(digest)`: a reply ("Re: …") approves nothing. This module builds what the
+// proof checks (`cairo/src/email.cairo`) from the raw email: the DKIM-signed header block (relaxed
+// canonicalization), the offsets of its `from:` and `subject:` lines, and the RSA steps of
+// `s^65537 mod n`.
 import { createPublicKey } from "node:crypto";
 import { hash, shortString } from "starknet";
 import { keccak256, toHex } from "viem";
@@ -21,8 +22,18 @@ export function emailGuardianId({ address, modulus, salt }) {
   return poseidon([EMAIL_TAG, h & MASK, h >> 128n, modulusHash(modulus), BigInt(salt)]);
 }
 
-/** The subject (or the part of it) an approval of `digest` needs. */
-export const approvalSubject = (digest) => `0x${BigInt(digest).toString(16).padStart(64, "0")}`;
+/** The whole subject an approval of `digest` needs. */
+export const approvalSubject = (digest) => `euthyna approve 0x${BigInt(digest).toString(16).padStart(64, "0")}`;
+
+/** The address of a `From:` value, in the two plain forms the proof reads: `alice@example.com` or
+ *  `Alice <alice@example.com>` (the name: plain words or one quoted string). Comments, lists and
+ *  anything after the `>` are refused (null): two programs could read two senders there. */
+export function plainSender(value) {
+  const v = value.replace(/^ +/, "");
+  const word = "[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+";
+  const m = v.match(new RegExp(`^(?:(?:"[^"<>\\\\]*" *|[^"<>\\\\(),:;@\\[\\]]*)<(${word}@${word})>|(${word}@${word}))$`));
+  return m ? m[1] ?? m[2] : null;
+}
 
 const relaxedHeader = (name, value) =>
   `${name.toLowerCase().trim()}:${value.replace(/\r\n(?=[ \t])/g, "").replace(/[ \t]+/g, " ").replace(/[ \t]+$/g, "").replace(/^[ \t]+/, "")}`;
@@ -71,10 +82,12 @@ export function dkimHeaderBlock(raw) {
   const fromAt = header.split("\r\n").reduce((acc, line, i, all) => (acc < 0 && line.startsWith("from:") ? all.slice(0, i).reduce((n, l) => n + l.length + 2, 0) : acc), -1);
   const subjectAt = header.split("\r\n").reduce((acc, line, i, all) => (acc < 0 && line.startsWith("subject:") ? all.slice(0, i).reduce((n, l) => n + l.length + 2, 0) : acc), -1);
   if (fromAt < 0 || subjectAt < 0) throw new Error("from and subject must be signed");
-  const fromLine = header.slice(fromAt, header.indexOf("\r\n", fromAt) < 0 ? undefined : header.indexOf("\r\n", fromAt));
-  const m = fromLine.match(/<([^>]*)>/);
-  const address = m ? m[1] : fromLine.slice(5).trim();
-  return { header, fromAt, subjectAt, address, signature: BigInt(`0x${Buffer.from(t.b, "base64").toString("hex")}`), domain: t.d, selector: t.s };
+  const all = header.split("\r\n");
+  if (all.filter((l) => l.startsWith("from:")).length !== 1 || all.filter((l) => l.startsWith("subject:")).length !== 1) throw new Error("one From and one Subject");
+  const address = plainSender(all.find((l) => l.startsWith("from:")).slice(5));
+  if (!address) throw new Error("the From line is not a plain address");
+  const subject = all.find((l) => l.startsWith("subject:")).slice(8);
+  return { header, fromAt, subjectAt, address, subject, signature: BigInt(`0x${Buffer.from(t.b, "base64").toString("hex")}`), domain: t.d, selector: t.s };
 }
 
 /** The steps of `s^65537 mod n`: 16 squarings then one multiplication by s. */

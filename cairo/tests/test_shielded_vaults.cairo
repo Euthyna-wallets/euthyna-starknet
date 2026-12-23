@@ -2,7 +2,9 @@
 // delays and recovery are checked inside the proof; publications name no vault and no owner.
 use core::num::traits::Zero;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
-use euthyna_starknet::gate_policy::{BudgetRule, GatePolicy, gate_policy_commitment};
+use euthyna_starknet::gate_policy::{
+    BudgetRule, ChainRule, GatePolicy, PriceRule, gate_policy_commitment,
+};
 use euthyna_starknet::role_gate::{BudgetNote, BudgetWitness};
 use euthyna_starknet::role_tree::{ROLE_TREE_DEPTH, role_inner, role_leaf, wallet_path};
 use euthyna_starknet::shared_gate::{
@@ -15,11 +17,11 @@ use euthyna_starknet::shielded_vaults::{
     IShieldedVaultsSafeDispatcher, IShieldedVaultsSafeDispatcherTrait,
     IVirtualShieldedAccountDispatcher, IVirtualShieldedAccountDispatcherTrait,
     IVirtualShieldedAccountSafeDispatcher, IVirtualShieldedAccountSafeDispatcherTrait,
-    PENDING_CONFIG, PENDING_NONE, PENDING_RECOVERY, PROPERTY_TAG, PROP_ADMIN_DELAY_GTE,
-    PROP_IS_GUARDIAN, PROP_IS_OWNER, PROP_NO_PENDING, PROP_OWNERS_LTE, PROP_RECOVERY_DELAY_GTE,
-    PROP_THRESHOLD_GTE, ShieldedAction, ShieldedEntry, ShieldedRequest, VaultConfig, VaultState,
-    action_hash, approval_digest, config_hash, disclosure_tag, leaf_owner_tag, owner_hash,
-    property_statement, recovery_hash, state_commitment, state_nullifier, vault_id,
+    PROPERTY_TAG, PROP_ADMIN_DELAY_GTE, PROP_IS_GUARDIAN, PROP_IS_OWNER, PROP_NO_PENDING,
+    PROP_OWNERS_LTE, PROP_RECOVERY_DELAY_GTE, PROP_THRESHOLD_GTE, ShieldedAction, ShieldedEntry,
+    ShieldedRequest, VaultConfig, VaultState, action_hash, approval_digest, config_hash,
+    disclosure_tag, first_state as first_state_of, leaf_owner_tag, owner_hash, property_statement,
+    recovery_hash, state_commitment, state_nullifier, vault_id,
 };
 use euthyna_starknet::vault::{OWNER_ETHEREUM, Owner, eth_personal_sign_hash};
 use euthyna_starknet::vault_hub::{
@@ -48,6 +50,7 @@ use starknet::{ContractAddress, EthAddress, ResourcesBounds};
 const NOW: u64 = 1_800_000_000;
 const BLOCK: u64 = 1000;
 const VALIDITY: u64 = 450;
+const ROOTS: u64 = 120;
 const DAY: u64 = 86400;
 const BASE: u64 = 8453;
 const SEED: felt252 = 'id-seed';
@@ -101,15 +104,11 @@ fn config(s: Setup) -> VaultConfig {
 }
 
 fn first_state(s: Setup) -> VaultState {
-    VaultState {
-        id_seed: SEED,
-        config: config(s),
-        nonce: 0,
-        pending_kind: PENDING_NONE,
-        pending_hash: 0,
-        pending_after: 0,
-        salt: 's0',
-    }
+    first_state_of(SEED, config(s))
+}
+
+fn id_of(s: Setup) -> felt252 {
+    vault_id(SEED, @config(s))
 }
 
 fn setup() -> Setup {
@@ -123,7 +122,7 @@ fn setup() -> Setup {
                 (*declare("EuthynaVault").unwrap().contract_class().class_hash).into(),
                 (*declare("SharedGate").unwrap().contract_class().class_hash).into(),
                 (*declare("ShieldedVaults").unwrap().contract_class().class_hash).into(),
-                VALIDITY.into(), 0,
+                VALIDITY.into(), ROOTS.into(), 0, 0,
             ],
         )
         .unwrap();
@@ -156,22 +155,20 @@ fn digest(s: Setup, state: @VaultState, action: @ShieldedAction) -> felt252 {
     )
 }
 
-/// `signers` approve `action` on `state`.
+/// `signers` approve `action` on `state`. `blob`: names the encrypted state published with it.
 fn request(
     s: Setup,
     state: VaultState,
     action: ShieldedAction,
     signers: Array<Secp256k1CurveKeyPair>,
-    new_salt: felt252,
+    blob: felt252,
 ) -> ShieldedRequest {
     let d = digest(s, @state, @action);
     let mut approvals = array![];
     for k in signers {
         approvals.append(Approval { signer: owner(k), signature: eth_signature(k, d) });
     }
-    ShieldedRequest {
-        state, action, approvals: approvals.span(), new_salt, blob_hash: blob_hash(new_salt),
-    }
+    ShieldedRequest { state, action, approvals: approvals.span(), blob_hash: blob_hash(blob) }
 }
 
 fn blob(salt: felt252) -> Span<felt252> {
@@ -278,20 +275,20 @@ fn blobs_of(salts: Array<felt252>) -> Span<Span<felt252>> {
     out.span()
 }
 
-/// Proves and publishes one action; returns the next state.
+/// Proves and publishes one action; returns the next state (what waits or changes is up to the
+/// caller).
 fn act(
     s: Setup,
     state: VaultState,
     action: ShieldedAction,
     signers: Array<Secp256k1CurveKeyPair>,
-    salt: felt252,
+    blob: felt252,
 ) -> VaultState {
-    let (msg, entries) = prove(s, array![request(s, state, action, signers, salt)]);
+    let (msg, entries) = prove(s, array![request(s, state, action, signers, blob)]);
     attach(s.vaults, msg);
-    vaults_d(s).publish_batch(entries, blobs_of(array![salt]));
+    vaults_d(s).publish_batch(entries, blobs_of(array![blob]));
     let mut next = state;
     next.nonce += 1;
-    next.salt = salt;
     next
 }
 
@@ -327,7 +324,7 @@ fn test_two_owners_sign_and_nothing_public_names_the_vault() {
     let mut events = spy_events();
     attach(s.vaults, msg);
     vaults_d(s).publish_batch(entries, blobs_of(array!['s1']));
-    let path = wallet_path(vault_id(SEED), WALLET, 0, BASE.into());
+    let path = wallet_path(id_of(s), WALLET, 0, BASE.into());
     events
         .assert_emitted(
             @array![
@@ -353,15 +350,14 @@ fn test_two_owners_sign_and_nothing_public_names_the_vault() {
         assert!(!contains(public, owner(k).id));
     }
     assert!(!contains(public, SEED));
-    assert!(!contains(public, vault_id(SEED)));
+    assert!(!contains(public, id_of(s)));
     assert!(!contains(public, WALLET));
     assert!(!contains(public, state_commitment(@state)));
     assert!(!contains(public, config_hash(@config(s))));
     // The old state is spent, the new one is known.
-    assert!(vaults_d(s).is_spent(state_nullifier(SEED, 0)));
+    assert!(vaults_d(s).is_spent(state_nullifier(SEED, id_of(s), 0)));
     let mut next = state;
     next.nonce = 1;
-    next.salt = 's1';
     assert!(vaults_d(s).is_state(state_commitment(@next)));
 }
 
@@ -404,7 +400,6 @@ fn test_a_state_is_spent_once_and_approvals_die_with_it() {
     // Approvals of the old state do not move to the new one.
     let mut next = state;
     next.nonce = 1;
-    next.salt = 's1';
     let mut stale = request(s, state, sign_foreign(3), array![s.alice, s.bob], 's3');
     stale.state = next;
     assert_eq!(proving_error(s, array![stale]), 'INVALID_SIGNATURE');
@@ -416,7 +411,6 @@ fn test_a_batch_chains_actions_of_one_vault() {
     let state = first_state(s);
     let mut next = state;
     next.nonce = 1;
-    next.salt = 's1';
     let (msg, entries) = prove(
         s,
         array![
@@ -427,7 +421,7 @@ fn test_a_batch_chains_actions_of_one_vault() {
     attach(s.vaults, msg);
     vaults_d(s).publish_batch(entries, blobs_of(array!['s1', 's2']));
     let hub = IVaultHubDispatcher { contract_address: s.hub };
-    assert!(hub.is_requested(wallet_path(vault_id(SEED), WALLET, 0, BASE.into()), 0, 2));
+    assert!(hub.is_requested(wallet_path(id_of(s), WALLET, 0, BASE.into()), 0, 2));
 }
 
 #[test]
@@ -442,12 +436,103 @@ fn test_the_blob_is_the_proven_one() {
     assert_eq!(*err.at(0), 'BAD_BLOB');
 }
 
+// ---------------------------------------------------------------- clear signing
+
+fn typed_signature(key: Secp256k1CurveKeyPair, hash: u256) -> Span<felt252> {
+    let (r, sig_s) = key.sign(hash).unwrap();
+    let address = public_key_point_to_eth_address(key.public_key);
+    let y_parity: felt252 = if starknet::eth_signature::is_eth_signature_valid(
+        hash, signature_from_vrs(27, r, sig_s), address,
+    )
+        .is_ok() {
+        0
+    } else {
+        1
+    };
+    array![r.low.into(), r.high.into(), sig_s.low.into(), sig_s.high.into(), y_parity, 1].span()
+}
+
+/// Approvals of `shown` as typed data, submitted with `action`.
+fn typed_request(
+    s: Setup,
+    state: VaultState,
+    action: ShieldedAction,
+    shown: ShieldedAction,
+    signers: Array<Secp256k1CurveKeyPair>,
+) -> ShieldedRequest {
+    let hash = euthyna_starknet::clear_signing::typed_approval(@shown, digest(s, @state, @action));
+    let mut approvals = array![];
+    for k in signers {
+        approvals.append(Approval { signer: owner(k), signature: typed_signature(k, hash) });
+    }
+    ShieldedRequest { state, action, approvals: approvals.span(), blob_hash: blob_hash('b') }
+}
+
+fn pay(value: u256) -> ShieldedAction {
+    let mut tx = native_transfer();
+    tx.value = value;
+    ShieldedAction::SignEvm((WALLET, tx))
+}
+
+#[test]
+fn test_owners_approve_the_transaction_their_wallet_displays() {
+    let s = setup();
+    let state = first_state(s);
+    let mut q = typed_request(s, state, pay(1000), pay(1000), array![s.alice]);
+    // Bob signs the bare digest: both ways count.
+    let mut approvals = array![*q.approvals[0]];
+    approvals
+        .append(
+            Approval {
+                signer: owner(s.bob), signature: eth_signature(s.bob, digest(s, @state, @pay(1000))),
+            },
+        );
+    q.approvals = approvals.span();
+    let (msg, entries) = prove(s, array![q]);
+    attach(s.vaults, msg);
+    vaults_d(s).publish_batch(entries, blobs_of(array!['b']));
+    let mut tx = native_transfer();
+    tx.value = 1000;
+    assert!(
+        IVaultHubDispatcher { contract_address: s.hub }
+            .is_requested(wallet_path(id_of(s), WALLET, 0, BASE.into()), 0, signing_hash(@tx)),
+    );
+}
+
+#[test]
+fn test_a_wallet_that_displayed_something_else_approved_nothing() {
+    let s = setup();
+    let state = first_state(s);
+    // The server shows 1 wei and submits 1000, with the digest of what it submits.
+    let lie = typed_request(s, state, pay(1000), pay(1), array![s.alice, s.bob]);
+    assert_eq!(proving_error(s, array![lie]), 'INVALID_SIGNATURE');
+    // Or shows a harmless change of the account.
+    let lie = typed_request(
+        s, state, pay(1000), ShieldedAction::CancelRecovery, array![s.alice, s.bob],
+    );
+    assert_eq!(proving_error(s, array![lie]), 'INVALID_SIGNATURE');
+}
+
+#[test]
+fn test_typed_and_bare_signatures_do_not_mix() {
+    let s = setup();
+    let state = first_state(s);
+    // The signature of the typed data given as one of the digest.
+    let mut q = typed_request(s, state, pay(1), pay(1), array![s.alice, s.bob]);
+    let mut approvals = array![];
+    for a in q.approvals {
+        approvals.append(Approval { signer: *a.signer, signature: (*a.signature).slice(0, 5) });
+    }
+    q.approvals = approvals.span();
+    assert_eq!(proving_error(s, array![q]), 'INVALID_SIGNATURE');
+}
+
 // ---------------------------------------------------------------- roles
 
 fn agent_policy() -> GatePolicy {
     GatePolicy {
         expires_at: NOW + 30 * DAY,
-        chain_ids: array![BASE].span(),
+        chains: array![ChainRule { id: BASE.into(), native: 0 }].span(),
         max_value: 1_000_000,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![0x2222222222222222222222222222222222222222.try_into().unwrap()]
@@ -455,6 +540,7 @@ fn agent_policy() -> GatePolicy {
         erc20_limits: array![].span(),
         erc20_recipients: array![].span(),
         budget: BudgetRule { period: 0, limit: 0 },
+        prices: array![PriceRule { pair: 0, reference: 3_000_000_000_000_000_000_000 }].span(),
         conditions: array![].span(),
         permissions_root: 0,
         permissions_depth: 0,
@@ -493,7 +579,7 @@ fn test_a_shielded_vault_hires_an_agent_that_pays_from_its_wallet() {
         's1',
     );
     let gate = ISharedGateDispatcher { contract_address: s.gate };
-    let id = vault_id(SEED);
+    let id = id_of(s);
     assert_eq!(gate.get_node(0, 0), role_leaf(id, inner));
     assert_eq!(gate.get_leaf_owner_tag(0), leaf_owner_tag(id, 'owner-salt'));
     assert_eq!(gate.get_leaf_vault(0), s.vaults);
@@ -610,6 +696,22 @@ fn dave_config(s: Setup) -> VaultConfig {
     }
 }
 
+/// `state` once `ProposeConfig(c)` is published now.
+fn with_change(state: VaultState, c: VaultConfig) -> VaultState {
+    let mut next = state;
+    next.change = config_hash(@c);
+    next.change_after = NOW + state.config.admin_delay;
+    next
+}
+
+/// `state` once `ProposeRecovery((owners, threshold))` is published at `at`.
+fn with_recovery(state: VaultState, owners: Span<Owner>, threshold: u32, at: u64) -> VaultState {
+    let mut next = state;
+    next.recovery = recovery_hash(owners, threshold);
+    next.recovery_after = at + state.config.recovery_delay;
+    next
+}
+
 #[test]
 fn test_owners_change_after_the_admin_delay() {
     let s = setup();
@@ -617,31 +719,51 @@ fn test_owners_change_after_the_admin_delay() {
     let state = act(
         s, first_state(s), ShieldedAction::ProposeConfig(new_config), array![s.alice, s.bob], 's1',
     );
-    let mut pending = state;
-    pending.pending_kind = PENDING_CONFIG;
-    pending.pending_hash = config_hash(@new_config);
-    pending.pending_after = NOW + 2 * DAY;
+    let pending = with_change(state, new_config);
     // Too early.
-    let early = array![
-        request(s, pending, ShieldedAction::ApplyPending(new_config), array![], 's2'),
-    ];
+    let early = array![request(s, pending, ShieldedAction::ApplyConfig(new_config), array![], 's2')];
     assert_eq!(proving_error(s, early), 'DELAY_NOT_ELAPSED');
     // Another configuration than the proposed one.
     start_cheat_block_timestamp_global(NOW + 2 * DAY);
-    let other = array![
-        request(s, pending, ShieldedAction::ApplyPending(config(s)), array![], 's2'),
-    ];
+    let other = array![request(s, pending, ShieldedAction::ApplyConfig(config(s)), array![], 's2')];
     assert_eq!(proving_error(s, other), 'PENDING_MISMATCH');
     // After the delay anyone holding the state applies it: Dave alone signs now.
-    let applied = act(s, pending, ShieldedAction::ApplyPending(new_config), array![], 's2');
+    let applied = act(s, pending, ShieldedAction::ApplyConfig(new_config), array![], 's2');
     let mut now_dave = applied;
     now_dave.config = new_config;
-    now_dave.pending_kind = PENDING_NONE;
-    now_dave.pending_hash = 0;
-    now_dave.pending_after = 0;
+    now_dave.change = 0;
+    now_dave.change_after = 0;
     let after = act(s, now_dave, sign_foreign(5), array![s.dave], 's3');
     let old = array![request(s, after, sign_foreign(6), array![s.alice, s.bob], 's4')];
     assert_eq!(proving_error(s, old), 'NOT_A_SIGNER');
+    // The wallets did not move: same id.
+    assert_eq!(after.id, id_of(s));
+}
+
+#[test]
+fn test_the_owners_drop_or_replace_their_change() {
+    let s = setup();
+    let c = dave_config(s);
+    let state = act(s, first_state(s), ShieldedAction::ProposeConfig(c), array![s.alice, s.bob], '1');
+    let pending = with_change(state, c);
+    // Another change replaces it (its own delay).
+    let mut c2 = config(s);
+    c2.threshold = 3;
+    let replaced = act(s, pending, ShieldedAction::ProposeConfig(c2), array![s.alice, s.bob], '2');
+    let pending = with_change(replaced, c2);
+    start_cheat_block_timestamp_global(NOW + 2 * DAY);
+    let gone = array![request(s, pending, ShieldedAction::ApplyConfig(c), array![], '3')];
+    assert_eq!(proving_error(s, gone), 'PENDING_MISMATCH');
+    // Dropped: nothing left to apply, and nothing more to cancel.
+    let mut clear = act(s, pending, ShieldedAction::CancelChange, array![s.alice, s.carol], '3');
+    clear.change = 0;
+    clear.change_after = 0;
+    let nothing = array![request(s, clear, ShieldedAction::ApplyConfig(c2), array![], '4')];
+    assert_eq!(proving_error(s, nothing), 'NOTHING_PENDING');
+    let nothing = array![
+        request(s, clear, ShieldedAction::CancelChange, array![s.alice, s.carol], '4'),
+    ];
+    assert_eq!(proving_error(s, nothing), 'NOTHING_PENDING');
 }
 
 #[test]
@@ -653,35 +775,99 @@ fn test_guardians_recover_unless_the_owners_cancel() {
     let by_owners = array![request(s, first_state(s), recovery.clone(), array![s.alice], 's1')];
     assert_eq!(proving_error(s, by_owners), 'NOT_A_SIGNER');
     let state = act(s, first_state(s), recovery.clone(), array![s.guardian], 's1');
-    let mut pending = state;
-    pending.pending_kind = PENDING_RECOVERY;
-    pending.pending_hash = recovery_hash(new_owners, 1);
-    pending.pending_after = NOW + 7 * DAY;
+    let pending = with_recovery(state, new_owners, 1, NOW);
     // The owners cancel it: nothing pending, the old owners keep the vault.
-    let cancelled = act(s, pending, ShieldedAction::CancelPending, array![s.alice, s.carol], 's2');
-    let mut cleared = cancelled;
-    cleared.pending_kind = PENDING_NONE;
-    cleared.pending_hash = 0;
-    cleared.pending_after = 0;
-    let nothing = array![
-        request(s, cleared, ShieldedAction::ApplyPending(dave_config(s)), array![], 's3'),
-    ];
+    let mut cleared = act(
+        s, pending, ShieldedAction::CancelRecovery, array![s.alice, s.carol], 's2',
+    );
+    cleared.recovery = 0;
+    cleared.recovery_after = 0;
+    let apply = ShieldedAction::ApplyRecovery((new_owners, 1));
+    let nothing = array![request(s, cleared, apply.clone(), array![], 's3')];
     assert_eq!(proving_error(s, nothing), 'NOTHING_PENDING');
     // A second recovery runs its delay: Dave owns the vault, the guardians stay.
     let again = act(s, cleared, recovery, array![s.guardian], 's3');
-    let mut pending = again;
-    pending.pending_kind = PENDING_RECOVERY;
-    pending.pending_hash = recovery_hash(new_owners, 1);
-    pending.pending_after = NOW + 7 * DAY;
+    let pending = with_recovery(again, new_owners, 1, NOW);
+    let early = array![request(s, pending, apply.clone(), array![], 's4')];
+    assert_eq!(proving_error(s, early), 'DELAY_NOT_ELAPSED');
     start_cheat_block_timestamp_global(NOW + 7 * DAY);
-    let recovered = act(s, pending, ShieldedAction::ApplyPending(dave_config(s)), array![], 's4');
-    let mut dave_owns = recovered;
+    let mut dave_owns = act(s, pending, apply, array![], 's4');
     dave_owns.config.owners = new_owners;
     dave_owns.config.threshold = 1;
-    dave_owns.pending_kind = PENDING_NONE;
-    dave_owns.pending_hash = 0;
-    dave_owns.pending_after = 0;
+    dave_owns.recovery = 0;
+    dave_owns.recovery_after = 0;
     act(s, dave_owns, sign_foreign(9), array![s.dave], 's5');
+}
+
+#[test]
+fn test_guardians_correct_their_recovery() {
+    let s = setup();
+    let wrong = array![owner(s.carol)].span();
+    let right = array![owner(s.dave)].span();
+    let state = act(
+        s, first_state(s), ShieldedAction::ProposeRecovery((wrong, 1)), array![s.guardian], '1',
+    );
+    let pending = with_recovery(state, wrong, 1, NOW);
+    // Two days later: other owners, and the whole delay again.
+    start_cheat_block_timestamp_global(NOW + 2 * DAY);
+    let state = act(
+        s, pending, ShieldedAction::ProposeRecovery((right, 1)), array![s.guardian], '2',
+    );
+    let pending = with_recovery(state, right, 1, NOW + 2 * DAY);
+    start_cheat_block_timestamp_global(NOW + 8 * DAY);
+    let apply = ShieldedAction::ApplyRecovery((right, 1));
+    let early = array![request(s, pending, apply.clone(), array![], '3')];
+    assert_eq!(proving_error(s, early), 'DELAY_NOT_ELAPSED');
+    start_cheat_block_timestamp_global(NOW + 9 * DAY);
+    act(s, pending, apply, array![], '3');
+}
+
+#[test]
+fn test_a_recovery_drops_what_the_former_owners_had_asked() {
+    let s = setup();
+    let c = dave_config(s);
+    let new_owners = array![owner(s.bob)].span();
+    let state = act(s, first_state(s), ShieldedAction::ProposeConfig(c), array![s.alice, s.bob], '1');
+    let state = act(
+        s,
+        with_change(state, c),
+        ShieldedAction::ProposeRecovery((new_owners, 1)),
+        array![s.guardian],
+        '2',
+    );
+    // Both wait.
+    let pending = with_recovery(state, new_owners, 1, NOW);
+    start_cheat_block_timestamp_global(NOW + 7 * DAY);
+    let mut bobs = act(s, pending, ShieldedAction::ApplyRecovery((new_owners, 1)), array![], '3');
+    bobs.config.owners = new_owners;
+    bobs.config.threshold = 1;
+    bobs.recovery = 0;
+    bobs.recovery_after = 0;
+    bobs.change = 0;
+    bobs.change_after = 0;
+    let old = array![request(s, bobs, ShieldedAction::ApplyConfig(c), array![], '4')];
+    assert_eq!(proving_error(s, old), 'NOTHING_PENDING');
+}
+
+#[test]
+fn test_configurations_that_cannot_work_are_refused() {
+    let s = setup();
+    let by = || array![s.alice, s.bob];
+    let refused = |c: VaultConfig| proving_error(
+        s, array![request(s, first_state(s), ShieldedAction::ProposeConfig(c), by(), 'x')],
+    );
+    let mut c = config(s);
+    c.threshold = 4; // of 3
+    assert_eq!(refused(c), 'BAD_CONFIG');
+    let mut c = config(s);
+    c.owners = array![owner(s.alice), owner(s.alice)].span();
+    assert_eq!(refused(c), 'BAD_CONFIG');
+    let mut c = config(s);
+    c.owners = array![Owner { kind: 9, id: 1 }, owner(s.alice)].span(); // no such kind of key
+    assert_eq!(refused(c), 'BAD_CONFIG');
+    let mut c = config(s);
+    c.admin_delay = 50 * 365 * DAY; // could not be undone
+    assert_eq!(refused(c), 'BAD_CONFIG');
 }
 
 // ---------------------------------------------------------------- property proofs (phase 7)
@@ -726,14 +912,14 @@ fn test_an_auditor_gets_proven_properties_and_nothing_else() {
     let messages = spy.get_messages().messages;
     let (_, message) = messages.at(0);
     let payload = message.payload.span();
-    let tag = disclosure_tag(vault_id(SEED), 'audit-1');
+    let tag = disclosure_tag(id_of(s), 'audit-1');
     assert_eq!(*payload[1], PROPERTY_TAG);
     assert_eq!(*payload[2], tag);
     // Nothing else about the vault: no owner, no seed, no id.
     for o in config(s).owners {
         assert!(!contains(payload, *o.id));
     }
-    assert!(!contains(payload, SEED) && !contains(payload, vault_id(SEED)));
+    assert!(!contains(payload, SEED) && !contains(payload, id_of(s)));
     attach(s.vaults, message_hash(s.vaults, payload));
     vaults_d(s).attest_properties(tag, NOW, properties);
     assert_eq!(vaults_d(s).attested_at(property_statement(tag, NOW, properties)), BLOCK);
@@ -769,7 +955,7 @@ fn test_a_hub_without_a_public_vault_class_creates_no_public_vault() {
             @array![
                 0, (*declare("SharedGate").unwrap().contract_class().class_hash).into(),
                 (*declare("ShieldedVaults").unwrap().contract_class().class_hash).into(),
-                VALIDITY.into(), 0,
+                VALIDITY.into(), ROOTS.into(), 0, 0,
             ],
         )
         .unwrap();

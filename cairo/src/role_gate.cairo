@@ -185,7 +185,9 @@ pub mod RoleGate {
     use crate::fact_registry::{
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
-    use crate::gate_policy::{EthStateCondition, GatePolicy, check_eth_tx, gate_policy_commitment};
+    use crate::gate_policy::{
+        EthStateCondition, GatePolicy, check_eth_tx, gate_policy_commitment, reference_prices,
+    };
     use crate::vault_hub::{IVaultHubDispatcher, IVaultHubDispatcherTrait};
     use crate::virtual_os::{
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
@@ -432,7 +434,7 @@ pub mod RoleGate {
 
             // What: the transaction itself.
             let now = get_block_timestamp();
-            let amount = check_eth_tx(@policy, @tx, now);
+            let amount = check_eth_tx(@policy, @tx, now, reference_prices(@policy));
 
             // When: Ethereum state conditions, proven by the fact registry.
             self.check_conditions(policy.conditions, state_blocks, now);

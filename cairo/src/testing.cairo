@@ -75,3 +75,52 @@ pub mod TestStarkAccount {
         }
     }
 }
+
+/// TEST ONLY. An oracle that answers what the test says.
+#[starknet::interface]
+pub trait IMockOracle<T> {
+    fn set(ref self: T, pair: felt252, price: u128, decimals: u32, at: u64, sources: u32);
+}
+
+#[starknet::contract]
+pub mod MockOracle {
+    use starknet::storage::{Map, StorageMapReadAccess, StorageMapWriteAccess};
+    use crate::price_board::{DataType, PragmaPricesResponse};
+
+    #[storage]
+    struct Storage {
+        prices: Map<felt252, (u128, u32, u64, u32)>,
+    }
+
+    #[abi(embed_v0)]
+    impl MockOracleImpl of super::IMockOracle<ContractState> {
+        fn set(
+            ref self: ContractState,
+            pair: felt252,
+            price: u128,
+            decimals: u32,
+            at: u64,
+            sources: u32,
+        ) {
+            self.prices.write(pair, (price, decimals, at, sources));
+        }
+    }
+
+    #[abi(embed_v0)]
+    impl PragmaImpl of crate::price_board::IPragmaOracle<ContractState> {
+        fn get_data_median(self: @ContractState, data_type: DataType) -> PragmaPricesResponse {
+            let pair = match data_type {
+                DataType::SpotEntry(pair) => pair,
+                _ => 0,
+            };
+            let (price, decimals, at, sources) = self.prices.read(pair);
+            PragmaPricesResponse {
+                price,
+                decimals,
+                last_updated_timestamp: at,
+                num_sources_aggregated: sources,
+                expiration_timestamp: None,
+            }
+        }
+    }
+}

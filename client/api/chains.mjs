@@ -1,6 +1,10 @@
 // Chains the API builds transactions for, and the tokens it knows on each. A chain is usable when
-// the service has an RPC for it (EVM_RPC_<chainId>).
+// the service has an RPC for it (EVM_RPC_<chainId>): any EVM chain (its name, coin and explorer
+// come from viem's list).
+import * as list from "viem/chains";
 import { TOKENS } from "../protocols/tokens.mjs";
+
+const KNOWN = new Map(Object.values(list).filter((c) => c?.id && c.nativeCurrency).map((c) => [c.id, c]));
 
 const META = {
   1: { name: "Ethereum", explorer: "https://etherscan.io" },
@@ -24,9 +28,10 @@ export function chainsFrom(env) {
     const m = /^EVM_RPC_(\d+)$/.exec(k);
     if (!m || !rpc) continue;
     const id = Number(m[1]);
-    const meta = META[id] ?? { name: `Chain ${id}`, explorer: null };
+    const known = KNOWN.get(id);
+    const meta = META[id] ?? { name: known?.name ?? `Chain ${id}`, explorer: known?.blockExplorers?.default?.url ?? null, testnet: known?.testnet };
     const tokens = Object.fromEntries(Object.entries({ ...(TOKENS[id] ?? {}), ...(TESTNET_TOKENS[id] ?? {}) }).map(([s, t]) => [s, { symbol: s, ...t }]));
-    out[id] = { id, name: meta.name, symbol: "ETH", decimals: 18, explorer: meta.explorer, testnet: Boolean(meta.testnet), rpc, tokens };
+    out[id] = { id, name: meta.name, symbol: known?.nativeCurrency.symbol ?? "ETH", decimals: 18, explorer: meta.explorer, testnet: Boolean(meta.testnet), rpc, tokens };
   }
   return out;
 }

@@ -1,5 +1,5 @@
-//! Email guardians (ZK Email style): a guardian approves by sending an email whose subject holds
-//! the approval digest; its DKIM signature (RSA-2048, SHA-256) is checked here, inside the proof of
+//! Email guardians (ZK Email style): a guardian approves by sending an email whose subject is
+//! exactly `euthyna approve 0x<digest>` (a reply, "Re: ...", approves nothing); its DKIM signature (RSA-2048, SHA-256) is checked here, inside the proof of
 //! a shielded vault, so the guardian's address never appears on chain.
 //!
 //! A guardian is `Owner { kind: SIGNER_EMAIL, id }` with `id = email_guardian_id(address, key,
@@ -215,39 +215,107 @@ fn line_end(header: @ByteArray, at: u32) -> u32 {
     i
 }
 
-/// The address of a `from:` line: between `<` and `>` if present, else the value.
-fn from_address(header: @ByteArray, at: u32) -> ByteArray {
-    let start = at + 5;
+/// The address of a `from:` line. Only the two plain forms, so that nobody reads another sender
+/// than the mailbox's provider does:
+/// - `alice@example.com`
+/// - `Alice <alice@example.com>`, the name being plain words or one quoted string.
+/// No comments (`(...)`), no second address, nothing after the `>`: else none.
+pub fn sender_address(header: @ByteArray, at: u32) -> Option<ByteArray> {
+    let mut start = at + 5;
     let end = line_end(header, at);
-    let mut open: Option<u32> = None;
-    let mut close: Option<u32> = None;
-    let mut i = start;
-    while i != end {
-        let c = header.at(i).unwrap();
-        if c == '<' {
-            open = Some(i);
-        } else if c == '>' && open.is_some() {
-            close = Some(i);
-        }
-        i += 1;
+    while start < end && header.at(start).unwrap() == ' ' {
+        start += 1;
     }
-    let (a, b) = match (open, close) {
-        (Some(o), Some(c)) => (o + 1, c),
-        _ => {
-            let mut s = start;
-            while s < end && header.at(s).unwrap() == ' ' {
-                s += 1;
+    if start >= end {
+        return None;
+    }
+    let mut a = start;
+    let mut b = end;
+    if header.at(end - 1).unwrap() == '>' {
+        // The name: up to the only `<`, outside of which nothing but the quoted string may hold
+        // the characters that structure an address.
+        let mut quotes: u32 = 0;
+        let mut open: Option<u32> = None;
+        let mut i = start;
+        while i != end - 1 {
+            let c = header.at(i).unwrap();
+            if c == '<' || c == '>' || c == 92 { // backslash
+                if c != '<' || open.is_some() || quotes == 1 {
+                    return None;
+                }
+                open = Some(i);
+            } else if open.is_none() {
+                if c == '"' {
+                    // One quoted string, that starts the name.
+                    if quotes == 0 && i != start || quotes == 2 {
+                        return None;
+                    }
+                    quotes += 1;
+                } else if quotes != 1 && !is_name(c, quotes == 2) {
+                    return None;
+                }
             }
-            (s, end)
-        },
-    };
+            i += 1;
+        }
+        a = open? + 1;
+        b = end - 1;
+    }
+    // The address itself: one `@`, no space, quote, comment or list.
     let mut out: ByteArray = Default::default();
+    let mut ats: u32 = 0;
     let mut k = a;
     while k != b {
-        out.append_byte(header.at(k).unwrap());
+        let c = header.at(k).unwrap();
+        if c == '@' {
+            ats += 1;
+        } else if !is_address(c) {
+            return None;
+        }
+        out.append_byte(c);
         k += 1;
     }
-    out
+    if ats != 1 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_alphanumeric(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+/// Characters of an unquoted name (words and encoded words; no `( ) , : ; @ [ ]`). After a quoted
+/// string, only the space before `<`.
+fn is_name(c: u8, after_quotes: bool) -> bool {
+    if after_quotes {
+        return c == ' ';
+    }
+    c != '(' && c != ')' && c != ',' && c != ':' && c != ';' && c != '@' && c != '[' && c != ']'
+}
+
+/// Characters of an address besides its `@` (RFC 5322 dot-atoms).
+fn is_address(c: u8) -> bool {
+    is_alphanumeric(c)
+        || c == '.'
+        || c == '-'
+        || c == '_'
+        || c == '+'
+        || c == '='
+        || c == '!'
+        || c == '#'
+        || c == '$'
+        || c == '%'
+        || c == '&'
+        || c == 39 // '
+        || c == '*'
+        || c == '/'
+        || c == '?'
+        || c == '^'
+        || c == '`'
+        || c == '{'
+        || c == '|'
+        || c == '}'
+        || c == '~'
 }
 
 fn hex_digest(digest: felt252) -> ByteArray {
@@ -274,18 +342,30 @@ fn hex_digest(digest: felt252) -> ByteArray {
     out
 }
 
-fn contains_in(header: @ByteArray, from: u32, to: u32, needle: @ByteArray) -> bool {
-    if to < needle.len() || from > to - needle.len() {
-        return false;
-    }
-    let mut i = from;
-    while i <= to - needle.len() {
-        if starts_with_at(header, i, needle) {
-            return true;
+/// The whole line at `at` is `line`.
+fn is_line(header: @ByteArray, at: u32, line: @ByteArray) -> bool {
+    starts_with_at(header, at, line) && line_end(header, at) == at + line.len()
+}
+
+/// Lines of the signed block that start with `name` (a second `from:` or `subject:` would leave a
+/// doubt about which one the mailbox's provider checked).
+fn count_lines(header: @ByteArray, name: @ByteArray) -> u32 {
+    let mut n = 0;
+    let mut at = 0;
+    while at < header.len() {
+        if starts_with_at(header, at, name) {
+            n += 1;
         }
-        i += 1;
+        at = line_end(header, at) + 2;
     }
-    false
+    n
+}
+
+/// The subject line of an approval, as DKIM signs it (relaxed canonicalization).
+pub fn approval_line(digest: felt252) -> ByteArray {
+    let mut line: ByteArray = "subject:euthyna approve ";
+    line.append(@hex_digest(digest));
+    line
 }
 
 /// Whether the email approves `digest` for guardian `id`.
@@ -296,14 +376,18 @@ pub fn verify_email_approval(id: felt252, digest: felt252, sig: @EmailSignature)
     if !at_line_start(header, from_at) || !starts_with_at(header, from_at, @"from:") {
         return false;
     }
-    if !at_line_start(header, subject_at) || !starts_with_at(header, subject_at, @"subject:") {
+    if !at_line_start(header, subject_at)
+        || !is_line(header, subject_at, @approval_line(digest)) {
         return false;
     }
-    let address = from_address(header, from_at);
+    if count_lines(header, @"from:") != 1 || count_lines(header, @"subject:") != 1 {
+        return false;
+    }
+    let address = match sender_address(header, from_at) {
+        Some(a) => a,
+        None => { return false; },
+    };
     if email_guardian_id(@address, *sig.modulus, *sig.salt) != id {
-        return false;
-    }
-    if !contains_in(header, subject_at, line_end(header, subject_at), @hex_digest(digest)) {
         return false;
     }
     let em = pkcs1_sha256(sha256(header));

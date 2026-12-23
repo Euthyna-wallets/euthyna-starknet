@@ -16,12 +16,18 @@
 //! - `publish_batch` checks the proof carries that message and each root is recent, consumes the
 //!   budget notes in order, then asks the hub to sign each hash with its wallet path.
 //!
+//! - Prices: a request's budget counts in dollars at live prices (`price_board`) while they are
+//!   recent, else at the prices the owners approved with the role.
+//!
 //! Revocation (and any update) takes effect once the roots before it are too old: within
-//! `proof_validity_blocks` blocks.
+//! `root_validity_blocks` blocks (just long enough for a proof already running to be published).
 use starknet::ContractAddress;
 use starknet::account::Call;
-use crate::gate_policy::GatePolicy;
+use crate::gate_policy::{GatePolicy, PriceRule};
 use crate::role_gate::BudgetWitness;
+
+/// A live price older than this is not used (seconds).
+pub const PRICE_MAX_AGE: u64 = 86400;
 
 pub const BATCH_TAG: felt252 = 'EUTHYNA_GATE_BATCH_V5';
 pub const ENTRY_LEN: usize = 7;
@@ -80,9 +86,9 @@ pub fn role_has_property(policy: @GatePolicy, kind: u8, bound: felt252) -> bool 
     } else if kind == RPROP_FINAL_ABOVE_LTE {
         *policy.final_above != 0 && *policy.final_above <= b
     } else if kind == RPROP_ONLY_CHAIN {
-        let mut all = !(*policy.chain_ids).is_empty() && *policy.permissions_root == 0;
-        for c in *policy.chain_ids {
-            let id: u256 = (*c).into();
+        let mut all = !(*policy.chains).is_empty() && *policy.permissions_root == 0;
+        for c in *policy.chains {
+            let id: u256 = (*c.id).into();
             if id != b {
                 all = false;
             }
@@ -188,6 +194,10 @@ pub struct BatchEntry {
 #[starknet::interface]
 pub trait ISharedGate<T> {
     fn get_hub(self: @T) -> ContractAddress;
+    fn get_price_board(self: @T) -> ContractAddress;
+    /// What each price of a policy counts for now (USD, 18 decimals): what a proof made on this
+    /// block uses.
+    fn get_prices(self: @T, rules: Span<PriceRule>) -> Span<u256>;
     fn get_root(self: @T) -> felt252;
     fn is_known_root(self: @T, root: felt252) -> bool;
     fn get_next_index(self: @T) -> u64;
@@ -298,8 +308,9 @@ pub mod SharedGate {
     use crate::fact_registry::{
         BlockHeaderField, IEvmFactRegistryDispatcher, IEvmFactRegistryDispatcherTrait,
     };
-    use crate::gate_policy::{EthStateCondition, GatePolicy, gate_policy_commitment};
+    use crate::gate_policy::{EthStateCondition, GatePolicy, PriceRule, gate_policy_commitment};
     use crate::payloads::check_payload;
+    use crate::price_board::{IPriceBoardDispatcher, IPriceBoardDispatcherTrait};
     use crate::role_gate::next_budget_note;
     use crate::role_tree::{
         ROLE_TREE_DEPTH, hash_pair, merkle_root, role_inner, role_leaf, wallet_path, zero_node,
@@ -309,8 +320,8 @@ pub mod SharedGate {
         assert_proven_message, assert_virtual_account_call, message_hash, message_payload,
     };
     use super::{
-        BatchEntry, DummyRequest, NO_BUDGET_NF_TAG, NO_BUDGET_NOTE_TAG, RoleOpening, RoleRequest,
-        batch_message_body, dummy_entry, errors, role_disclosure_tag, role_has_property,
+        BatchEntry, DummyRequest, NO_BUDGET_NF_TAG, NO_BUDGET_NOTE_TAG, PRICE_MAX_AGE, RoleOpening,
+        RoleRequest, batch_message_body, dummy_entry, errors, role_disclosure_tag, role_has_property,
         role_note_commitment, role_note_nullifier, role_properties_body, role_request_hash,
     };
 
@@ -318,7 +329,9 @@ pub mod SharedGate {
     struct Storage {
         hub: ContractAddress,
         fact_registry: ContractAddress,
+        price_board: ContractAddress,
         proof_validity_blocks: u64,
+        root_validity_blocks: u64,
         /// (level, index) -> node; unset nodes are the zero subtree roots.
         nodes: Map<(u32, u64), felt252>,
         zeros: Map<u32, felt252>,
@@ -361,11 +374,15 @@ pub mod SharedGate {
         ref self: ContractState,
         hub: ContractAddress,
         proof_validity_blocks: u64,
+        root_validity_blocks: u64,
         fact_registry: ContractAddress,
+        price_board: ContractAddress,
     ) {
         self.hub.write(hub);
         self.proof_validity_blocks.write(proof_validity_blocks);
+        self.root_validity_blocks.write(root_validity_blocks);
         self.fact_registry.write(fact_registry);
+        self.price_board.write(price_board);
         let mut level = 0;
         while level != ROLE_TREE_DEPTH + 1 {
             self.zeros.write(level, zero_node(level));
@@ -378,6 +395,14 @@ pub mod SharedGate {
     impl SharedGateImpl of super::ISharedGate<ContractState> {
         fn get_hub(self: @ContractState) -> ContractAddress {
             self.hub.read()
+        }
+
+        fn get_price_board(self: @ContractState) -> ContractAddress {
+            self.price_board.read()
+        }
+
+        fn get_prices(self: @ContractState, rules: Span<PriceRule>) -> Span<u256> {
+            self.resolve_prices(rules, get_block_timestamp())
         }
 
         fn get_root(self: @ContractState) -> felt252 {
@@ -579,7 +604,11 @@ pub mod SharedGate {
                 // What and when: the payload against the hidden policy and the permissions it
                 // opens.
                 let (targets, digest, amount) = check_payload(
-                    request.policy, request.payload, *request.permission, now,
+                    request.policy,
+                    request.payload,
+                    *request.permission,
+                    now,
+                    self.resolve_prices(*request.policy.prices, now),
                 );
                 assert(
                     check_ecdsa_signature(
@@ -753,6 +782,25 @@ pub mod SharedGate {
                 .unwrap_syscall();
         }
 
+        /// The policy's prices now: live ones while they are recent (never under half of what the
+        /// owners approved: a broken oracle cannot open a budget), else the owners'.
+        fn resolve_prices(self: @ContractState, rules: Span<PriceRule>, now: u64) -> Span<u256> {
+            let board = self.price_board.read();
+            let mut out: Array<u256> = array![];
+            for rule in rules {
+                let mut price = *rule.reference;
+                if *rule.pair != 0 && board.is_non_zero() {
+                    let (live, at) = IPriceBoardDispatcher { contract_address: board }
+                        .get_price(*rule.pair);
+                    if live != 0 && now <= at + PRICE_MAX_AGE {
+                        price = core::cmp::max(live, price / 2);
+                    }
+                }
+                out.append(price.into());
+            }
+            out.span()
+        }
+
         fn assert_shielded(self: @ContractState) -> ContractAddress {
             let shielded = IVaultHubDispatcher { contract_address: self.hub.read() }
                 .get_shielded_vaults();
@@ -802,7 +850,7 @@ pub mod SharedGate {
                 return true;
             }
             let retired = self.root_retired_at.read(root);
-            retired != 0 && get_block_number() <= retired + self.proof_validity_blocks.read()
+            retired != 0 && get_block_number() <= retired + self.root_validity_blocks.read()
         }
 
         fn set_leaf(ref self: ContractState, index: u64, leaf: felt252) {

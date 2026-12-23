@@ -12,10 +12,14 @@
 //       "where": { "token": { "oneOf": ["USDC", "WETH"] }, "amount": { "lte": "10000", "token": "USDC" }, "memo": { "maxLength": 64 } },
 //       "$spend": { "token": "token", "amount": "amount", "tokens": ["USDC", "WETH"] }, "maxValue": "0" }
 //   ],
-//   "limits": { "budget": { "amountUsd": "1000", "periodDays": 1 }, "prices": { "WETH": "3000", "ETH": "3000" },
-//               "maxValuePerTx": "0.001", "maxNetworkFee": "0.01", "expiresAt": "2027-03-18T00:00:00Z",
-//               "finalityAboveUsd": "25000" }
+//   "limits": { "budget": { "amountUsd": "1000", "periodDays": 1 }, "expiresAt": "2027-03-18T00:00:00Z" }
 // }
+// The budget counts everything that leaves: tokens spent, the chain's coin sent, and network fees at
+// their maximum. Prices are found by the service (`limits.reference`, prices.mjs); optional limits:
+// "prices": { "PEPE": "0.0000038" } (USD per token, instead of what is found), "maxValuePerTx" and
+// "maxNetworkFee" (ETH, on top of the budget), "finalityAboveUsd": "25000".
+// Tokens: a symbol of the catalog, or any token's address (`tokens`: its symbol and decimals, read
+// on chain by the service). In transfers, the chain's coin too ("ETH").
 // Conditions (`where`, by parameter name; structs nest): eq, oneOf, gt, lt, gte, lte, between, self
 // (this account's wallet), budget ("USDC" or { decimals }: counts against the budget), maxLength,
 // bytesEq, every, some, and, or, none, bitmask, any. Values: numbers as strings, addresses, token
@@ -23,12 +27,12 @@
 import { parseUnits } from "viem";
 import * as b from "../permissions/builder.mjs";
 import * as evm from "../protocols/evm.mjs";
-import { TOKENS } from "../protocols/tokens.mjs";
-import { bad } from "./http.mjs";
+import { PriceBook, TOKENS } from "../protocols/tokens.mjs";
+import { bad } from "./errors.mjs";
 
 /** The catalog the API serves: params each protocol takes (strings are token symbols). */
 export const PROTOCOLS = [
-  { id: "uniswap", logo: "uniswap-v3", name: "Uniswap v3", category: "swap", chains: [1, 8453, 42161, 84532, 421614], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["exactInputSingle", "exactOutputSingle", "approve (router)", "wrap / unwrap ETH"], nativeEth: true, note: "\"ETH\" in the lists lets the role wrap and unwrap it (selling ETH needs limits.maxValuePerTx)." },
+  { id: "uniswap", logo: "uniswap-v3", name: "Uniswap v3", category: "swap", chains: [1, 8453, 42161, 84532, 421614], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["exactInputSingle", "exactOutputSingle", "approve (router)", "wrap / unwrap ETH"], nativeEth: true, note: "\"ETH\" in the lists lets the role wrap and unwrap it." },
   { id: "velora", logo: "velora", name: "Velora (ParaSwap)", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["swapExactAmountIn", "approve (Augustus)"] },
   { id: "curve", logo: "curve-dex", name: "Curve", category: "swap", chains: [1, 8453, 42161], params: { pools: "[{ address, coins: symbols }]" }, functions: ["exchange", "approve (pool)"] },
   { id: "aave", logo: "aave-v3", name: "Aave v3", category: "lending", chains: [1, 8453, 42161], params: { tokens: "symbols", borrow: "boolean" }, functions: ["supply", "withdraw", "repay", "borrow (if allowed)", "approve (pool)"] },
@@ -53,24 +57,74 @@ const micro = (usd, what) => {
   return parseUnits(String(usd), 6);
 };
 
-/** Compile context: `self` (the role's wallet address), `tokens(chainId)` (symbol -> token),
- *  `payee(id)` -> address, `prices` (from limits). */
-export function makeContext({ self, chains, payee = () => null, prices = {} }) {
-  const tokensOf = (chainId) => ({ ...(TOKENS[chainId] ?? {}), ...Object.fromEntries(Object.entries(chains?.[chainId]?.tokens ?? {})) });
-  const priceOf = (symbol) => micro(prices[symbol] ?? (symbol === "WETH" ? prices.ETH : undefined), `limits.prices.${symbol}`);
-  const token = (chainId, symbol) => {
-    const t = tokensOf(chainId)[symbol];
-    if (!t) throw bad(`token ${symbol} unknown on chain ${chainId}`);
-    const price = t.stable ? undefined : priceOf(symbol);
-    if (!t.stable && price === undefined) throw bad(`${symbol} is not a stablecoin: set limits.prices.${symbol} (USD) so it counts against the budget`);
-    return { symbol, address: t.address, decimals: t.decimals, priceMicroUsd: price };
+/** No limit of its own: the budget is the limit. */
+export const NO_CAP = (1n << 128n) - 1n;
+const isAddr = (x) => /^0x[0-9a-fA-F]{40}$/.test(String(x));
+
+/** Compile context: `self` (the role's wallet address), `tokensOf(chainId)` (symbol -> token),
+ *  `payee(id)` -> address. Prices: `prices` (what the owners set, by symbol) before `reference` (what
+ *  the service found, by price key); each one used gets a place in the policy's price list (`book`).
+ *  `tokens`: `{ [chainId]: { [address]: { symbol, decimals } } }`, tokens outside the catalog.
+ *  `needs`: collects the prices missing instead of refusing. */
+export function makeContext({ self, chains, payee = () => null, prices = {}, reference = {}, tokens = {}, needs = null }) {
+  const book = new PriceBook();
+  const tokensOf = (chainId) => ({ ...(TOKENS[chainId] ?? {}), ...Object.fromEntries(Object.entries(chains?.[chainId]?.tokens ?? {}).map(([s, t]) => [s, { ...(TOKENS[chainId]?.[s] ?? {}), ...t, ...(s === "WETH" ? { feed: "ETH/USD" } : {}) }])) });
+  const find = (chainId, name) => {
+    const list = tokensOf(chainId);
+    if (list[name]) return { symbol: name, ...list[name] };
+    if (!isAddr(name)) return null;
+    const known = Object.entries(list).find(([, t]) => t.address.toLowerCase() === name.toLowerCase());
+    if (known) return { symbol: known[0], ...known[1] };
+    const other = tokens?.[chainId]?.[name.toLowerCase()];
+    return other ? { ...other, address: name } : null;
   };
-  return { self, token, tokensOf, payee, priceOf };
+  const priceIndex = (asset, symbol) => {
+    const usd = prices[symbol] ?? (symbol === "WETH" ? prices.ETH : symbol === "ETH" ? prices.WETH : undefined) ?? reference[asset.key]?.usd;
+    if (needs) {
+      needs.set(asset.key, { ...asset, symbol, given: prices[symbol] !== undefined });
+      return 0;
+    }
+    if (usd === undefined || usd === "") throw bad(`no price found for ${symbol}: set limits.prices.${symbol} (USD per token), so it counts in the budget`);
+    if (!/^\d+(\.\d+)?$/.test(String(usd)) || Number(usd) === 0) throw bad(`limits.prices.${symbol}: a decimal USD amount above zero`);
+    return book.index(asset.key, { pair: asset.feed ?? null, usd: String(usd) });
+  };
+  const token = (chainId, name) => {
+    const t = find(chainId, name);
+    if (!t) throw bad(isAddr(name) ? `${name} is not a token on chain ${chainId}` : `token ${name} unknown on chain ${chainId}: give its address`);
+    const price = t.stable ? undefined : priceIndex({ key: t.feed ?? `${chainId}:${t.address.toLowerCase()}`, feed: t.feed ?? null, chainId, address: t.address, decimals: t.decimals }, t.symbol);
+    return { symbol: t.symbol, address: t.address, decimals: t.decimals, price };
+  };
+  /** The chain's own coin (its fees count in the budget). */
+  const native = (chainId) => {
+    const symbol = chains?.[chainId]?.symbol ?? "ETH";
+    const feed = symbol === "ETH" ? "ETH/USD" : null;
+    return priceIndex({ key: feed ?? `${chainId}:native`, feed, chainId, address: null, decimals: 18 }, symbol);
+  };
+  return { self, token, tokensOf, find, payee, native, book, symbolOf: (chainId) => chains?.[chainId]?.symbol ?? "ETH" };
+}
+
+/** Tokens a role names by address, outside the catalog: `[{ chainId, address }]`. */
+export function foreignTokens(spec, chains) {
+  const ctx = makeContext({ chains, tokens: spec?.tokens });
+  const out = new Map();
+  const walk = (x, chainId) => {
+    if (Array.isArray(x)) return x.forEach((y) => walk(y, chainId));
+    if (typeof x === "string" && isAddr(x) && !ctx.find(chainId, x)) out.set(`${chainId}:${x.toLowerCase()}`, { chainId, address: x });
+  };
+  for (const p of spec?.permissions ?? []) for (const list of [p.tokens, p.params?.tokens, p.params?.tokensIn, p.params?.tokensOut, ...(p.params?.pools ?? []).map((x) => x.coins), ...(p.params?.vaults ?? []).map((x) => [x.asset]), p.$spend?.tokens]) walk(list, Number(p.chain));
+  return [...out.values()];
+}
+
+/** The prices a role's budget needs: `[{ key, symbol, feed, chainId, address, decimals }]`. */
+export function priceNeeds(spec, context) {
+  const needs = new Map();
+  compileRole(spec, makeContext({ ...context, needs }), { checkBudget: false });
+  return [...needs.values()];
 }
 
 /** A value in a condition: token symbol -> address; amounts with `token` / `decimals` -> raw. */
 function word(value, chainId, ctx, unit) {
-  if (typeof value === "string" && /^[A-Za-z][A-Za-z0-9.]*$/.test(value) && !value.startsWith("0x")) {
+  if (typeof value === "string" && /^[A-Za-z][A-Za-z0-9.]*$/.test(value)) {
     const t = ctx.tokensOf(chainId)[value];
     if (!t) throw bad(`unknown token ${value} on chain ${chainId}`);
     return t.address;
@@ -83,7 +137,7 @@ function word(value, chainId, ctx, unit) {
 function unitOf(cond, chainId, ctx) {
   if (cond.decimals !== undefined) return Number(cond.decimals);
   if (cond.token) {
-    const t = ctx.tokensOf(chainId)[cond.token];
+    const t = ctx.find(chainId, cond.token);
     if (!t) throw bad(`unknown token ${cond.token} on chain ${chainId}`);
     return t.decimals;
   }
@@ -114,7 +168,7 @@ export function condition(cond, chainId, ctx, name = "parameter") {
   if (cond.budget !== undefined) {
     if (typeof cond.budget === "string") {
       const t = ctx.token(chainId, cond.budget);
-      parts.push(t.priceMicroUsd === undefined ? b.budget(t.decimals) : b.priced({ priceMicroUsd: t.priceMicroUsd, decimals: t.decimals }));
+      parts.push(t.price === undefined ? b.budget(t.decimals) : b.priced({ price: t.price, decimals: t.decimals }));
     } else if (cond.budget?.decimals !== undefined || unit !== undefined) parts.push(b.budget(cond.budget?.decimals ?? unit));
     else throw bad(`${name}.budget: a stablecoin symbol, or { "decimals": n }`);
   }
@@ -158,14 +212,16 @@ export function compilePermission(p, ctx, source) {
     if (p.type === "call") {
       if (!p.function) return tag([b.allowAnyCall({ chainId, target: p.to, maxValue: wei(p.maxValue, "maxValue"), label: p.label ?? `Any function of ${p.to}` })]);
       const where = fields({ ...(p.where ?? {}), ...(p.$spend ? { $spend: p.$spend } : {}) }, chainId, ctx);
-      const charge = p.chargeValue ? ctx.priceOf("ETH") : undefined;
-      return tag([b.allowCall({ chainId, target: p.to, fn: p.function, where, maxValue: wei(p.maxValue, "maxValue"), chargeValue: charge, label: p.label ?? p.function.split("(")[0] })]);
+      return tag([b.allowCall({ chainId, target: p.to, fn: p.function, where, maxValue: wei(p.maxValue, "maxValue"), label: p.label ?? p.function.split("(")[0] })]);
     }
     if (p.type === "transfer") {
-      const tokens = (p.tokens ?? []).map((s) => ctx.token(chainId, s));
+      // The chain's coin is sent by plain transfers, one permission per recipient.
+      const coin = ctx.symbolOf(chainId);
+      const names = p.tokens ?? [];
+      const tokens = names.filter((s) => s !== coin && s !== "native").map((s) => ctx.token(chainId, s));
       const recipients = (p.recipients ?? []).map((r) => (String(r).startsWith("pay_") ? ctx.payee(r) : r));
-      if (!tokens.length || !recipients.length) throw bad("transfer: give tokens and recipients");
-      return tag(evm.erc20Transfer({ chainId, tokens, recipients }));
+      if (!names.length || !recipients.length) throw bad("transfer: give tokens and recipients");
+      return tag([...evm.erc20Transfer({ chainId, tokens, recipients }), ...(tokens.length < names.length ? recipients.map((to) => b.allowTransfer({ chainId, target: to, label: `transfer ${coin} to ${short(to)}` })) : [])]);
     }
     const q = p.params ?? {};
     const toks = (list, what) => {
@@ -205,8 +261,8 @@ function customize(leaves, p, chainId, ctx) {
     out = out.map((l) => {
       const extra = p.conditions[name(l)];
       if (!extra || !l.origin) return l;
-      const { chainId: c, target, fn, where, maxValue, chargeValue, label, support: s } = l.origin;
-      return b.allowCall({ chainId: c, target, fn, where: mergeWhere(where, fields(extra, chainId, ctx)), maxValue, chargeValue, label, support: s });
+      const { chainId: c, target, fn, where, maxValue, keepsValue, label, support: s } = l.origin;
+      return b.allowCall({ chainId: c, target, fn, where: mergeWhere(where, fields(extra, chainId, ctx)), maxValue, keepsValue, label, support: s });
     });
   }
   return out;
@@ -230,9 +286,9 @@ function preset(p, q, ctx, chainId, toks, dest, wei) {
   const bought = (list) => {
     if (!Array.isArray(list) || !list.length) throw bad(`${p.protocol}.tokensOut: a list of token symbols`);
     return list.map((s) => {
-      const t = ctx.tokensOf(chainId)[s];
-      if (!t) throw bad(`token ${s} unknown on chain ${chainId}`);
-      return { symbol: s, address: t.address, decimals: t.decimals };
+      const t = ctx.find(chainId, s);
+      if (!t) throw bad(`token ${s} unknown on chain ${chainId}: give its address`);
+      return { symbol: t.symbol, address: t.address, decimals: t.decimals };
     });
   };
   {
@@ -250,7 +306,7 @@ function preset(p, q, ctx, chainId, toks, dest, wei) {
       case "pendle": return (evm.pendle({ chainId, markets: q.markets ?? [], tokens: toks(q.tokens, "tokens") }));
       case "erc4626": return (evm.erc4626({ chainId, vaults: (q.vaults ?? []).map((x) => ({ address: x.address, asset: ctx.token(chainId, x.asset) })) }));
       case "curve": return (evm.curve({ chainId, pools: (q.pools ?? []).map((x) => ({ address: x.address, coins: x.coins.map((s) => ctx.token(chainId, s)) })) }));
-      case "lido": return (evm.lido({ maxEth: wei(q.maxEth ?? "1000", "maxEth"), ethPriceMicroUsd: ctx.priceOf("ETH") ?? (() => { throw bad("lido: set limits.prices.ETH"); })() }));
+      case "lido": return (evm.lido({ maxEth: wei(q.maxEth ?? "1000000", "maxEth") }));
       case "ethena": return (evm.ethena());
       case "across": return (evm.across({ chainId, tokens: toks(q.tokens, "tokens"), destinations: dest(q.destinations) }));
       case "cctp": return (evm.cctp({ chainId, usdc: ctx.token(chainId, "USDC").address, destinations: dest(q.destinations).map((d) => ({ domain: evm.CCTP_DOMAIN[d.chainId], wallet: d.wallet })) }));
@@ -263,7 +319,7 @@ function preset(p, q, ctx, chainId, toks, dest, wei) {
 }
 
 /** The role's permission leaves and its policy (without salt / root: per member). */
-export function compileRole(spec, ctx, { now = Date.now() } = {}) {
+export function compileRole(spec, ctx, { now = Date.now(), checkBudget = true } = {}) {
   if (!spec || typeof spec !== "object") throw bad("role required");
   if (!spec.name) throw bad("name required");
   if (!Array.isArray(spec.permissions) || !spec.permissions.length) throw bad("permissions: at least one");
@@ -275,24 +331,28 @@ export function compileRole(spec, ctx, { now = Date.now() } = {}) {
   const budget = l.budget ?? {};
   const periodDays = Number(budget.periodDays ?? 1);
   if (!(periodDays > 0)) throw bad("limits.budget.periodDays: positive");
+  const limit = micro(budget.amountUsd ?? "0", "limits.budget.amountUsd");
+  if (checkBudget && limit === 0n) throw bad("limits.budget.amountUsd: the most this role may cost per period, network fees included");
   const chainIds = [...new Set(permissions.filter((x) => x.chainId !== undefined).map((x) => Number(x.chainId)))];
+  // The budget is the limit; a cap per transaction only when the owners set one.
+  const cap = (x, what) => (x === undefined || x === null || x === "" ? NO_CAP : wei(x, what));
   const policy = {
     expiresAt: BigInt(Math.floor(expiresAt / 1000)),
-    chainIds,
-    maxValue: wei(l.maxValuePerTx, "limits.maxValuePerTx"),
-    maxGasCost: l.maxNetworkFee !== undefined ? wei(l.maxNetworkFee, "limits.maxNetworkFee") : 10n ** 16n,
+    chains: chainIds.map((id) => ({ id, native: ctx.native(id) })),
+    maxValue: permissions.some((x) => (x.maxValue ?? 0n) > 0n) ? cap(l.maxValuePerTx, "limits.maxValuePerTx") : 0n,
+    maxGasCost: cap(l.maxNetworkFee, "limits.maxNetworkFee"),
     allowedTargets: [], erc20Limits: [], erc20Recipients: [],
-    budget: { period: BigInt(Math.round(periodDays * 86_400)), limit: micro(budget.amountUsd ?? "0", "limits.budget.amountUsd") },
+    budget: { period: BigInt(Math.round(periodDays * 86_400)), limit },
+    prices: ctx.book.rules,
     conditions: [],
-    selfAddress: BigInt(ctx.self),
+    selfAddress: BigInt(ctx.self ?? 0),
     finalAbove: micro(l.finalityAboveUsd, "limits.finalityAboveUsd") ?? 0n,
   };
-  if (policy.maxValue === 0n && permissions.some((x) => x.label === "Wrap ETH")) throw bad("limits.maxValuePerTx: the most ETH sold in one swap (this role may sell ETH)");
   return { permissions, policy };
 }
 
 /** Readable list of what a compiled role allows (for the console and agents). */
-export const describe = (permissions) => permissions.map((p, i) => ({ index: i, source: p.source, label: p.label, chain: p.chainId, kind: p.kind, target: p.target ?? null, selector: p.selector !== undefined ? `0x${Number(p.selector).toString(16).padStart(8, "0")}` : null, anyFunction: Boolean(p.anyFunction) }));
+export const describe = (permissions) => permissions.map((p, i) => ({ index: i, source: p.source, label: p.label, chain: p.chainId, kind: p.kind, target: p.target ?? null, selector: p.selector !== undefined ? `0x${Number(p.selector).toString(16).padStart(8, "0")}` : null, anyFunction: p.call === "any", nativeTransfer: p.call === "transfer" }));
 
 // ------------------------------------------------------------------ describing presets (role editor)
 
@@ -344,9 +404,8 @@ const sigOf = (fn) => String(fn).replace(/^function\s+/, "");
 /** The functions of a protocol preset, for the editor: what each enforces, its parameters. */
 export function protocolFunctions(p, { chains } = {}) {
   const chainId = Number(p.chain);
-  const ctx0 = makeContext({ self: "0x0000000000000000000000000000000000000001", chains, prices: {} });
-  // Placeholder prices for the description (the role's own prices apply when it is compiled).
-  const ctx = { ...ctx0, token: (c, s) => { try { return ctx0.token(c, s); } catch { const t = ctx0.tokensOf(c)[s]; if (!t) throw bad(`token ${s} unknown on chain ${c}`); return { symbol: s, address: t.address, decimals: t.decimals, priceMicroUsd: 1_000_000n }; } }, priceOf: (s) => ctx0.priceOf(s) ?? 1_000_000n };
+  // No price is needed to describe a protocol.
+  const ctx = makeContext({ self: "0x0000000000000000000000000000000000000001", chains, tokens: p.knownTokens, needs: new Map() });
   const leaves = compilePermission({ ...p, functions: undefined, conditions: undefined }, ctx, 0);
   const byAddress = Object.fromEntries(Object.entries(ctx.tokensOf(chainId)).map(([s, t]) => [String(t.address).toLowerCase(), s]));
   const nameOf = (v) => (typeof v === "string" ? byAddress[v.toLowerCase()] ?? null : null);

@@ -12,13 +12,14 @@
 //!   key of the instruction's account `param - SOLANA_ACCOUNT` (as a 256-bit number).
 //! Operators:
 //! - logic: `PASS`, `AND`, `OR`, `NOR` over the node's children;
-//! - comparisons: `EQ`, `GT`, `LT` (unsigned), `EQ_SELF` (the role's own wallet, Zodiac's
-//!   EqualToAvatar), `BITMASK` (`(word >> 8 * shift) & mask == expected`, packed as
+//! - comparisons: `EQ`, `GT`, `LT` (unsigned), `EQ_ADDRESS` (an EVM address: a word that is not
+//!   one, with bits above its 20 bytes, is refused outright, so that "anyone but X" cannot be met
+//!   by another way of writing X), `EQ_SELF` (the role's own wallet, Zodiac's EqualToAvatar; same
+//!   rule on EVM), `BITMASK` (`(word >> 8 * shift) & mask == expected`, packed as
 //!   `shift << 240 | mask << 120 | expected`);
 //! - `ALLOWANCE`: charges the parameter, from `value` decimals to the budget's USD 6 decimals (a
-//!   stablecoin), to the rolling budget; `ALLOWANCE_PRICED`: same at a fixed price
-//!   (`value = price in micro-USD per whole token << 8 | decimals`, a price the owners set);
-//!   only the branch taken is charged;
+//!   stablecoin), to the rolling budget; `ALLOWANCE_PRICED`: same at one of the policy's prices
+//!   (`value = index in the policy's prices << 8 | decimals`); only the branch taken is charged;
 //! - `VALUE_LTE`: the native value is at most `value` (EVM calls);
 //! - dynamic ABI parameters: `EQ_BYTES` (keccak256 of a `bytes` / `string` equals `value`),
 //!   `LEN_LTE` (length of a dynamic parameter), `ARRAY_SOME` / `ARRAY_EVERY` (some / every element
@@ -28,7 +29,7 @@ use core::poseidon::poseidon_hash_span;
 use starknet::EthAddress;
 use crate::eth_tx::{Eip1559Tx, keccak_be, read_word};
 
-pub const PERMISSION_TAG: felt252 = 'EUTHYNA_PERMISSION_V2';
+pub const PERMISSION_TAG: felt252 = 'EUTHYNA_PERMISSION_V3';
 pub const MAX_PERMISSION_DEPTH: u32 = 16;
 pub const MAX_CONDITIONS: u32 = 64;
 pub const MAX_ARRAY: u32 = 64;
@@ -57,9 +58,17 @@ pub const OP_ARRAY_EVERY: u8 = 21;
 /// A dynamic tuple (a struct holding `bytes` or arrays): its children read the tuple's own words
 /// (Zodiac's Matches); static tuples are flattened into consecutive parameters instead.
 pub const OP_MATCHES: u8 = 22;
-/// Charges the native value (18 decimals) at `value` micro-USD per whole coin (ETH sent to Lido,
-/// a bridge...).
-pub const OP_VALUE_PRICED: u8 = 23;
+// 23 was VALUE_PRICED: the native value is now always charged (`Permission.keeps_value`).
+/// The word is this EVM address; a word that is no address at all is refused.
+pub const OP_EQ_ADDRESS: u8 = 24;
+const ADDRESS_BOUND: u256 = 0x10000000000000000000000000000000000000000; // 2^160
+
+/// What an EVM permission lets through (`Permission.call`).
+pub const CALL_FUNCTION: u8 = 0;
+/// Any calldata (then no conditions).
+pub const CALL_ANY: u8 = 1;
+/// No calldata: a plain transfer of the chain's coin.
+pub const CALL_TRANSFER: u8 = 2;
 
 pub mod errors {
     pub const PERMISSION_NOT_IN_ROLE: felt252 = 'PERMISSION_NOT_IN_ROLE';
@@ -83,12 +92,14 @@ pub struct Condition {
 pub struct Permission {
     pub chain_id: u64,
     pub target: EthAddress,
-    /// The function selector; ignored when `any_function`.
+    /// `CALL_FUNCTION`, `CALL_ANY` or `CALL_TRANSFER`.
+    pub call: u8,
+    /// The function selector (`CALL_FUNCTION`).
     pub selector: u32,
-    /// Any function of the target, any calldata (then no conditions).
-    pub any_function: bool,
     /// Max native value per call.
     pub max_value: u256,
+    /// The native value stays the wallet's (it wraps ETH): not charged to the budget.
+    pub keeps_value: bool,
     pub conditions: Span<Condition>,
 }
 
@@ -132,11 +143,9 @@ pub struct BitcoinPermission {
     /// The wallet's 20-byte public key hash (`0014 <hash>` is its script).
     pub self_pubkey_hash: u256,
     pub recipients: Span<u256>,
-    /// Per transaction, satoshis: paid to others, and fee.
+    /// Per transaction, satoshis: paid to others, and fee. Both count in the budget.
     pub max_amount: u64,
     pub max_fee: u64,
-    /// Budget charge: micro-USD per bitcoin (0: not charged).
-    pub price: u64,
 }
 
 /// EIP-7702: the role's wallet delegates its code to `address` (a session-key account) on one
@@ -287,10 +296,25 @@ fn to_budget_units(amount: u256, decimals: u256) -> u256 {
     crate::gate_policy::to_budget_units(amount, decimals)
 }
 
-/// `amount` base units at `price` micro-USD per whole token of `decimals` decimals, rounded up.
+/// `amount` base units, in budget units (USD, 6 decimals), rounded up: `price` is in USD with 18
+/// decimals per whole token (a token worth a millionth of a dollar still has a price), `decimals`
+/// are the token's.
 pub fn priced(amount: u256, price: u256, decimals: u32) -> u256 {
-    let unit = pow(10, decimals);
+    let unit = pow(10, decimals + 12);
     (amount * price + unit - 1) / unit
+}
+
+/// What comparisons use besides the word they read.
+#[derive(Copy, Drop)]
+pub struct Context {
+    /// The role's own wallet (`EQ_SELF`).
+    pub self_word: u256,
+    /// The policy's prices, resolved (`ALLOWANCE_PRICED`).
+    pub prices: Span<u256>,
+}
+
+fn assert_address(word: u256) {
+    assert(word < ADDRESS_BOUND, errors::PARAMETER_NOT_ALLOWED);
 }
 
 fn is_logic(op: u8) -> bool {
@@ -308,7 +332,7 @@ fn children(
     i: u32,
     op: u8,
     source: Source,
-    self_word: u256,
+    context: Context,
     element: Option<u256>,
     ref charged: u256,
 ) -> bool {
@@ -318,7 +342,7 @@ fn children(
     while j != conditions.len() {
         if *conditions[j].parent == i {
             let mut branch: u256 = 0;
-            let ok = eval(conditions, j, source, self_word, element, ref branch);
+            let ok = eval(conditions, j, source, context, element, ref branch);
             if ok {
                 if !any || op == OP_AND {
                     charged += branch;
@@ -348,7 +372,7 @@ fn eval(
     conditions: Span<Condition>,
     i: u32,
     source: Source,
-    self_word: u256,
+    context: Context,
     element: Option<u256>,
     ref charged: u256,
 ) -> bool {
@@ -357,7 +381,7 @@ fn eval(
         return true;
     }
     if node.op == OP_AND || node.op == OP_OR || node.op == OP_NOR {
-        return children(conditions, i, node.op, source, self_word, element, ref charged);
+        return children(conditions, i, node.op, source, context, element, ref charged);
     }
     if node.op == OP_MATCHES {
         let inner = match source {
@@ -369,7 +393,7 @@ fn eval(
             },
             Source::Solana(_) => core::panic_with_felt252(errors::BAD_CONDITIONS),
         };
-        return children(conditions, i, OP_AND, inner, self_word, element, ref charged);
+        return children(conditions, i, OP_AND, inner, context, element, ref charged);
     }
     if node.op == OP_ARRAY_SOME || node.op == OP_ARRAY_EVERY {
         let (data, start, len) = dynamic(source, node.param);
@@ -379,7 +403,7 @@ fn eval(
         while k != len {
             let item = word_at(data, start + 32 * k);
             let mut branch: u256 = 0;
-            let ok = children(conditions, i, OP_AND, source, self_word, Some(item), ref branch);
+            let ok = children(conditions, i, OP_AND, source, context, Some(item), ref branch);
             if node.op == OP_ARRAY_SOME && ok {
                 charged += branch;
                 result = true;
@@ -395,13 +419,6 @@ fn eval(
             k += 1;
         }
         return result;
-    }
-    if node.op == OP_VALUE_PRICED {
-        match source {
-            Source::Abi((_, _, value)) => { charged += priced(value, node.value, 18); },
-            Source::Solana(_) => core::panic_with_felt252(errors::BAD_CONDITIONS),
-        }
-        return true;
     }
     if node.op == OP_VALUE_LTE {
         return match source {
@@ -433,8 +450,14 @@ fn eval(
         word > node.value
     } else if node.op == OP_LT {
         word < node.value
+    } else if node.op == OP_EQ_ADDRESS {
+        assert_address(word);
+        word == node.value
     } else if node.op == OP_EQ_SELF {
-        word == self_word
+        if let Source::Abi(_) = source {
+            assert_address(word);
+        }
+        word == context.self_word
     } else if node.op == OP_BITMASK {
         let two120: u256 = pow(2, 120);
         let shift: u32 = (node.value / pow(2, 240)).try_into().expect(errors::BAD_CONDITIONS);
@@ -449,7 +472,8 @@ fn eval(
         true
     } else if node.op == OP_ALLOWANCE_PRICED {
         let decimals: u32 = (node.value % 256).try_into().expect(errors::BAD_CONDITIONS);
-        charged += priced(word, node.value / 256, decimals);
+        let index: u32 = (node.value / 256).try_into().expect(errors::BAD_CONDITIONS);
+        charged += priced(word, crate::gate_policy::price_at(context.prices, index), decimals);
         true
     } else {
         core::panic_with_felt252(errors::BAD_CONDITIONS)
@@ -474,30 +498,50 @@ fn check_shape(conditions: Span<Condition>) {
 }
 
 /// Evaluates a condition tree on a source; returns what it charges to the budget.
-pub fn check_conditions(conditions: Span<Condition>, source: Source, self_word: u256) -> u256 {
+pub fn check_conditions(conditions: Span<Condition>, source: Source, context: Context) -> u256 {
     if conditions.is_empty() {
         return 0;
     }
     check_shape(conditions);
     let mut charged: u256 = 0;
     assert(
-        eval(conditions, 0, source, self_word, None, ref charged), errors::PARAMETER_NOT_ALLOWED,
+        eval(conditions, 0, source, context, None, ref charged), errors::PARAMETER_NOT_ALLOWED,
     );
     charged
 }
 
 /// Checks `tx` against an EVM permission (already proven in the role's tree); returns what it
-/// charges to the budget.
-pub fn check_permission(permission: @Permission, tx: @Eip1559Tx, self_address: EthAddress) -> u256 {
+/// charges to the budget: the native value it sends away (at `coin`) and its conditions' charges.
+pub fn check_permission(
+    permission: @Permission,
+    tx: @Eip1559Tx,
+    self_address: EthAddress,
+    prices: Span<u256>,
+    coin: u256,
+) -> u256 {
     assert(*permission.chain_id == *tx.chain_id, errors::FUNCTION_NOT_ALLOWED);
     assert(*permission.target == *tx.to, errors::FUNCTION_NOT_ALLOWED);
     assert(*tx.value <= *permission.max_value, crate::gate_policy::errors::VALUE_OVER_LIMIT);
+    let sent = if *permission.keeps_value {
+        0
+    } else {
+        priced(*tx.value, coin, 18)
+    };
     let conditions = *permission.conditions;
-    if *permission.any_function {
+    if *permission.call == CALL_ANY || *permission.call == CALL_TRANSFER {
         assert(conditions.is_empty(), errors::BAD_CONDITIONS);
-        return 0;
+        if *permission.call == CALL_TRANSFER {
+            assert(tx.data.len() == 0, errors::FUNCTION_NOT_ALLOWED);
+        }
+        return sent;
     }
+    assert(*permission.call == CALL_FUNCTION, errors::BAD_CONDITIONS);
     assert(selector_of(tx.data) == *permission.selector, errors::FUNCTION_NOT_ALLOWED);
     let own: felt252 = self_address.into();
-    check_conditions(conditions, Source::Abi((tx.data, 4, *tx.value)), own.into())
+    sent
+        + check_conditions(
+            conditions,
+            Source::Abi((tx.data, 4, *tx.value)),
+            Context { self_word: own.into(), prices },
+        )
 }

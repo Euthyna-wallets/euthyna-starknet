@@ -26,6 +26,8 @@ import { Store } from "./store.mjs";
 import { VaultApi } from "./vault_api.mjs";
 import { Noah, VaultBank } from "./bank.mjs";
 import { EmailGuardians } from "./email_guardians.mjs";
+import { Prices } from "./prices.mjs";
+import { poolPrice } from "./swap.mjs";
 
 const env = process.env;
 const log = (m) => console.log(new Date().toISOString(), m);
@@ -70,9 +72,11 @@ const bank = env.NOAH_API_KEY ? new VaultBank({ noah: new Noah({ apiUrl: env.NOA
 let api;
 const intents = new Intents({ chains, payees: (vaultId, id) => api.usablePayee(vaultId, id), payeeAt: (vaultId, a) => api.payeeAt(vaultId, a) });
 api = new VaultApi({
-  store, events, intents, chains, shielded, relayer, boxKey, bank, solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
+  store, events, intents, chains, shielded, relayer, boxKey, bank,
+  // What tokens are worth when a role is made: Pragma's oracle, public prices, the chain's pools.
+  prices: new Prices({ quote: (asset) => poolPrice(intents, asset), ...(env.STARKNET_MAINNET_RPC ? { starknetRpc: env.STARKNET_MAINNET_RPC } : {}), log }), solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
-  gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q), submitMany: (build) => bundler.submitMany(build) },
+  gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submitMany: (build) => bundler.submitMany(build), prices: gateChain.prices, isBudgetNote: gateChain.isBudgetNote, refreshPrices: (rules) => publishLane(() => gateChain.refreshPrices(rules)) },
 });
 const guardians = new EmailGuardians({ store, events, api, address: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", log });
 const handler = createApp({ api, auth, events, guardians, inboundSecret: env.INBOUND_SECRET ?? null, recoveryAddress: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", cors: env.CORS_ORIGIN ?? "*" });
@@ -87,6 +91,7 @@ const loop = async () => {
     await relayer.poll({ background: true });
     shielded.collect();
     await api.tick();
+    await guardians.checkKeys();
   } catch (e) {
     log(`loop: ${e.message}`);
   }

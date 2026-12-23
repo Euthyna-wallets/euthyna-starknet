@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Account, RpcProvider, num } from "starknet";
+import { Account, RpcProvider, num, shortString } from "starknet";
 import { Account as NearAccount, JsonRpcProvider, KeyPair, KeyPairSigner } from "near-api-js";
 import { createPublicClient, http } from "viem";
 import { vaultWallet } from "../vault.mjs";
@@ -100,6 +100,8 @@ export async function makeAdapters(env) {
       }
     },
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
+    /** A state out of a proven action, on chain (an answer lost on the way is checked here). */
+    isState: async (commitment) => BigInt((await provider.callContract({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "is_state", calldata: [num.toHex(commitment)] }))[0]) === 1n,
     async publish(calldata, { proof, proofFacts }) {
       const { transactionHash } = await execute("shielded:publish_batch", { contractAddress: env.SHIELDED_VAULTS, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts });
       lastBlock = (await minedIn(transactionHash)).block_number;
@@ -136,12 +138,39 @@ export async function makeAdapters(env) {
   // The shared gate (members' requests): roots, its role tree (kept up to date from `RoleLeaf`
   // events), publication of proved batches, and the leaf index a vault's proposal inserted.
   const GATE = env.SHARED_GATE;
+  const view = (contractAddress, entrypoint, calldata = [], block) => provider.callContract({ contractAddress, entrypoint, calldata: calldata.map((x) => num.toHex(x)) }, ...(block === undefined ? [] : [block]));
+  const pairFelt = (pair) => (pair ? BigInt(shortString.encodeShortString(pair)) : 0n);
+  // Live prices: the board's copy is renewed when a role that uses it is active and the oracle has
+  // something newer; without an oracle that lives (test networks), the owners' prices serve.
+  const live = { board: null, oracle: null, asked: new Map() };
+  const HOUR = 3600;
   const tree = { leaves: [], block: Number(env.GATE_FROM_BLOCK ?? 0) };
   const gate = GATE && {
     address: BigInt(GATE),
     chainId: async () => BigInt(await provider.getChainId()),
     isKnownRoot: async (root) => BigInt((await provider.callContract({ contractAddress: GATE, entrypoint: "is_known_root", calldata: [num.toHex(root)] }))[0]) === 1n,
     currentRoot: async () => BigInt((await provider.callContract({ contractAddress: GATE, entrypoint: "get_root", calldata: [] }))[0]),
+    isBudgetNote: async (commitment) => BigInt((await view(GATE, "is_budget_note", [commitment]))[0]) === 1n,
+    /** What a policy's prices count for on `block` (USD, 18 decimals): asked to the gate itself. */
+    async prices(rules, block) {
+      const out = await view(GATE, "get_prices", [BigInt(rules.length), ...rules.flatMap((r) => [pairFelt(r.pair), BigInt(r.reference)])], block);
+      return Array.from({ length: Number(BigInt(out[0])) }, (_, i) => BigInt(out[1 + 2 * i]) | (BigInt(out[2 + 2 * i]) << 128n));
+    },
+    async refreshPrices(rules) {
+      live.board ??= num.toHex((await view(GATE, "get_price_board"))[0]);
+      if (BigInt(live.board) === 0n) return;
+      live.oracle ??= num.toHex((await view(live.board, "get_oracle"))[0]);
+      const now = Math.floor(Date.now() / 1000);
+      for (const pair of new Set(rules.map((r) => r.pair).filter(Boolean))) {
+        if (now < (live.asked.get(pair) ?? 0)) continue;
+        live.asked.set(pair, now + 600);
+        const [, at] = await view(live.board, "get_price", [pairFelt(pair)]);
+        if (now - Number(BigInt(at)) < HOUR) continue;
+        const answer = await view(live.oracle, "get_data_median", [0n, pairFelt(pair)]).catch(() => null);
+        if (!answer || BigInt(answer[0]) === 0n || now - Number(BigInt(answer[2])) > HOUR) continue;
+        await execute("board:refresh", { contractAddress: live.board, entrypoint: "refresh", calldata: [num.toHex(pairFelt(pair))] });
+      }
+    },
     provingBlock: () => shielded.provingBlock(),
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
     async publish(calldata, { proof, proofFacts }) {

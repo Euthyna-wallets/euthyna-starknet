@@ -13,7 +13,7 @@ test("the header block we rebuild is what the DKIM signature signs", async () =>
   const w = eg.dkimHeaderBlock(raw);
   assert.equal(w.address, "alice@example.com");
   assert.ok(w.header.slice(w.fromAt).startsWith("from:"));
-  assert.ok(w.header.slice(w.subjectAt).startsWith("subject:Euthyna recovery 0x"));
+  assert.ok(w.header.slice(w.subjectAt).startsWith("subject:euthyna approve 0x"));
   const { result } = eg.rsaSteps(w.signature, modulus());
   assert.equal(result, pkcs1(createHash("sha256").update(Buffer.from(w.header, "latin1")).digest("hex")));
 });

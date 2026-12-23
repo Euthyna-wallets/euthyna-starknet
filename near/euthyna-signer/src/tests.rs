@@ -165,22 +165,21 @@ fn rejects_malformed_hash() {
 
 #[test]
 fn sign_builds_mpc_promise() {
-    let mut s = signer();
+    let s = signer();
     let _ = s.sign(evm_payload(), None);
     let receipts = near_sdk::test_utils::get_created_receipts();
     assert!(!receipts.is_empty());
 }
 
+/// The account is locked for ever: what it stores must not grow with its use.
 #[test]
-fn replay_key_depends_on_every_field() {
+fn signing_stores_nothing() {
     let s = signer();
-    let a = s.parse_request(&evm_payload());
-    let mut b = a.clone();
-    b.curve = CURVE_ED25519;
-    let mut c = a.clone();
-    c.path_id[31] ^= 1;
-    assert_ne!(a.id(), b.id());
-    assert_ne!(a.id(), c.id());
+    let before = env::storage_usage();
+    for _ in 0..3 {
+        let _ = s.sign(evm_payload(), None);
+    }
+    assert_eq!(env::storage_usage(), before);
 }
 
 /// Payload built by `client/payload.mjs` from a live Starknet Sepolia transaction (STRK transfer,

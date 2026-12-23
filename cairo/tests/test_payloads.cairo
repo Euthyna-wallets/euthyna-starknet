@@ -1,16 +1,19 @@
 // Payloads beyond EVM transactions (cairo/src/payloads.cairo), with vectors from
 // client/scripts/payload_vectors.mjs (viem for EIP-712 and personal_sign, the BIP143 example).
 use euthyna_starknet::conditions::{
-    AnyPermission, BitcoinPermission, Condition, DelegationPermission, OP_ALLOWANCE,
-    OP_ALLOWANCE_PRICED, OP_AND, OP_ARRAY_EVERY, OP_BITMASK, OP_EQ, OP_EQ_BYTES, OP_EQ_SELF,
-    OP_LEN_LTE, OP_LT, OP_OR, Permission, PermissionWitness, PersonalPermission, SOLANA_ACCOUNT,
-    SolanaPermission, TypedPermission, permission_leaf,
+    AnyPermission, BitcoinPermission, CALL_FUNCTION, Condition, DelegationPermission, OP_ALLOWANCE,
+    OP_ALLOWANCE_PRICED, OP_AND, OP_ARRAY_EVERY, OP_BITMASK, OP_EQ, OP_EQ_ADDRESS, OP_EQ_BYTES,
+    OP_EQ_SELF, OP_LEN_LTE, OP_LT, OP_OR, Permission, PermissionWitness, PersonalPermission,
+    SOLANA_ACCOUNT, SolanaPermission, TypedPermission, permission_leaf,
 };
 use euthyna_starknet::eth_tx::Eip1559Tx;
-use euthyna_starknet::gate_policy::{BudgetRule, GatePolicy};
+use euthyna_starknet::gate_policy::{
+    BudgetRule, ChainRule, GatePolicy, PriceRule, reference_prices,
+};
 use euthyna_starknet::payloads::{
     BitcoinPayload, BtcInput, BtcOutput, DelegationPayload, PersonalPayload, RolePayload,
-    SignTarget, SolanaPayload, TypedPayload, check_payload, p2wpkh_script,
+    SOLANA_COMPUTE_BUDGET, SignTarget, SolanaPayload, SpentOutput, TypedPayload, bip143_sighashes,
+    check_payload, digest_of, output_amount, p2wpkh_script,
 };
 use euthyna_starknet::role_tree::hash_pair;
 
@@ -19,7 +22,6 @@ const PKH: u256 = 0x1d0f172a0ecb48aee1be1f2687d2963ae33f71a1;
 const SELF_EVM: felt252 = 0x5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f5e1f;
 const SOL_SELF: u256 = 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
 const SOL_TO: u256 = 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
-const COMPUTE_BUDGET: u256 = 0x0306466fe5211732ffecadba72c39be7bc8ce5bbc5f7126b2c439b3a40000000;
 
 fn cond(parent: u32, op: u8, param: u32, value: u256) -> Condition {
     Condition { parent, op, param, value }
@@ -34,13 +36,24 @@ fn policy_with(permissions: Span<AnyPermission>) -> GatePolicy {
     };
     GatePolicy {
         expires_at: NOW + 86400,
-        chain_ids: array![].span(),
+        chains: array![
+            ChainRule { id: 'solana', native: 0 }, ChainRule { id: 'bitcoin', native: 1 },
+            ChainRule { id: 8453, native: 2 },
+        ]
+            .span(),
         max_value: 0,
         max_gas_cost: 0,
         allowed_targets: array![].span(),
         erc20_limits: array![].span(),
         erc20_recipients: array![].span(),
         budget: BudgetRule { period: 0, limit: 0 },
+        // SOL at 150 USD, BTC at 100,000 USD, ETH at 3,000 USD.
+        prices: array![
+            PriceRule { pair: 0, reference: 150_000_000_000_000_000_000 },
+            PriceRule { pair: 0, reference: 100_000_000_000_000_000_000_000 },
+            PriceRule { pair: 0, reference: 3_000_000_000_000_000_000_000 },
+        ]
+            .span(),
         conditions: array![].span(),
         permissions_root: root,
         permissions_depth: depth,
@@ -76,7 +89,8 @@ fn witnesses(permissions: Span<AnyPermission>) -> Span<PermissionWitness> {
 
 fn run(permissions: Array<AnyPermission>, payload: RolePayload) -> (Array<SignTarget>, u256, u256) {
     let p = permissions.span();
-    check_payload(@policy_with(p), @payload, witnesses(p), NOW)
+    let policy = policy_with(p);
+    check_payload(@policy, @payload, witnesses(p), NOW, reference_prices(@policy))
 }
 
 // ---------------------------------------------------------------- Bitcoin
@@ -93,24 +107,44 @@ fn script_b() -> ByteArray {
     b
 }
 
-/// The BIP143 native P2WPKH example (input 1 spends the P2WPKH output).
-fn bip143_tx() -> BitcoinPayload {
+fn le_bytes(ref out: ByteArray, value: u64, bytes: u32) {
+    let mut v = value;
+    let mut i = 0;
+    while i != bytes {
+        out.append_byte((v % 256).try_into().unwrap());
+        v /= 256;
+        i += 1;
+    }
+}
+
+/// A transaction (without witnesses) that pays `amounts` to the wallet: one input, `amounts.len()`
+/// outputs.
+fn paying(amounts: Array<u64>) -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    le_bytes(ref b, 2, 4); // version
+    b.append_byte(1);
+    b.append_word(0x1111111111111111111111111111111111111111111111111111111111111, 31);
+    b.append_word(0x1100000000, 5); // outpoint
+    b.append_byte(0); // empty script
+    b.append_word(0xffffffff, 4);
+    b.append_byte(amounts.len().try_into().unwrap());
+    for amount in amounts {
+        le_bytes(ref b, amount, 8);
+        b.append_byte(22);
+        b.append(@p2wpkh_script(PKH));
+    }
+    le_bytes(ref b, 0, 4); // locktime
+    b
+}
+
+/// Spends two outputs of the wallet: 6.25 and 6 BTC.
+fn two_inputs() -> BitcoinPayload {
     BitcoinPayload {
         network: 'bitcoin',
         version: 1,
         inputs: array![
-            BtcInput {
-                txid: 0xfff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f,
-                vout: 0,
-                amount: 625000000,
-                sequence: 0xffffffee,
-            },
-            BtcInput {
-                txid: 0xef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a,
-                vout: 1,
-                amount: 600000000,
-                sequence: 0xffffffff,
-            },
+            BtcInput { previous: paying(array![625000000]), vout: 0, sequence: 0xffffffee },
+            BtcInput { previous: paying(array![1000, 600000000]), vout: 1, sequence: 0xffffffff },
         ]
             .span(),
         outputs: array![
@@ -130,7 +164,6 @@ fn btc_permission(recipients: Array<u256>, max_amount: u64, max_fee: u64) -> Any
             recipients: recipients.span(),
             max_amount,
             max_fee,
-            price: 100_000_000_000 // 100,000 USD per bitcoin, in micro-USD
         },
     )
 }
@@ -142,23 +175,60 @@ fn both() -> Array<u256> {
     ]
 }
 
+/// The BIP143 native P2WPKH example (input 1 spends the P2WPKH output).
 #[test]
-fn test_bitcoin_bip143_vector_and_one_signature_per_input() {
-    let (targets, digest, charged) = run(
-        array![btc_permission(both(), 400_000_000, 900_000_000)], RolePayload::Bitcoin(bip143_tx()),
+fn test_bitcoin_bip143_vector() {
+    let spent = array![
+        SpentOutput {
+            txid: 0xfff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f,
+            vout: 0,
+            amount: 625000000,
+            sequence: 0xffffffee,
+        },
+        SpentOutput {
+            txid: 0xef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a,
+            vout: 1,
+            amount: 600000000,
+            sequence: 0xffffffff,
+        },
+    ]
+        .span();
+    let hashes = bip143_sighashes(@two_inputs(), spent, PKH);
+    assert_eq!(*hashes[1], 0xc37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670);
+    assert_eq!(*hashes[0], 0x3540ba3dccd7af0db829bae86c44164ba8e487675549ee8b5b47b6dd74bd7694);
+    assert_eq!(
+        digest_of(hashes.span()),
+        0xc94659727f9c6395117d61dd69db66d1ea9edb80d6d8f0397469200f1d5d27b1,
     );
+}
+
+#[test]
+fn test_bitcoin_amounts_are_read_in_the_previous_transactions() {
+    assert_eq!(output_amount(@paying(array![1000, 600000000, 5]), 1), 600000000);
+    let (targets, _, charged) = run(
+        array![btc_permission(both(), 400_000_000, 900_000_000)],
+        RolePayload::Bitcoin(two_inputs()),
+    );
+    // One signature per input.
     assert_eq!(targets.len(), 2);
-    assert_eq!(
-        *targets[1].hash, 0xc37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670
-    );
-    assert_eq!(
-        *targets[0].hash, 0x3540ba3dccd7af0db829bae86c44164ba8e487675549ee8b5b47b6dd74bd7694
-    );
     assert_eq!(*targets[0].chain, 'bitcoin');
     assert_eq!(*targets[0].domain, 0);
-    assert_eq!(digest, 0xc94659727f9c6395117d61dd69db66d1ea9edb80d6d8f0397469200f1d5d27b1);
     // Sent 335,790,000 + fee 889,210,000 sats at 100,000 USD.
     assert_eq!(charged, 1_225_000_000_000);
+}
+
+#[test]
+#[should_panic(expected: 'BAD_TX')]
+fn test_bitcoin_no_such_output() {
+    output_amount(@paying(array![1000]), 1);
+}
+
+#[test]
+#[should_panic(expected: 'BAD_TX')]
+fn test_bitcoin_trailing_bytes() {
+    let mut tx = paying(array![1000]);
+    tx.append_byte(0);
+    output_amount(@tx, 0);
 }
 
 #[test]
@@ -172,25 +242,25 @@ fn test_bitcoin_output_to_an_unlisted_script() {
                 900_000_000
             )
         ],
-        RolePayload::Bitcoin(bip143_tx()),
+        RolePayload::Bitcoin(two_inputs()),
     );
 }
 
 #[test]
 #[should_panic(expected: 'FEE_OVER_LIMIT')]
 fn test_bitcoin_fee_cap() {
-    run(array![btc_permission(both(), 400_000_000, 1_000)], RolePayload::Bitcoin(bip143_tx()));
+    run(array![btc_permission(both(), 400_000_000, 1_000)], RolePayload::Bitcoin(two_inputs()));
 }
 
 #[test]
 #[should_panic(expected: 'AMOUNT_OVER_LIMIT')]
 fn test_bitcoin_amount_cap() {
-    run(array![btc_permission(both(), 1_000, 900_000_000)], RolePayload::Bitcoin(bip143_tx()));
+    run(array![btc_permission(both(), 1_000, 900_000_000)], RolePayload::Bitcoin(two_inputs()));
 }
 
 #[test]
 fn test_bitcoin_change_to_the_wallet_is_not_spent() {
-    let mut tx = bip143_tx();
+    let mut tx = two_inputs();
     tx
         .outputs =
             array![
@@ -210,6 +280,32 @@ fn test_bitcoin_change_to_the_wallet_is_not_spent() {
         RolePayload::Bitcoin(tx),
     );
     assert_eq!(charged, (112_340_000 + 12_660_000) * 1000);
+}
+
+/// M4 of the December 2026 audit: a signature commits to the amount of its own input only, so two
+/// requests lying about the other input's amount gave the two halves of a transaction that burns
+/// 6 BTC in fees. Amounts now come from the previous transactions: both requests see 12 BTC in.
+#[test]
+#[should_panic(expected: 'FEE_OVER_LIMIT')]
+fn test_m4_a_fee_cannot_be_hidden_in_another_input() {
+    let mut tx = two_inputs();
+    tx
+        .inputs =
+            array![
+                BtcInput { previous: paying(array![600_000_000]), vout: 0, sequence: 0xffffffff },
+                BtcInput {
+                    previous: paying(array![1, 600_000_000]), vout: 1, sequence: 0xffffffff,
+                },
+            ]
+        .span();
+    tx
+        .outputs =
+            array![
+                BtcOutput { amount: 100_000_000, script: script_a() },
+                BtcOutput { amount: 499_999_000, script: p2wpkh_script(PKH) },
+            ]
+        .span();
+    run(array![btc_permission(both(), 100_000_000, 1_000)], RolePayload::Bitcoin(tx));
 }
 
 // ---------------------------------------------------------------- EIP-712 and personal_sign
@@ -363,27 +459,13 @@ fn system_transfer(to: u256) -> AnyPermission {
             program: 0,
             data_prefix: prefix,
             self_key: SOL_SELF,
-            // from us, to `to`, lamports charged at 150 USD per SOL
+            // from us, to `to`, lamports charged at the policy's price 0 (SOL)
             conditions: array![
                 cond(0, OP_AND, 0, 0), cond(0, OP_EQ_SELF, SOLANA_ACCOUNT, 0),
                 cond(0, OP_EQ, SOLANA_ACCOUNT + 1, to),
-                cond(0, OP_ALLOWANCE_PRICED, 4, 150_000_000 * 256 + 9),
+                cond(0, OP_ALLOWANCE_PRICED, 4, 0 * 256 + 9),
             ]
                 .span(),
-        },
-    )
-}
-
-fn compute_budget() -> AnyPermission {
-    let mut prefix: ByteArray = Default::default();
-    prefix.append_byte(2);
-    AnyPermission::Solana(
-        SolanaPermission {
-            cluster: 'solana',
-            program: COMPUTE_BUDGET,
-            data_prefix: prefix,
-            self_key: SOL_SELF,
-            conditions: array![].span(),
         },
     )
 }
@@ -397,29 +479,94 @@ fn test_solana_transfer_legacy_and_v0() {
     assert_eq!(*targets[0].domain, 1);
     assert_eq!(*targets[0].chain, 'solana');
     assert_eq!(digest, 0x2bd2a2e7348824f71baf53f7046ae8635725bcd795b1263f7119fef203455d85);
-    assert_eq!(charged, 75_000_000); // 0.5 SOL at 150 USD
+    // 0.5 SOL at 150 USD, and the fee of one signature (5,000 lamports).
+    assert_eq!(charged, 75_000_000 + 750);
     let (_, _, charged) = run(
         array![system_transfer(SOL_TO)],
         RolePayload::Solana(SolanaPayload { cluster: 'solana', message: sol_transfer_v0() }),
     );
-    assert_eq!(charged, 75_000_000);
+    assert_eq!(charged, 75_000_000 + 750);
+}
+
+/// The transfer with compute budget instructions before it: `[data]` each.
+fn with_compute_budget(datas: Array<ByteArray>) -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    b.append_word(0x01000204, 4);
+    b.append_word(SOL_SELF.high.into(), 16);
+    b.append_word(SOL_SELF.low.into(), 16);
+    b.append_word(SOL_TO.high.into(), 16);
+    b.append_word(SOL_TO.low.into(), 16);
+    b.append_word(0, 16);
+    b.append_word(0, 16); // system program
+    b.append_word(SOLANA_COMPUTE_BUDGET.high.into(), 16);
+    b.append_word(SOLANA_COMPUTE_BUDGET.low.into(), 16);
+    b.append_word(0x11111111111111111111111111111111, 16);
+    b.append_word(0x11111111111111111111111111111111, 16); // blockhash
+    b.append_byte((datas.len() + 1).try_into().unwrap());
+    for data in datas {
+        b.append_byte(3);
+        b.append_byte(0);
+        b.append_byte(data.len().try_into().unwrap());
+        b.append(@data);
+    }
+    b.append_word(0x020200010c020000000065cd1d00000000, 17);
+    b
+}
+
+fn compute(kind: u8, value: u64, bytes: u32) -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    b.append_byte(kind);
+    le_bytes(ref b, value, bytes);
+    b
+}
+
+fn sol_charge(datas: Array<ByteArray>) -> u256 {
+    let (_, _, charged) = run(
+        array![system_transfer(SOL_TO)],
+        RolePayload::Solana(
+            SolanaPayload { cluster: 'solana', message: with_compute_budget(datas) },
+        ),
+    );
+    charged
 }
 
 #[test]
-fn test_solana_one_permission_per_instruction() {
+fn test_solana_priority_fees_count_in_the_budget() {
+    // The older vector: a compute unit limit, no price.
     let (_, _, charged) = run(
-        array![compute_budget(), system_transfer(SOL_TO)],
+        array![system_transfer(SOL_TO)],
         RolePayload::Solana(SolanaPayload { cluster: 'solana', message: sol_two() }),
     );
-    assert_eq!(charged, 75_000_000);
+    assert_eq!(charged, 75_000_000 + 750);
+    // 200,000 units at 1e9 micro-lamports each: 0.2 SOL, 30 USD.
+    assert_eq!(
+        sol_charge(array![compute(2, 200_000, 4), compute(3, 1_000_000_000, 8)]),
+        75_000_000 + 750 + 30_000_000,
+    );
+    // Without a limit: the most a transaction can use, 1.4 SOL.
+    assert_eq!(
+        sol_charge(array![compute(3, 1_000_000_000, 8)]), 75_000_000 + 750 + 210_000_000,
+    );
+}
+
+#[test]
+#[should_panic(expected: 'BAD_MESSAGE')]
+fn test_solana_a_compute_price_set_twice() {
+    sol_charge(array![compute(3, 1, 8), compute(3, 1, 8)]);
+}
+
+#[test]
+#[should_panic(expected: 'BAD_MESSAGE')]
+fn test_solana_another_compute_budget_instruction() {
+    sol_charge(array![compute(1, 1, 4)]);
 }
 
 #[test]
 #[should_panic(expected: 'PERMISSION_COUNT')]
-fn test_solana_an_instruction_without_permission() {
+fn test_solana_a_permission_for_nothing() {
     run(
-        array![system_transfer(SOL_TO)],
-        RolePayload::Solana(SolanaPayload { cluster: 'solana', message: sol_two() }),
+        array![system_transfer(SOL_TO), system_transfer(SOL_TO)],
+        RolePayload::Solana(SolanaPayload { cluster: 'solana', message: sol_transfer() }),
     );
 }
 
@@ -433,7 +580,7 @@ fn test_solana_transfer_to_someone_else() {
 }
 
 #[test]
-#[should_panic(expected: 'FUNCTION_NOT_ALLOWED')]
+#[should_panic(expected: 'CHAIN_NOT_ALLOWED')]
 fn test_solana_other_cluster() {
     run(
         array![system_transfer(SOL_TO)],
@@ -528,9 +675,10 @@ fn swap_permission() -> AnyPermission {
         Permission {
             chain_id: 8453,
             target: 0x4444444444444444444444444444444444444444_felt252.try_into().unwrap(),
+            call: CALL_FUNCTION,
             selector: 0xb3c15783,
-            any_function: false,
             max_value: 0,
+            keeps_value: false,
             conditions: array![
                 cond(0, OP_AND, 0, 0),
                 cond(
@@ -541,8 +689,9 @@ fn swap_permission() -> AnyPermission {
                 ),
                 cond(0, OP_ARRAY_EVERY, 1, 0), cond(0, OP_LEN_LTE, 1, 3),
                 cond(0, OP_BITMASK, 2, 0xffff * 0x1000000000000000000000000000000 + 0x1201),
-                cond(2, OP_OR, 0, 0), cond(5, OP_EQ, 0, 0x1111111111111111111111111111111111111111),
-                cond(5, OP_EQ, 0, 0x2222222222222222222222222222222222222222),
+                cond(2, OP_OR, 0, 0),
+                cond(5, OP_EQ_ADDRESS, 0, 0x1111111111111111111111111111111111111111),
+                cond(5, OP_EQ_ADDRESS, 0, 0x2222222222222222222222222222222222222222),
             ]
                 .span(),
         },
@@ -566,14 +715,14 @@ fn swap(data: ByteArray) -> RolePayload {
 
 fn evm_policy() -> GatePolicy {
     let mut p = policy_with(array![swap_permission()].span());
-    p.chain_ids = array![8453].span();
     p.max_gas_cost = 1_000_000;
     p
 }
 
 fn run_swap(data: ByteArray) {
     let w = witnesses(array![swap_permission()].span());
-    check_payload(@evm_policy(), @swap(data), w, NOW);
+    let policy = evm_policy();
+    check_payload(@policy, @swap(data), w, NOW, reference_prices(@policy));
 }
 
 #[test]
