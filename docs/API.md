@@ -375,6 +375,10 @@ transactions, with what it really brought. `status`: `waiting_owners`, `in_progr
 4. The agent adds the MCP server once: `claude mcp add euthyna -- npx -y <package> mcp` (Codex,
    Cursor and others alike). Its tools appear as its connections are approved.
 
+`GET /v1/vaults/:vault/state` gives an owner the account's state: the console computes the account's
+wallet address from it and from the NEAR contracts it pins (`verify.mjs isWalletOf`), before anyone
+sends funds there.
+
 `POST …/pairings/:id/cancel` refuses the agent: its proposal is cancelled and the role made for it
 deleted. `GET /v1/agent` gives the current package and command. Claims are limited to 20 codes per
 address every 10 minutes.

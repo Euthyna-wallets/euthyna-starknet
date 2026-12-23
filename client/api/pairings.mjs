@@ -143,11 +143,17 @@ export class Pairings {
   async claim(body, ip) {
     const now = this.now();
     const seen = (this.tries.get(ip) ?? []).filter((t) => t > now - 600_000);
-    if (seen.length >= 20) throw new ApiError(429, "too_many_tries", "too many codes tried: wait 10 minutes");
+    this.failed = (this.failed ?? []).filter((t) => t > now - 600_000);
+    // Per address, and for everyone (an address can be faked around the proxy): guessing stays hopeless.
+    if (seen.length >= 20 || this.failed.length >= 500) throw new ApiError(429, "too_many_tries", "too many codes tried: wait 10 minutes");
     this.tries.set(ip, [...seen, now]);
+    if (this.tries.size > 10_000) this.tries.clear();
     const code = normalCode(body.code);
     const p = code.length === CODE_LENGTH ? this.store.list("pairings", (x) => x.codeHash === sha(code))[0] : null;
-    if (!p || this.refresh(p).status !== "open") throw notFound("code (wrong, used or expired: ask for a new one)");
+    if (!p || this.refresh(p).status !== "open") {
+      this.failed.push(now);
+      throw notFound("code (wrong, used or expired: ask for a new one)");
+    }
     const t = TEMPLATES[p.template];
     let publicKey = null;
     if (body.publicKey !== undefined || t.kind === "role") {
