@@ -194,8 +194,9 @@ function flatten(items) {
 const fnItem = (fn) => (typeof fn === "string" ? parseAbiItem(fn.startsWith("function") ? fn : `function ${fn}`) : fn);
 
 /** An EVM call permission. `fn`: a human-readable signature or an ABI item; `where`: conditions by
- *  parameter name; `maxValue`: native value per call (wei). */
-export function allowCall({ chainId, target, fn, where = {}, maxValue = 0n, chargeValue, label }) {
+ *  parameter name; `maxValue`: native value per call (wei); `support`: a step the protocol's other
+ *  functions need (the role editor keeps it whatever functions are chosen). */
+export function allowCall({ chainId, target, fn, where = {}, maxValue = 0n, chargeValue, label, support = false }) {
   const item = fnItem(fn);
   const items = [];
   compileFields(item.inputs, where, [], items, null);
@@ -203,7 +204,7 @@ export function allowCall({ chainId, target, fn, where = {}, maxValue = 0n, char
   if (chargeValue !== undefined) items.push({ op: OP.VALUE_PRICED, param: 0, value: BigInt(chargeValue), parentRef: null });
   const permission = { kind: "evm", chainId, target, selector: Number(BigInt(toFunctionSelector(item))), anyFunction: false, maxValue: BigInt(maxValue), conditions: flatten(items), label: label ?? `${item.name} on ${target}` };
   // What it was built from (not serialized): the role editor describes it and adds conditions.
-  Object.defineProperty(permission, "origin", { value: { chainId, target, fn, where, maxValue, chargeValue, label, name: item.name, inputs: item.inputs }, enumerable: false });
+  Object.defineProperty(permission, "origin", { value: { chainId, target, fn, where, maxValue, chargeValue, label, support, name: item.name, inputs: item.inputs }, enumerable: false });
   return permission;
 }
 

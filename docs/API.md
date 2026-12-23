@@ -264,20 +264,56 @@ Check it with `verifyWebhook` (`client/api/events.mjs`). Failed deliveries are r
 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours. `GET /v1/events/types` lists the event
 types. The activity feed (`GET …/events`) holds the same events.
 
+## Swaps
+
+`POST /v1/member/swaps/quote { chain, sell, buy, amount, slippagePercent? }` prices a swap on Uniswap
+v3 (the best of its pools) and gives the transactions it takes, in order: `wrap` (ETH sold),
+`approve` (once per token), `swap`, `unwrap` (ETH bought). Each one is a normal request under the
+role. `GET /v1/member/requests/:id/receipt` says when a transaction is mined and what it moved.
+
+The SDK does it all:
+
+```js
+const agent = new EuthynaClient({ baseUrl, memberKey }); // the key alone is enough: it signs in
+const s = await agent.member.swap({ chain: 8453, sell: "USDC", buy: "ETH", amount: "100" });
+// { status: "done", bought: "0.0331 ETH", transactionHash, steps }
+// or: not_enough | outside_rules (nothing was sent; { askOwners: true } asks them) | failed
+```
+
+The role needs `{ "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC", "ETH"],
+"tokensOut": ["USDC", "ETH"] } }`. `"ETH"` in a list adds the right to wrap or unwrap it; selling ETH
+also needs `limits.maxValuePerTx`. The role bounds the tokens, the amount (budget) and the recipient,
+not the price: `slippagePercent` (default 1) is the caller's choice.
+
 ## Agents over MCP
 
-```
-EUTHYNA_API_URL=… EUTHYNA_API_KEY=eu_live_… EUTHYNA_MEMBER_KEY=0x… node client/mcp/server.mjs
-```
+`node client/mcp/server.mjs` (stdio) has two profiles, by the key it is given (both work together):
 
-Member tools:
+| | User agent | Admin agent |
+|---|---|---|
+| Key | `EUTHYNA_MEMBER_KEY` (its role's key) | `EUTHYNA_ADMIN_KEY` (API key: `read`, `propose`, `manage`) |
+| Does | swaps, payments, calls, within its role | roles, members, payees, owners, proposals |
+| Beyond that | the owners approve | everything that gives a right or moves money is a proposal |
+
+User tools:
 - `euthyna_role`, `euthyna_balances`;
-- `euthyna_check`, `euthyna_send`;
-- `euthyna_request`, `euthyna_requests`.
+- `euthyna_swap`, `euthyna_swap_status`;
+- `euthyna_check`, `euthyna_send`, `euthyna_request`, `euthyna_requests`.
 
-With a back-office key and `EUTHYNA_VAULT`, it adds:
-- `euthyna_vault`, `euthyna_vault_balances`, `euthyna_payees`;
-- `euthyna_propose`, `euthyna_proposals`, `euthyna_proposal`.
+Admin tools:
+- `euthyna_vault`, `euthyna_vault_balances`, `euthyna_activity`;
+- `euthyna_propose`, `euthyna_proposals`, `euthyna_proposal`, `euthyna_proposal_cancel`;
+- `euthyna_protocols`, `euthyna_roles`, `euthyna_role_create`, `euthyna_role_update`,
+  `euthyna_role_test`, `euthyna_role_delete`;
+- `euthyna_members`, `euthyna_member_add`, `euthyna_member_pause`, `euthyna_member_remove`,
+  `euthyna_member_requests`;
+- `euthyna_payees`, `euthyna_payee_save`, `euthyna_payee_delete`, `euthyna_owners_change`.
+
+What an API key cannot do alone: approve anything; use a payee it added, or change a payee's name or
+address (an owner confirms: `POST …/payees/:id/confirm` or `/reject`); resume a paused member.
+
+`euthyna_member_add` makes the new agent's key on the machine and writes its MCP configuration to
+`~/.euthyna/agents/<member>.json` (mode 600): the key never enters the conversation.
 
 ## Not in this version
 

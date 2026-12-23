@@ -46,26 +46,30 @@ Hand the agent `apiKeySecret` and `privateKey`. Its private key never reaches Eu
     "euthyna": {
       "command": "node",
       "args": ["/path/to/euthyna-starknet/client/mcp/server.mjs"],
-      "env": { "EUTHYNA_API_URL": "https://api.euthyna.io", "EUTHYNA_API_KEY": "eu_live_…", "EUTHYNA_MEMBER_KEY": "0x…" }
+      "env": { "EUTHYNA_API_URL": "https://api.euthyna.io", "EUTHYNA_MEMBER_KEY": "0x…" }
     }
   }
 }
 ```
 
-Tools:
+Then, in plain words: "swap 100 USDC for ETH", "pay Inkwell 250 USDC". Main tools:
 
 | Tool | What it does |
 |---|---|
-| `euthyna_role` | what it may do, its budget left |
-| `euthyna_balances` | the wallet's balances |
+| `euthyna_role`, `euthyna_balances` | what it may do, its budget left; what the wallet holds |
+| `euthyna_swap`, `euthyna_swap_status` | a whole swap: price, approval, swap, ETH wrapped or unwrapped |
+| `euthyna_send` | a payment or a call; outside its rules, it goes to the owners |
 | `euthyna_check` | a dry run against its rules |
-| `euthyna_send` | sends the transaction; outside its rules, it goes to the owners |
-| `euthyna_request`, `euthyna_requests` | status of its requests |
+
+**An admin agent** runs the account itself ("make a trading role at $500 a day and give it to a new
+agent"): an API key with Read, Propose and Manage (Settings › Developers) in `EUTHYNA_ADMIN_KEY`. It
+prepares roles, members, payees and payments; the owners approve. Tools: `docs/API.md`.
 
 ## 3. The agent: code
 
 ```js
-const agent = new EuthynaClient({ baseUrl: "https://api.euthyna.io", apiKey: "eu_live_…", memberKey: "0x…" });
+const agent = new EuthynaClient({ baseUrl: "https://api.euthyna.io", memberKey: "0x…" });
+await agent.member.swap({ chain: 8453, sell: "USDC", buy: "ETH", amount: "100" });
 const r = await agent.member.send({ type: "transfer", chain: 8453, asset: "USDC", amount: "250", to: "pay_…" });
 // status: queued -> executed (transactionHash), or awaiting_approval -> executed | rejected
 await agent.member.wait(r.id);

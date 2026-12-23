@@ -28,7 +28,7 @@ import { bad } from "./http.mjs";
 
 /** The catalog the API serves: params each protocol takes (strings are token symbols). */
 export const PROTOCOLS = [
-  { id: "uniswap", logo: "uniswap-v3", name: "Uniswap v3", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["exactInputSingle", "exactOutputSingle", "approve (router)"] },
+  { id: "uniswap", logo: "uniswap-v3", name: "Uniswap v3", category: "swap", chains: [1, 8453, 42161, 84532, 421614], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["exactInputSingle", "exactOutputSingle", "approve (router)", "wrap / unwrap ETH"], nativeEth: true, note: "\"ETH\" in the lists lets the role wrap and unwrap it (selling ETH needs limits.maxValuePerTx)." },
   { id: "velora", logo: "velora", name: "Velora (ParaSwap)", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, functions: ["swapExactAmountIn", "approve (Augustus)"] },
   { id: "curve", logo: "curve-dex", name: "Curve", category: "swap", chains: [1, 8453, 42161], params: { pools: "[{ address, coins: symbols }]" }, functions: ["exchange", "approve (pool)"] },
   { id: "aave", logo: "aave-v3", name: "Aave v3", category: "lending", chains: [1, 8453, 42161], params: { tokens: "symbols", borrow: "boolean" }, functions: ["supply", "withdraw", "repay", "borrow (if allowed)", "approve (pool)"] },
@@ -194,18 +194,19 @@ export function compilePermission(p, ctx, source) {
  *  `conditions: { [function]: where }`). Token approvals stay: the functions need them. */
 function customize(leaves, p, chainId, ctx) {
   const name = (l) => l.origin?.name;
+  const support = (l) => l.origin?.support || name(l) === "approve";
   let out = leaves;
   if (Array.isArray(p.functions)) {
-    const kept = leaves.filter((l) => name(l) !== "approve" && p.functions.includes(name(l)));
+    const kept = leaves.filter((l) => !support(l) && p.functions.includes(name(l)));
     if (!kept.length) throw bad(`${p.protocol}: keep at least one function`);
-    out = [...kept, ...leaves.filter((l) => name(l) === "approve")];
+    out = [...kept, ...leaves.filter(support)];
   }
   if (p.conditions && typeof p.conditions === "object") {
     out = out.map((l) => {
       const extra = p.conditions[name(l)];
       if (!extra || !l.origin) return l;
-      const { chainId: c, target, fn, where, maxValue, chargeValue, label } = l.origin;
-      return b.allowCall({ chainId: c, target, fn, where: mergeWhere(where, fields(extra, chainId, ctx)), maxValue, chargeValue, label });
+      const { chainId: c, target, fn, where, maxValue, chargeValue, label, support: s } = l.origin;
+      return b.allowCall({ chainId: c, target, fn, where: mergeWhere(where, fields(extra, chainId, ctx)), maxValue, chargeValue, label, support: s });
     });
   }
   return out;
@@ -236,7 +237,12 @@ function preset(p, q, ctx, chainId, toks, dest, wei) {
   };
   {
     switch (p.protocol) {
-      case "uniswap": return evm.uniswap({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: bought(q.tokensOut) });
+      case "uniswap": {
+        // "ETH" trades as WETH, plus the right to wrap it (sold) or unwrap it (bought).
+        const has = (list) => Array.isArray(list) && list.includes("ETH");
+        const weth = (list) => (Array.isArray(list) ? [...new Set(list.map((s) => (s === "ETH" ? "WETH" : s)))] : list);
+        return evm.uniswap({ chainId, tokensIn: toks(weth(q.tokensIn), "tokensIn"), tokensOut: bought(weth(q.tokensOut)), wrap: has(q.tokensIn), unwrap: has(q.tokensOut) });
+      }
       case "velora": return (evm.velora({ chainId, tokensIn: toks(q.tokensIn, "tokensIn"), tokensOut: bought(q.tokensOut) }));
       case "aave": return (evm.aave({ chainId, tokens: toks(q.tokens, "tokens"), borrow: Boolean(q.borrow) }));
       case "compound": return (evm.compound({ chainId, tokens: toks(q.tokens, "tokens") }));
@@ -281,6 +287,7 @@ export function compileRole(spec, ctx, { now = Date.now() } = {}) {
     selfAddress: BigInt(ctx.self),
     finalAbove: micro(l.finalityAboveUsd, "limits.finalityAboveUsd") ?? 0n,
   };
+  if (policy.maxValue === 0n && permissions.some((x) => x.label === "Wrap ETH")) throw bad("limits.maxValuePerTx: the most ETH sold in one swap (this role may sell ETH)");
   return { permissions, policy };
 }
 
@@ -344,11 +351,12 @@ export function protocolFunctions(p, { chains } = {}) {
   const byAddress = Object.fromEntries(Object.entries(ctx.tokensOf(chainId)).map(([s, t]) => [String(t.address).toLowerCase(), s]));
   const nameOf = (v) => (typeof v === "string" ? byAddress[v.toLowerCase()] ?? null : null);
   const raw = PRESETS_RAW(p, ctx, chainId);
-  const actions = raw.filter((l) => l.origin && l.origin.name !== "approve");
-  const approvals = raw.filter((l) => l.origin?.name === "approve");
+  const support = (l) => l.origin?.support || l.origin?.name === "approve";
+  const actions = raw.filter((l) => l.origin && !support(l));
+  const approvals = raw.filter(support);
   return {
     functions: actions.map((l) => ({ name: l.origin.name, label: l.origin.label ?? l.origin.name, signature: sigOf(l.origin.fn), target: l.origin.target, enforced: describeWhere(l.origin.where, nameOf), parameters: flatInputs(l.origin.inputs), maxValue: String(l.origin.maxValue ?? 0), enabled: !Array.isArray(p.functions) || p.functions.includes(l.origin.name) })),
-    approvals: approvals.map((l) => `${l.origin.label} to ${(l.origin.where?.spender?.values ?? []).map(short).join(", ")}`),
+    approvals: approvals.map((l) => (l.origin.where?.spender ? `${l.origin.label} to ${(l.origin.where.spender.values ?? []).map(short).join(", ")}` : l.origin.label)),
     // The contracts these functions call: the editor lists all their other functions.
     contracts: [...new Set(actions.map((l) => l.origin.target))],
     leaves: leaves.length,

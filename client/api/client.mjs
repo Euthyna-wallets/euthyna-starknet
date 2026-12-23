@@ -47,8 +47,8 @@ export function signStark(privateKey, felt) {
 }
 
 export class EuthynaClient {
-  /** `apiKey` or `token`; `memberKey`: the member's private key (agents); `member`: which
-   *  membership (several roles under one key). */
+  /** `apiKey` or `token`; `memberKey`: the member's private key (agents; enough on its own: it
+   *  signs in by itself); `member`: which membership (several roles under one key). */
   constructor({ baseUrl = "https://api.euthyna.io", apiKey, token, memberKey, member, fetch: f } = {}) {
     Object.assign(this, { baseUrl: baseUrl.replace(/\/$/, ""), apiKey, token, memberKey, memberId: member, fetchFn: f ?? globalThis.fetch.bind(globalThis) });
     this.member = memberApi(this);
@@ -70,10 +70,32 @@ export class EuthynaClient {
     const { message, messageHash } = await c.request("POST", "/v1/auth/challenge", { starkKey: ec.starkCurve.getStarkKey(memberKey) });
     const { token } = await c.request("POST", "/v1/auth/token", { message, signature: signStark(memberKey, messageHash) });
     c.token = token;
+    c.ownToken = true;
     return c;
   }
 
-  async request(method, path, body, { idempotencyKey } = {}) {
+  /** A session from the member's key, renewed when it expires. */
+  async memberSession() {
+    this.signingIn ??= EuthynaClient.signInMember({ baseUrl: this.baseUrl, memberKey: this.memberKey, fetch: this.fetchFn }).then((c) => {
+      this.token = c.token;
+      this.ownToken = true;
+    }).finally(() => { this.signingIn = null; });
+    return this.signingIn;
+  }
+
+  async request(method, path, body, opts = {}) {
+    if (this.memberKey && !this.apiKey && !this.token && !path.startsWith("/v1/auth/")) await this.memberSession();
+    try {
+      return await this.send(method, path, body, opts);
+    } catch (e) {
+      if (e.status !== 401 || !this.ownToken || path.startsWith("/v1/auth/")) throw e;
+      this.token = null;
+      await this.memberSession();
+      return this.send(method, path, body, opts);
+    }
+  }
+
+  async send(method, path, body, { idempotencyKey } = {}) {
     const headers = { "content-type": "application/json" };
     const bearer = this.token ?? this.apiKey;
     if (bearer) headers.authorization = `Bearer ${bearer}`;
@@ -184,7 +206,7 @@ export class EuthynaClient {
 
   payees(vault) {
     const base = `/v1/vaults/${vault}/payees`;
-    return { list: () => this.get(base), create: (b) => this.post(base, b), update: (id, b) => this.patch(`${base}/${id}`, b), delete: (id) => this.del(`${base}/${id}`) };
+    return { list: () => this.get(base), create: (b) => this.post(base, b), update: (id, b) => this.patch(`${base}/${id}`, b), delete: (id) => this.del(`${base}/${id}`), confirm: (id) => this.post(`${base}/${id}/confirm`), reject: (id) => this.post(`${base}/${id}/reject`) };
   }
 
   events(vault, params) {
@@ -218,6 +240,14 @@ function memberApi(c) {
     sign: (id, signingHash) => c.post(`/v1/member/requests/${id}/signature`, signStark(c.memberKey, signingHash)),
     requests: (params) => c.get(`/v1/member/requests${q(params)}`),
     get: (id) => c.get(`/v1/member/requests/${id}`),
+    /** The request's transaction on its chain: { status: pending | success | reverted, transfers }. */
+    receipt: (id) => c.get(`/v1/member/requests/${id}/receipt`),
+    quoteSwap: (swap) => c.post("/v1/member/swaps/quote", swap),
+    /** `{ chain, sell: "USDC", buy: "ETH", amount: "100", slippagePercent? }`, start to finish: price,
+     *  wrap, approval, swap, unwrap, each one a request under the role. Outside the role nothing is
+     *  sent, unless `askOwners` (then the owners approve what is outside).
+     *  `onProgress(state)`: { status, step, steps, quote } after each move. */
+    swap: (swap, opts) => runSwap(api, swap, opts),
     wait: async (id, { timeoutMs = 900_000, everyMs = 4000 } = {}) => {
       const end = Date.now() + timeoutMs;
       for (;;) {
@@ -229,4 +259,64 @@ function memberApi(c) {
     },
   };
   return api;
+}
+
+const OVER = ["executed", "signed", "refused", "rejected", "failed"];
+
+async function runSwap(api, swap, { note, askOwners = false, onProgress = () => {}, everyMs = 4000, timeoutMs = 86_400_000 } = {}) {
+  const quote = await api.quoteSwap(swap);
+  const steps = quote.steps.map(({ kind, label }) => ({ kind, label, status: "waiting" }));
+  const state = { status: "running", step: null, sell: `${quote.sell.amount} ${quote.sell.symbol}`, buy: `about ${quote.buy.amount} ${quote.buy.symbol}`, chain: quote.chainName, quote, steps };
+  const end = (patch) => { Object.assign(state, patch); onProgress(state); return state; };
+  if (!quote.enough) return end({ status: "not_enough", reason: `the wallet holds ${quote.sell.balance} ${quote.sell.symbol}` });
+  // Every step against the role before the first one is sent (no approval for a swap it refuses).
+  const checked = await Promise.all(quote.steps.map((s) => api.check(s.intent)));
+  const refused = checked.map((r, i) => ({ step: steps[i].label, reason: r.reason, failed: (r.checks ?? []).filter((x) => !x.ok) })).filter((_, i) => checked[i].status !== "awaiting_signature");
+  if (refused.length && !askOwners) return end({ status: "outside_rules", refused, reason: `outside the role: ${refused.map((r) => `${r.step} (${r.reason})`).join("; ")}` });
+
+  const until = Date.now() + timeoutMs;
+  const pause = async (what) => { if (Date.now() > until) throw new Error(`${what}: no answer in time`); await sleep(everyMs); };
+  const run = async (i, intent) => {
+    const step = steps[i];
+    for (let attempt = 0; ; attempt++) {
+      let r = await api.send(intent, { note: note ?? `${step.label} (swap ${state.sell} -> ${quote.buy.symbol})` });
+      for (;;) {
+        Object.assign(step, { status: r.status, request: r.id, ...(r.proposalId ? { proposal: r.proposalId } : {}) });
+        end({ step: step.label });
+        if (OVER.includes(r.status)) break;
+        await pause(step.label);
+        r = await api.get(r.id);
+      }
+      // Another transaction of this wallet took its place: again, with the next number.
+      if (r.status === "failed" && /nonce/i.test(r.reason ?? "") && attempt < 3) { await sleep(everyMs); continue; }
+      if (r.status !== "executed") throw new Error(`${step.label}: ${r.status}${r.reason ?? r.broadcastError ? ` (${r.reason ?? r.broadcastError})` : ""}`);
+      let rc = await api.receipt(r.id);
+      while (rc.status === "pending") { await pause(step.label); rc = await api.receipt(r.id); }
+      Object.assign(step, { status: rc.status === "success" ? "done" : rc.status, transactionHash: r.transactionHash, explorer: r.explorer });
+      if (rc.status !== "success") throw new Error(`${step.label}: the transaction ${rc.status} on ${quote.chainName}`);
+      end({});
+      return { r, rc };
+    }
+  };
+  try {
+    let bought = quote.buy.amount;
+    let main = null;
+    let raw = null;
+    for (const [i, s] of quote.steps.entries()) {
+      let intent = s.intent;
+      // Priced again right before it goes (the steps before it took a minute each).
+      if (s.kind === "swap" && i > 0) intent = (await api.quoteSwap({ ...swap, sell: quote.sell.native ? "WETH" : swap.sell })).steps.find((x) => x.kind === "swap").intent;
+      // All that the swap really brought.
+      if (s.kind === "unwrap" && raw) intent = { ...intent, args: [raw] };
+      const { r, rc } = await run(i, intent);
+      if (s.kind === "swap") {
+        const got = rc.transfers.filter((t) => t.direction === "in" && t.token.toLowerCase() === quote.buy.address.toLowerCase()).at(-1);
+        if (got) { bought = got.amount ?? bought; raw = got.amountRaw; }
+      }
+      if (s.kind === "swap" || !main) main = r;
+    }
+    return end({ status: "done", step: null, bought: `${bought} ${quote.buy.symbol}`, transactionHash: main.transactionHash, explorer: main.explorer });
+  } catch (e) {
+    return end({ status: "failed", reason: e.message });
+  }
 }

@@ -11,7 +11,7 @@ export const EVENT_TYPES = [
   "transaction.signed", "transaction.broadcast",
   "request.created", "request.refused", "request.escalated", "request.rejected", "request.executed", "request.failed",
   "role.updated", "member.added", "member.removed", "member.paused",
-  "payee.created", "payee.updated", "payee.deleted",
+  "payee.created", "payee.updated", "payee.deleted", "payee.proposed", "payee.confirmed",
   "vault.created", "owners.changed", "bank.opened", "guardian.verified", "api_key.created", "api_key.revoked",
 ];
 const BACKOFF = [60, 300, 1800, 7200, 43200];

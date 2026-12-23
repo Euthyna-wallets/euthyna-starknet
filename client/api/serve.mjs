@@ -43,7 +43,7 @@ const serial = (fn) => {
 };
 
 const adapters = await makeAdapters(env);
-const prover = { prove: serial((x) => adapters.prover.prove(x)) };
+const prover = { gas: adapters.prover.gas, prove: serial((x) => adapters.prover.prove(x)) };
 const publishLane = serial((f) => f());
 const shieldedChain = { ...adapters.shielded, publish: (c, p) => publishLane(() => adapters.shielded.publish(c, p)), create: (c, b) => publishLane(() => adapters.shielded.create(c, b)) };
 const gateChain = { ...adapters.gate, publish: (c, p) => publishLane(() => adapters.gate.publish(c, p)) };
@@ -61,7 +61,7 @@ const boxKey = env.SERVICE_BOX_SEED ? await boxKeyFromSeed(Uint8Array.from(Buffe
 // NOAH_API_KEY (+ NOAH_API_URL; BANK_VERIFICATION=reliance in the sandbox): bank accounts.
 const bank = env.NOAH_API_KEY ? new VaultBank({ noah: new Noah({ apiUrl: env.NOAH_API_URL ?? "https://api.noah.com/v1", apiKey: env.NOAH_API_KEY }), store, events, returnUrl: env.BANK_RETURN_URL ?? "https://app.euthyna.io/private/settings/bank", verification: env.BANK_VERIFICATION ?? "hosted" }) : null;
 let api;
-const intents = new Intents({ chains, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address?.toLowerCase() === a.toLowerCase()) });
+const intents = new Intents({ chains, payees: (vaultId, id) => api.usablePayee(vaultId, id), payeeAt: (vaultId, a) => api.payeeAt(vaultId, a) });
 api = new VaultApi({
   store, events, intents, chains, shielded, relayer, boxKey, bank, solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
