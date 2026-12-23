@@ -94,6 +94,13 @@ test("a dApp's transaction that only sends the chain's coin is named as a paymen
     assert.equal(p.title, "Send 0.0000001 ETH to Alex · Example");
     assert.equal(p.kind, "payment");
     assert.deepEqual(p.details.app, { name: "Example", url: "https://example.org" });
+    // In what moved: a payment of ETH to Alex, from the dApp.
+    const [line] = (await A.get(`/v1/vaults/${vault.id}/transactions`)).data;
+    assert.equal(line.kind, "payment");
+    assert.equal(line.title, "0.0000001 ETH to Alex");
+    assert.deepEqual([line.amount, line.asset, line.to.name], ["0.0000001", "ETH", "Alex"]);
+    assert.equal(line.app.name, "Example");
+    assert.equal(line.steps[0].label, "0.0000001 ETH");
   } finally {
     t.server.close();
   }
