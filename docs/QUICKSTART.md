@@ -9,7 +9,7 @@ People can work under roles too. Everything is an HTTP API (`docs/API.md`, `/v1/
 
 ## 1. Owners: an account, its rules, an agent (5 minutes)
 
-In the console (`/private`), or with the API:
+In the console (`app.euthyna.io`), or with the API:
 
 ```js
 import { EuthynaClient } from "@euthyna/private-vault/api/client.mjs";
@@ -85,7 +85,7 @@ POST /v1/member/requests/:id/signature { r, s }        (Stark signature of signi
 
 ## 4. People under a role
 
-A person opens `/private/member` and signs in with their wallet. Their member key comes from one
+A person opens `app.euthyna.io/member` and signs in with their wallet. Their member key comes from one
 signature of that wallet. An owner adds them (Members › Add a person) with that key. They then
 send payments, bank transfers or calls within their role; anything else goes to the owners.
 

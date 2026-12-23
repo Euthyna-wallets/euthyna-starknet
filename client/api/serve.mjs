@@ -66,7 +66,7 @@ const starknetWallets = { rpcUrl: env.STARKNET_RPC, chainId: env.STARKNET_CHAIN 
 const auth = new Auth({ store, secret: env.SESSION_SECRET, starknet: starknetWallets });
 const boxKey = env.SERVICE_BOX_SEED ? await boxKeyFromSeed(Uint8Array.from(Buffer.from(env.SERVICE_BOX_SEED, "hex"))) : null;
 // NOAH_API_KEY (+ NOAH_API_URL; BANK_VERIFICATION=reliance in the sandbox): bank accounts.
-const bank = env.NOAH_API_KEY ? new VaultBank({ noah: new Noah({ apiUrl: env.NOAH_API_URL ?? "https://api.noah.com/v1", apiKey: env.NOAH_API_KEY }), store, events, returnUrl: env.BANK_RETURN_URL ?? "https://app.euthyna.io/private/settings/bank", verification: env.BANK_VERIFICATION ?? "hosted" }) : null;
+const bank = env.NOAH_API_KEY ? new VaultBank({ noah: new Noah({ apiUrl: env.NOAH_API_URL ?? "https://api.noah.com/v1", apiKey: env.NOAH_API_KEY }), store, events, returnUrl: env.BANK_RETURN_URL ?? "https://app.euthyna.io/settings/bank", verification: env.BANK_VERIFICATION ?? "hosted" }) : null;
 let api;
 const intents = new Intents({ chains, payees: (vaultId, id) => api.usablePayee(vaultId, id), payeeAt: (vaultId, a) => api.payeeAt(vaultId, a) });
 api = new VaultApi({
