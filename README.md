@@ -113,6 +113,12 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   the three (2.3M steps, 14 s on 8 cores), signatures in parallel, state reads from a fast node
   (swaps `0x2db2c3f6…097c`, `0x240dad69…4c0c`). One by one it took 4 minutes. Prover: sequencer
   `1e9fb7a3c` (StarkWare changed the proof circuit; proofs of the earlier build are refused).
+- **Audited and rebuilt** (2026-12-23): hub v10 `0x044962c4…66ba`, shielded vaults `0x03a514eb…d5a0`,
+  gate `0x01c5e95e…8d5d`, price board `0x0172575a…3730`, NEAR arm `signer-v12.euthyna-sn-377231.testnet`
+  (keys deleted, stores nothing). Everything found by the internal audit (`docs/AUDIT-2026-12.md`) is
+  fixed there. Live: a payment approved as typed data (what the wallet displayed, rebuilt by the
+  proof), proved in 24 s (`0x6408f79e…d183`, Base `0x206d6f25…b2da`); an agent's payment in ETH under
+  a role whose prices were found by the service (`0x52cd71d7…fa7d`, Base `0xc029b240…d3db`).
 - **Owners of every kind** (2026-12-20): hub v9 `0x00c4bfea…2542`, shielded vaults `0x018f19ab…849f`,
   gate `0x01a0198a…14dc`, NEAR arm `signer-v11.euthyna-sn-377231.testnet` (keys deleted). A native
   Solana approval (ed25519 in the proof, 1.45M steps) proved in 31 s.
