@@ -164,9 +164,9 @@ if (admin) {
   server.tool(
     "euthyna_member_add",
     `Give a role to an agent or a person. For a new agent, its key is made on this machine and saved to a file with its MCP configuration: the key itself is never shown. ${approve}`,
-    { role: z.string().describe("rol_…"), name: z.string(), kind: z.enum(["agent", "person"]).optional(), publicKey: z.string().optional().describe("the member's own public key, if it already has one (a person gets it at app.euthyna.io/private/member)") },
+    { role: z.string().describe("rol_…"), name: z.string(), kind: z.enum(["agent", "person"]).optional(), publicKey: z.string().optional().describe("the member's own public key, if it already has one (a person gets it at app.euthyna.io/member)") },
     on(async (v, { role, name, kind = "agent", publicKey }) => {
-      if (kind === "person" && !publicKey) throw new Error("a person gives their public key (app.euthyna.io/private/member)");
+      if (kind === "person" && !publicKey) throw new Error("a person gives their public key (app.euthyna.io/member)");
       const key = publicKey ? null : generateMemberKey();
       const r = await admin.members(v).add(role, { name, kind, publicKey: publicKey ?? key.publicKey });
       let saved = null;

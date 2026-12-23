@@ -40,7 +40,7 @@ export class Noah {
 
 export class VaultBank {
   /** `noah`: Noah | null; `verification`: "hosted" | "reliance" (sandbox only: fictitious holder). */
-  constructor({ noah, store, events, returnUrl = "https://app.euthyna.io/private/settings/bank", verification = "hosted", erc20Balance }) {
+  constructor({ noah, store, events, returnUrl = "https://app.euthyna.io/settings/bank", verification = "hosted", erc20Balance }) {
     if (verification === "reliance" && noah && !noah.sandbox) throw new Error("reliance verification: sandbox only");
     Object.assign(this, { noah, store, events, returnUrl, verification, erc20Balance });
   }
