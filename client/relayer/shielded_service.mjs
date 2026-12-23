@@ -148,6 +148,7 @@ export class ShieldedService {
       this.persist();
       return;
     }
+    p.stages = { approved: new Date().toISOString() };
     if (!this.background) return this.execute(p.id);
     p.status = "queued";
     this.persist();
@@ -187,6 +188,8 @@ export class ShieldedService {
       return p;
     }
     p.status = "proving";
+    const stage = (name) => { (p.stages ??= {})[name] = new Date().toISOString(); };
+    stage("proving");
     try {
       const block = await this.starknet.provingBlock();
       this.log(`proposal ${id}: proving against block ${block}`);
@@ -204,6 +207,7 @@ export class ShieldedService {
       const proved = this.prover.gas ? await this.prover.gas.prove(`shielded:${Object.keys(p.action)[0]}`, (l2) => this.prover.prove({ block, virtualTx: virtualTx(l2) })) : await this.prover.prove({ block, virtualTx: virtualTx(1_000_000_000n) });
       const entries = sh.decodeBatchMessage(proved.messages[0].payload);
       if (entries[0].newCommitment !== sh.stateCommitment(next)) throw new Error("next state mismatch");
+      stage("publishing");
       const published = await this.starknet.publish(sh.publishBatchCalldata(entries, [blob]), proved);
       Object.assign(p, { status: "published", transactionHash: published.transactionHash, blockNumber: published.blockNumber, next: sh.stateCommitment(next) });
       this.log(`proposal ${id} published ${published.transactionHash}`);
@@ -239,6 +243,7 @@ export class ShieldedService {
       const done = p.requestKey && !p.result && this.relayer?.done.get(p.requestKey);
       if (done) {
         p.result = done;
+        (p.stages ??= {}).signed = new Date().toISOString();
         changed = true;
       }
     }

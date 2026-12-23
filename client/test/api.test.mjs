@@ -250,6 +250,10 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     const asked = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" });
     assert.equal(asked.status, "awaiting_approval");
     const escalated = await A.proposals(vault.id).get(asked.proposalId);
+    assert.equal(escalated.progress.step, "approvals");
+    const proved_ = (await A.proposals(vault.id).get(added.proposal.id)).progress;
+    assert.equal(proved_.step, "done");
+    assert.ok(proved_.took.proof !== null && proved_.took.publish !== null && proved_.took.sign === null);
     const said = await A.proposals(vault.id).explain(asked.proposalId);
     assert.deepEqual([said.type, said.headline], ["token_transfer", "Sends 5 USDC to 0xdEad…0000"]);
     assert.equal(said.why.asker, "Treasury agent");
