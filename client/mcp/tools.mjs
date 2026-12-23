@@ -36,13 +36,64 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
   };
   const pick = (a) => Object.fromEntries(Object.entries(a).filter(([k, v]) => v !== undefined && k in intent));
   const added = { member: false, admin: false };
+  /** Forgets the roles found (a new one was approved): they are asked again. */
+  let forget = () => {};
 
-  /** Tools of an agent under a role (`me`: EuthynaClient with its member key). */
+  /** Tools of an agent under its roles. `me`: an EuthynaClient with its member key (every role the
+   *  key holds is found: GET /v1/member/roles), or [{ id, client }]: its memberships. Without a
+   *  `role` argument, a request goes under the role whose rules allow it. */
   function addMember(me) {
     if (added.member) return;
     added.member = true;
-    server.tool("euthyna_role", "What I may do: my role's permissions, limits, budget left and the wallet I act on", {}, safe(() => me.member.me()));
-    server.tool("euthyna_balances", "Balances of the wallet I act on (every served chain, or one)", { chain: z.number().int().optional() }, safe(({ chain }) => me.member.balances(chain)));
+    let known = null;
+    forget = () => { known = null; };
+    const roles = async (fresh = false) => {
+      if (known && !fresh) return known;
+      if (Array.isArray(me)) known = await Promise.all(me.map(async (x) => ({ id: x.id, client: x.client, about: await x.client.member.me() })));
+      else if (me.memberId) known = [{ id: me.memberId, client: me, about: await me.member.me() }];
+      else known = (await me.member.roles()).data.map((about) => ({ id: about.member.id, client: me.as(about.member.id), about }));
+      return known;
+    };
+    const nameOf = (r) => r.about.role?.name ?? r.id;
+    const roleArg = { role: z.string().optional().describe("which of my roles (its name or mem_… id); without it, the role whose rules allow this is used") };
+    /** The role to act under: the one named, the only one, or the first whose rules allow `test`. */
+    const choose = async (role, test) => {
+      const list = (await roles()).filter((r) => r.about.member?.status === "active");
+      if (!list.length) throw new Error("no active role yet: the owners have not approved one (or it is paused)");
+      if (role) {
+        const want = String(role).toLowerCase();
+        const r = list.find((x) => x.id === role || nameOf(x).toLowerCase() === want);
+        if (!r) throw new Error(`no role "${role}": mine are ${list.map((x) => `${nameOf(x)} (${x.id})`).join(", ")}`);
+        return r;
+      }
+      if (list.length === 1 || !test) return list[0];
+      const tried = [];
+      for (const r of list) {
+        const out = await test(r).catch((e) => ({ allowed: false, error: e.message }));
+        if (out.allowed) return r;
+        tried.push(`${nameOf(r)}: ${out.error ?? out.reason ?? "outside its rules"}`);
+      }
+      throw new Error(`none of my roles allows this (${tried.join("; ")}). Name one with role=… and askOwners to ask the owners.`);
+    };
+    const allows = (intentArgs) => async (r) => {
+      const d = await r.client.member.check(intentArgs);
+      return { allowed: d.status === "awaiting_signature", reason: d.reason };
+    };
+    const swapAllows = (swap) => async (r) => {
+      const q = await r.client.member.quoteSwap(swap);
+      const b = await r.client.post("/v1/member/batches", { intents: q.steps.map((s) => s.intent), dryRun: true });
+      return { allowed: b.status !== "refused", reason: b.reason };
+    };
+
+    server.tool("euthyna_role", "What I may do: each of my roles, its permissions, limits, budget left and the wallet it acts on", { fresh: z.boolean().optional().describe("ask again (a role was just added or changed)") }, safe(async ({ fresh }) => {
+      const list = await roles(Boolean(fresh));
+      return list.length === 1 ? list[0].about : { roles: list.map((r) => ({ id: r.id, ...r.about })) };
+    }));
+    server.tool("euthyna_balances", "Balances of the wallet(s) I act on (every served chain, or one)", { chain: z.number().int().optional(), ...roleArg }, safe(async ({ chain, role }) => {
+      const list = role ? [await choose(role)] : await roles();
+      const out = await Promise.all(list.map(async (r) => ({ role: nameOf(r), id: r.id, balances: await r.client.member.balances(chain) })));
+      return out.length === 1 ? out[0].balances : out;
+    }));
 
     // Swaps take one to four transactions, about a minute each: they run here, the agent follows.
     const swaps = new Map();
@@ -55,11 +106,11 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
       if (!job) throw new Error("unknown swap (this server restarted?): see euthyna_requests");
       await Promise.race([job.done, new Promise((r) => setTimeout(r, ms))]);
       if (job.error) throw job.error;
-      return job.state ? brief(id) : { swap: id, status: "running", next: "call euthyna_swap_status with this id" };
+      return job.state ? { ...brief(id), role: job.role } : { swap: id, status: "running", role: job.role, next: "call euthyna_swap_status with this id" };
     };
     server.tool(
       "euthyna_swap",
-      'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: finds the price (Uniswap v3), then does the approval, the swap, and wraps or unwraps ETH. It must fit my role. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
+      'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: finds the price (Uniswap v3), then does the approval, the swap, and wraps or unwraps ETH. It must fit one of my roles. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
       {
         chain: z.number().int().describe("EVM chain id, e.g. 8453 (Base)"),
         sell: z.string().describe("token sold: ETH, USDC, or an address"),
@@ -69,31 +120,54 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
         quoteOnly: z.boolean().optional().describe("only the price and the steps, nothing sent"),
         askOwners: z.boolean().optional().describe("if it is outside my role, ask the owners to approve it instead of stopping"),
         note: z.string().optional(),
+        ...roleArg,
       },
-      safe(async ({ quoteOnly, askOwners, note, ...swap }) => {
-        if (quoteOnly) return me.member.quoteSwap(defined(swap));
+      safe(async ({ quoteOnly, askOwners, note, role, ...swap }) => {
+        const r = await choose(role, quoteOnly || askOwners ? null : swapAllows(defined(swap)));
+        if (quoteOnly) return r.client.member.quoteSwap(defined(swap));
         const id = `swap_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-        const job = { state: null, error: null };
+        const job = { state: null, error: null, role: nameOf(r) };
         swaps.set(id, job);
-        job.done = me.member.swap(defined(swap), { note, askOwners, onProgress: (s) => { job.state = s; } }).catch((e) => { job.error = e; });
+        job.done = r.client.member.swap(defined(swap), { note, askOwners, onProgress: (s) => { job.state = s; } }).catch((e) => { job.error = e; });
         return follow(id);
       }),
     );
     server.tool("euthyna_swap_status", "Where a swap is (waits up to 45 s for it to finish): the step running, then what was bought", { id: z.string().describe("swap_…") }, safe(({ id }) => follow(id)));
 
-    server.tool("euthyna_check", "Check a transaction against my role without sending it: every check the proof makes", intent, safe((a) => me.member.check(pick(a))));
+    server.tool("euthyna_check", "Check a transaction against my roles without sending it: every check the proof makes (under the role named, or each of mine)", { ...intent, ...roleArg }, safe(async ({ role, ...a }) => {
+      if (role) return (await choose(role)).client.member.check(pick(a));
+      const list = await roles();
+      const out = await Promise.all(list.map(async (r) => ({ role: nameOf(r), id: r.id, ...(await r.client.member.check(pick(a)).catch((e) => ({ error: e.message }))) })));
+      return out.length === 1 ? out[0] : out;
+    }));
     server.tool(
       "euthyna_send",
-      "Send a payment or a contract call under my role: checked, signed with my key, proved, signed on its chain and broadcast. Outside my rules it goes to the owners for approval (status awaiting_approval), or is refused if my role says so. For a swap, use euthyna_swap.",
-      { ...intent, note: z.string().optional(), wait: z.boolean().optional().describe("wait up to 45 s for the result (a proof takes about a minute: then poll euthyna_request)") },
-      safe(async (a) => {
-        const r = await me.member.send(pick(a), { note: a.note });
-        if (!a.wait || ["refused", "rejected", "failed", "awaiting_approval"].includes(r.status)) return r;
-        return me.member.wait(r.id, { timeoutMs: 45_000 }).catch(async () => ({ ...(await me.member.get(r.id)), hint: "still running: call euthyna_request with this id" }));
+      "Send a payment or a contract call under one of my roles: checked, signed with my key, proved, signed on its chain and broadcast. Without role=…, the role whose rules allow it is used. Outside my rules it goes to the owners for approval (status awaiting_approval), or is refused if my role says so. For a swap, use euthyna_swap.",
+      { ...intent, note: z.string().optional(), wait: z.boolean().optional().describe("wait up to 45 s for the result (a proof takes about a minute: then poll euthyna_request)"), ...roleArg },
+      safe(async ({ role, ...a }) => {
+        // Outside every role, the first one (or the one named) asks the owners.
+        const r = await choose(role, allows(pick(a))).catch(async (e) => {
+          if (role) throw e;
+          return (await roles())[0];
+        });
+        const sent = await r.client.member.send(pick(a), { note: a.note });
+        const out = { role: nameOf(r), ...sent };
+        if (!a.wait || ["refused", "rejected", "failed", "awaiting_approval"].includes(sent.status)) return out;
+        return r.client.member.wait(sent.id, { timeoutMs: 45_000 }).then((x) => ({ role: nameOf(r), ...x })).catch(async () => ({ role: nameOf(r), ...(await r.client.member.get(sent.id)), hint: "still running: call euthyna_request with this id" }));
       }),
     );
-    server.tool("euthyna_request", "Status of one of my requests (executed: has the transaction hash)", { id: z.string() }, safe(({ id }) => me.member.get(id)));
-    server.tool("euthyna_requests", "My recent requests", { limit: z.number().int().optional() }, safe(({ limit }) => me.member.requests({ limit })));
+    server.tool("euthyna_request", "Status of one of my requests (executed: has the transaction hash)", { id: z.string() }, safe(async ({ id }) => {
+      for (const r of await roles()) {
+        const found = await r.client.member.get(id).catch(() => null);
+        if (found) return { role: nameOf(r), ...found };
+      }
+      throw new Error(`no request ${id} under my roles`);
+    }));
+    server.tool("euthyna_requests", "My recent requests (every role, or one)", { limit: z.number().int().optional(), ...roleArg }, safe(async ({ limit, role }) => {
+      const list = role ? [await choose(role)] : await roles();
+      const all = (await Promise.all(list.map(async (r) => ((await r.client.member.requests({ limit })).data ?? []).map((x) => ({ role: nameOf(r), ...x }))))).flat();
+      return { data: all.sort((x, y) => String(y.createdAt).localeCompare(String(x.createdAt))).slice(0, limit ?? 50) };
+    }));
   }
 
   /** Tools of an admin agent (`admin`: EuthynaClient with its API key; `vaultId`: the account). */
@@ -195,5 +269,5 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
     }, on(async (v, a) => proposal(await admin.owners(v).change(defined(a)))));
   }
 
-  return { server, addMember, addAdmin, added, safe, out, z };
+  return { server, addMember, addAdmin, added, safe, out, z, forgetRoles: () => forget() };
 }

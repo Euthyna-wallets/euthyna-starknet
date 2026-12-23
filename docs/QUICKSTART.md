@@ -14,8 +14,8 @@ People can work under roles too. Everything is an HTTP API (`docs/API.md`, `/v1/
 2. Give the agent the command shown:
 
    ```sh
-   npx -y https://api.euthyna.io/v1/agent/euthyna-agent-1.0.0.tgz connect ABCD-EFGH
-   claude mcp add euthyna -- npx -y https://api.euthyna.io/v1/agent/euthyna-agent-1.0.0.tgz mcp
+   npx -y https://api.euthyna.io/v1/agent/euthyna-agent-1.1.0.tgz connect ABCD-EFGH
+   claude mcp add euthyna -- npx -y https://api.euthyna.io/v1/agent/euthyna-agent-1.1.0.tgz mcp
    ```
 
    The agent makes its own key on its machine; it never leaves it. An agent that already has the MCP

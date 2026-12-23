@@ -897,7 +897,9 @@ export class VaultApi {
     } catch {
       throw bad("publicKey: the member's Stark public key (0x…)");
     }
-    if (this.members(doc.id).some((m) => m.status !== "removed" && BigInt(m.publicKey) === pub)) throw conflict("this key is already a member");
+    // One key can hold several roles (its requests name the role's leaf: one role's signature is
+    // worth nothing for another); the same role twice, no.
+    if (this.members(doc.id, { role: role.id }).some((m) => m.status !== "removed" && BigInt(m.publicKey) === pub)) throw conflict("this key already has this role");
     const spec = await this.priced(doc, role, role.live ?? role.draft);
     const leaf = this.leafFor(doc, role, spec, pub, null);
     const member = { id: newId("mem"), vaultId: doc.id, roleId: role.id, name: body.name, kind: body.kind ?? "agent", publicKey: pub, status: "pending", leaf: null, createdBy: by, createdAt: new Date(this.now()).toISOString() };

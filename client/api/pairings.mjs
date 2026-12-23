@@ -98,6 +98,8 @@ export class Pairings {
       let prop = this.api.shielded.proposals.get(String(p.proposalId));
       while (prop?.replacedBy) prop = this.api.shielded.proposals.get(String(prop.replacedBy));
       const m = p.memberId ? this.store.get("members", p.memberId) : null;
+      // The account moved on meanwhile: the owners approve the proposal that replaced it.
+      if (prop && prop.id !== p.proposalId) this.store.update("pairings", p.id, { proposalId: prop.id });
       if (m?.status === "active") patch = { status: "active", activeAt: this.iso() };
       else if (!prop || prop.status === "cancelled" || (prop.status === "stale" && !prop.replacedBy) || prop.status === "failed") {
         patch = { status: "refused" };
