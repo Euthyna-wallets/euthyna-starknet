@@ -126,12 +126,14 @@ export class Relayer {
   /** Role requests (gate `publish`): the role registers what it wants signed, the watcher
    *  fulfills it when the hub emits the matching `SignRequested`. `path` is the role's wallet on
    *  the transaction's chain (`walletPath`). */
-  expect({ path, domain = 0n, foreign }) {
+  /** `after`: the key of the request whose transaction must be broadcast before this one (the next
+   *  nonce of the same wallet): they are signed together, sent in order. */
+  expect({ path, domain = 0n, foreign, after }) {
     if (this.requireUniform && BigInt(domain) === 0n && !isUniform(foreign.evmTx)) throw new Error("transaction parameters are not uniform (privacy.mjs uniformEvmTx)");
     const payloadHash = BigInt(domain) === 0n ? evmTxHash(foreign.evmTx) : v.requestPayloadHash(1, foreign.solanaMessage);
     const request = { path: BigInt(path), domain: BigInt(domain), payloadHash };
     const key = requestKey(request);
-    this.pending.set(key, { ...request, foreign });
+    this.pending.set(key, { ...request, foreign, ...(after ? { after } : {}) });
     return { key, payloadHash };
   }
 
@@ -168,8 +170,22 @@ export class Relayer {
     return { key };
   }
 
-  /** One polling round over `SignRequested` events of the hub. */
-  async poll() {
+  /** One polling round over `SignRequested` events of the hub: every request found is signed at
+   *  once, in parallel. `background`: do not wait for the signatures (the service polls on). */
+  async poll({ background = false } = {}) {
+    const jobs = [];
+    const start = (...args) => {
+      const [key] = args;
+      this.signing ??= new Set();
+      if (this.signing.has(key)) return;
+      this.signing.add(key);
+      jobs.push(this.tryFulfill(...args).finally(() => this.signing.delete(key)));
+    };
+    await this.pollOnce(start);
+    if (!background) await Promise.all(jobs);
+  }
+
+  async pollOnce(start) {
     const { events, lastBlock } = await this.starknet.events({ address: this.hub, keys: [[hex(SIGN_REQUESTED), hex(SIGN_REQUESTED_FINAL)]], fromBlock: this.cursor });
     for (const event of events) {
       const key = requestKey(parseSignRequested(event));
@@ -181,14 +197,14 @@ export class Relayer {
         this.awaitingL1.set(key, event.transaction_hash);
         continue;
       }
-      await this.tryFulfill(key, pending, event.transaction_hash);
+      start(key, pending, event.transaction_hash);
     }
     for (const [key, txHash] of this.awaitingL1) {
       const status = await this.starknet.finality?.(txHash);
       if (status !== "ACCEPTED_ON_L1") continue;
       this.awaitingL1.delete(key);
       const pending = this.pending.get(key);
-      if (pending) await this.tryFulfill(key, pending, txHash);
+      if (pending) start(key, pending, txHash);
     }
     // Failed ones (NEAR out of gas money, an RPC down…) are tried again, less and less often.
     for (const [key, f] of this.retrying ?? []) {
@@ -198,9 +214,16 @@ export class Relayer {
         this.retrying.delete(key);
         continue;
       }
-      await this.tryFulfill(key, pending, f.txHash, f.tries);
+      start(key, pending, f.txHash, f.tries);
     }
     if (lastBlock !== undefined) this.cursor = lastBlock + 1;
+  }
+
+  /** Waits until the transaction before was broadcast (at most `ms`: past that, this one goes and
+   *  the chain holds it until its turn). */
+  async sentBefore(key, ms = 120_000) {
+    const until = Date.now() + ms;
+    while (!this.done.has(key) && this.pending.has(key) && Date.now() < until) await this.sleep(250);
   }
 
   async tryFulfill(key, pending, txHash, tries = 0) {
@@ -266,6 +289,7 @@ export class Relayer {
       const raw = serializeTransaction({ type: "eip1559", accessList: [], ...tx }, signature);
       const delay = this.broadcastDelayMs();
       if (delay > 0) await this.sleep(delay);
+      if (request.after) await this.sentBefore(request.after);
       // Broadcast failures (unfunded wallet, nonce...) do not lose the signature: it is returned.
       const broadcast = await this.evm.broadcast(tx.chainId, raw).catch((e) => ({ error: String(e.details ?? e.shortMessage ?? e.message).slice(0, 200) }));
       result = { chain: `eip155:${tx.chainId}`, wallet, signedTransaction: raw, broadcast };

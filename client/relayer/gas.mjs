@@ -1,5 +1,5 @@
-// Gas, nothing fixed: amounts come from the node's estimate when it gives one, otherwise from what
-// the same call used last time (its receipt), and double when a transaction runs out; prices follow
+// Gas, nothing fixed: amounts come from what the same call used last time (its receipt), the first
+// time from the node's estimate, and double when a transaction runs out; prices follow
 // the latest block. The first guess for a call never seen is only a starting point.
 
 /** What went wrong, without the transaction an RPC error repeats (its fields name every gas bound). */
@@ -28,6 +28,9 @@ export function gasPlanner({ fetchBlock, estimate = null, log = () => {} }) {
     };
   }
   async function amounts(key, calls, extra) {
+    // A call already seen needs about the same again: no estimate to wait for.
+    const last = used.get(key);
+    if (last) return { l2: up(last.l2, 50), l1Data: up(last.l1Data || 1, 50), from: "last use" };
     if (estimate) {
       try {
         const e = await estimate(calls, extra);
@@ -36,8 +39,6 @@ export function gasPlanner({ fetchBlock, estimate = null, log = () => {} }) {
         log(`gas estimate for ${key}: ${reasonOf(err).slice(0, 300)}`);
       }
     }
-    const last = used.get(key);
-    if (last) return { l2: up(last.l2, 50), l1Data: up(last.l1Data || 1, 50), from: "last use" };
     return { l2: 100_000_000n, l1Data: 10_000n, from: "first guess" };
   }
   /** Sends with `submit(resourceBounds)`, which returns { transactionHash, receipt }. */

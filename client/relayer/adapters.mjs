@@ -28,7 +28,7 @@ export async function makeAdapters(env) {
   /** Executes and waits; a revert is an error (so running out of gas is retried with more). */
   const execute = (key, calls, extra = {}) => gas.send(key, calls, extra, async (resourceBounds) => {
     const { transaction_hash } = await account.execute(calls, { ...extra, resourceBounds });
-    const receipt = await provider.waitForTransaction(transaction_hash);
+    const receipt = await provider.waitForTransaction(transaction_hash, { retryInterval: 700 });
     if (receipt.execution_status && receipt.execution_status !== "SUCCEEDED") throw new Error(`reverted: ${receipt.revert_reason ?? transaction_hash}`);
     return { transactionHash: transaction_hash, receipt };
   });
@@ -86,7 +86,7 @@ export async function makeAdapters(env) {
     for (;;) {
       const r = await provider.getTransactionReceipt(hash);
       if (r.block_number !== undefined) return r;
-      await new Promise((res) => setTimeout(res, 2000));
+      await new Promise((res) => setTimeout(res, 500));
     }
   };
   const shielded = env.SHIELDED_VAULTS && {
@@ -96,7 +96,7 @@ export async function makeAdapters(env) {
       for (;;) {
         const block = (await provider.getBlockNumber()) - 5;
         if (block >= lastBlock) return block;
-        await new Promise((r) => setTimeout(r, 5000));
+        await new Promise((r) => setTimeout(r, 1000));
       }
     },
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
@@ -145,7 +145,7 @@ export async function makeAdapters(env) {
     provingBlock: () => shielded.provingBlock(),
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
     async publish(calldata, { proof, proofFacts }) {
-      const { transactionHash, receipt } = await execute("gate:publish_batch", { contractAddress: GATE, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts });
+      const { transactionHash, receipt } = await execute(`gate:publish_batch:${calldata[0]}`, { contractAddress: GATE, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts });
       lastBlock = (await minedIn(transactionHash)).block_number;
       return { transactionHash, receipt };
     },

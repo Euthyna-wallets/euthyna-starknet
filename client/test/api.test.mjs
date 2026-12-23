@@ -94,6 +94,19 @@ async function setup({ evm = {} } = {}) {
       submitted.push(q);
       return { provedAt: BigInt(NOW), transactionHash: `0xgate${submitted.length}` };
     },
+    /** One proof: every request passes, each on the note the one before leaves, or none does. */
+    async submitMany(build) {
+      build(BigInt(NOW) - 30n);
+      const list = build(BigInt(NOW));
+      gate.proofs.push(list.length);
+      if (list.length > gate.fits) throw Object.assign(new Error("prover: the small prover panicked"), { fromProver: true });
+      for (const [k, q] of list.entries()) if (k) assert.ok(BigInt(q.note.spent) >= BigInt(list[k - 1].note.spent) && q.note.salt === list[k - 1].newSalt);
+      let last;
+      for (const q of list) last = await gate.submit(q);
+      return last;
+    },
+    proofs: [],
+    fits: 20,
   };
   const chains = chainsFrom({ EVM_RPC_84532: "http://base-sepolia" });
   const chainNonce = { value: 3 };
@@ -136,7 +149,7 @@ async function setup({ evm = {} } = {}) {
   const guardians = new EmailGuardians({ store, events, api, fetchModulus: async () => testModulus() });
   const server = http.createServer(createApp({ api, auth, events, guardians, inboundSecret: "inbound-secret" })).listen(0);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls, chainNonce };
+  return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls, chainNonce, gate };
 }
 
 const owners = () => [privateKeyToAccount(generatePrivateKey()), privateKeyToAccount(generatePrivateKey())];
@@ -571,7 +584,7 @@ function fakeChain(state) {
 test("an agent swaps in one call; an admin agent runs the account through MCP and never past the owners", async () => {
   const state = { ETH: 10n ** 18n, WETH: 0n, USDC: 500_000_000n, allowance: {}, nonce: 0 };
   const chain = fakeChain(state);
-  const { baseUrl, server, api, relayer, store } = await setup({ evm: chain.evm });
+  const { baseUrl, server, api, relayer, store, gate } = await setup({ evm: chain.evm });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "euthyna-agents-"));
   // The relayer's part: what is published gets signed, broadcast and mined.
   const loop = setInterval(async () => {
@@ -632,12 +645,14 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     assert.deepEqual(quote.steps.map((s) => s.kind), ["approve", "swap", "unwrap"]);
     assert.equal(quote.poolFeePercent, 0.05);
     assert.equal(quote.buy.amount, "0.05");
-    assert.equal(quote.buy.minimum, "0.0495");
+    assert.equal(quote.buy.minimum, "0.04975");
     const agent = new EuthynaClient({ baseUrl, memberKey: config.EUTHYNA_MEMBER_KEY });
     const done = await agent.member.swap({ chain: 84532, sell: "USDC", buy: "ETH", amount: "100" }, { everyMs: 15 });
     assert.equal(done.status, "done", done.reason);
     assert.equal(done.bought, "0.049999999999999999 ETH");
-    assert.deepEqual([state.USDC, state.WETH, state.ETH], [400_000_000n, 0n, 10n ** 18n + 49_999_999_999_999_999n]);
+    assert.deepEqual(gate.proofs, [3]); // approve, swap and unwrap in one proof
+    assert.equal(done.asWeth, "0.000249999999999999"); // above the guaranteed minimum
+    assert.deepEqual([state.USDC, state.WETH, state.ETH], [400_000_000n, 249_999_999_999_999n, 10n ** 18n + 49_750_000_000_000_000n]);
     assert.deepEqual(done.steps.map((s) => s.status), ["done", "done", "done"]);
     // Again: no approval left to give. ETH sold: wrapped first.
     assert.deepEqual((await agent.member.quoteSwap({ chain: 84532, sell: "USDC", buy: "WETH", amount: "1" })).steps.map((s) => s.kind), ["swap"]);
@@ -645,9 +660,17 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     assert.equal(back.status, "done", back.reason);
     assert.deepEqual(back.steps.map((s) => s.kind), ["wrap", "approve", "swap"]);
     assert.equal(back.bought, "99.999999 USDC");
-    assert.equal(state.WETH, 0n);
+    // The WETH left before is unwrapped with the next ETH bought; a proof too small for the three
+    // steps is cut in two, and the size is remembered.
+    gate.fits = 2;
+    gate.proofs.length = 0;
+    state.allowance = {};
+    const small = await agent.member.swap({ chain: 84532, sell: "USDC", buy: "ETH", amount: "25" }, { everyMs: 15 });
+    assert.equal(small.status, "done", small.reason);
+    assert.deepEqual(gate.proofs, [3, 2, 1]);
+    assert.equal(state.WETH, 62_499_999_999_999n); // only this swap's own surplus
 
-    // Outside its budget ($100 + $125 of $250 used): nothing is sent, not even an approval.
+    // Outside its budget ($100 + $125 + $25 of $250 used): nothing is sent, not even an approval.
     const before = store.list("requests").length;
     const over = await user.call("euthyna_swap", { chain: 84532, sell: "USDC", buy: "ETH", amount: "200" });
     assert.equal(over.status, "outside_rules");

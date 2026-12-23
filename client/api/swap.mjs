@@ -4,7 +4,8 @@
 //   wrap     ETH -> WETH, when ETH is sold
 //   approve  the router, once per token
 //   swap     exactInputSingle, back to the same wallet
-//   unwrap   WETH -> ETH, when ETH is bought (the amount really received)
+//   unwrap   WETH -> ETH, when ETH is bought: the guaranteed minimum (all steps are proved at once,
+//            before the swap runs); what came above it stays as WETH and joins the next one
 import { erc20Abi, formatUnits, maxUint256, parseAbi, parseEventLogs, parseUnits } from "viem";
 import { UNISWAP } from "../protocols/evm.mjs";
 import { ApiError, bad } from "./http.mjs";
@@ -29,34 +30,38 @@ export async function quoteSwap(intents, from, body = {}) {
   if (!/^\d+(\.\d+)?$/.test(String(body.amount ?? ""))) throw bad('amount: what is sold, a decimal string, e.g. "100"');
   const amountIn = parseUnits(String(body.amount), sell.decimals);
   if (amountIn <= 0n) throw bad("amount must be positive");
-  const slippage = Number(body.slippagePercent ?? 1);
+  const slippage = Number(body.slippagePercent ?? 0.5);
   if (!(slippage >= 0 && slippage < 100)) throw bad("slippagePercent: 0 to 100");
 
   const c = intents.client(chain);
   const read = (address, abi, functionName, args) => c.readContract({ address, abi, functionName, args });
-  const call = (to, fn, args, value) => ({ type: "call", chain: chain.id, to, function: fn, args, ...(value ? { value } : {}) });
-  const wrap = { kind: "wrap", label: `Wrap ${body.amount} ETH`, intent: call(uni.weth, "deposit()", [], String(body.amount)) };
-  const unwrap = (raw) => ({ kind: "unwrap", label: "Unwrap to ETH", intent: call(uni.weth, "withdraw(uint256 wad)", [raw.toString()]) });
+  // Gas is given: a step cannot be estimated before the ones it needs have run.
+  const call = (to, fn, args, gas, value) => ({ type: "call", chain: chain.id, to, function: fn, args, gas: String(gas), ...(value ? { value } : {}) });
+  const wrap = { kind: "wrap", label: `Wrap ${body.amount} ETH`, intent: call(uni.weth, "deposit()", [], 80_000, String(body.amount)) };
+  const unwrap = (raw) => ({ kind: "unwrap", label: "Unwrap to ETH", intent: call(uni.weth, "withdraw(uint256 wad)", [raw.toString()], 80_000) });
   const same = sell.address.toLowerCase() === buy.address.toLowerCase(); // ETH <-> WETH: no pool
-  const [balance, allowance, quotes] = await Promise.all([
+  const [balance, allowance, held, quotes] = await Promise.all([
     sell.native ? c.getBalance({ address: from }) : read(sell.address, erc20Abi, "balanceOf", [from]),
     same ? 0n : read(sell.address, erc20Abi, "allowance", [from, uni.router]),
-    same ? [] : Promise.all(FEES.map((fee) => read(uni.quoter, QUOTER, "quoteExactInputSingle", [{ tokenIn: sell.address, tokenOut: buy.address, amountIn, fee, sqrtPriceLimitX96: 0n }]).then((r) => ({ fee, out: BigInt(Array.isArray(r) ? r[0] : r) })).catch(() => null))),
+    !same && buy.native ? read(uni.weth, erc20Abi, "balanceOf", [from]).catch(() => 0n) : 0n,
+    same ? [] : Promise.all(FEES.map((fee) => read(uni.quoter, QUOTER, "quoteExactInputSingle", [{ tokenIn: sell.address, tokenOut: buy.address, amountIn, fee, sqrtPriceLimitX96: 0n }]).then((r) => ({ fee, out: BigInt(Array.isArray(r) ? r[0] : r), gas: BigInt((Array.isArray(r) && r[3]) || 150_000) })).catch(() => null))),
   ]);
   const best = same ? { fee: 0, out: amountIn } : quotes.filter((q) => q && q.out > 0n).sort((a, b) => (b.out > a.out ? 1 : -1))[0];
   if (!best) throw new ApiError(422, "no_pool", `no Uniswap v3 pool gives a price for ${sell.symbol} -> ${buy.symbol} on ${chain.name}`);
   const minimum = same ? amountIn : (best.out * BigInt(Math.round((100 - slippage) * 10_000))) / 1_000_000n;
 
+  // WETH left by earlier swaps (under 2% of this one): unwrapped along.
+  const dust = BigInt(held) > 0n && BigInt(held) * 50n <= best.out ? BigInt(held) : 0n;
   const steps = [];
   if (sell.native) steps.push(wrap);
   if (!same) {
-    if (BigInt(allowance) < amountIn) steps.push({ kind: "approve", label: `Let Uniswap take ${sell.native ? "WETH" : sell.symbol} (once)`, intent: call(sell.address, "approve(address spender,uint256 amount)", [uni.router, maxUint256.toString()]) });
+    if (BigInt(allowance) < amountIn) steps.push({ kind: "approve", label: `Let Uniswap take ${sell.native ? "WETH" : sell.symbol} (once)`, intent: call(sell.address, "approve(address spender,uint256 amount)", [uni.router, maxUint256.toString()], 90_000) });
     steps.push({
       kind: "swap", label: `Swap ${body.amount} ${sell.symbol} for ${buy.symbol}`,
-      intent: call(uni.router, SWAP_FN, [{ tokenIn: sell.address, tokenOut: buy.address, fee: best.fee, recipient: from, amountIn: amountIn.toString(), amountOutMinimum: minimum.toString(), sqrtPriceLimitX96: "0" }]),
+      intent: call(uni.router, SWAP_FN, [{ tokenIn: sell.address, tokenOut: buy.address, fee: best.fee, recipient: from, amountIn: amountIn.toString(), amountOutMinimum: minimum.toString(), sqrtPriceLimitX96: "0" }], (best.gas * 13n) / 10n + 120_000n),
     });
   }
-  if (buy.native) steps.push(unwrap(minimum));
+  if (buy.native) steps.push(unwrap(minimum + dust));
   return {
     chain: chain.id, chainName: chain.name, wallet: from, venue: same ? null : "Uniswap v3", poolFeePercent: best.fee / 10_000, slippagePercent: slippage,
     sell: { ...sell, amount: formatUnits(amountIn, sell.decimals), balance: formatUnits(BigInt(balance), sell.decimals) },

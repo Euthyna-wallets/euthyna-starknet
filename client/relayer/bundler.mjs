@@ -71,6 +71,7 @@ export function precheck(request, rootKnown, now) {
   return null;
 }
 
+const sizeOf = (items) => items.reduce((n, i) => n + i.size, 0);
 const randomFelt = () => BigInt(`0x${Buffer.from(crypto.getRandomValues(new Uint8Array(31))).toString("hex")}`);
 const randomInt = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 
@@ -119,12 +120,25 @@ export class Bundler {
   }
 
   async submit(request) {
-    const refused = precheck(request, await this.starknet.isKnownRoot(request.root), this.now());
-    if (refused) throw new Error(`refused: ${refused}`);
+    const { entries, provedAt, transactionHash } = await this.submitMany(() => [request]);
+    return { ...entries[0], provedAt, transactionHash };
+  }
+
+  /** Requests proved together or not at all, in order (one member's steps: each opens the budget
+   *  note the one before creates). `build(provedAt)` makes them for the timestamp the proof runs at
+   *  (budget windows roll on it). -> { entries: one per request, provedAt, transactionHash } */
+  async submitMany(build) {
+    const sample = build(BigInt(this.now()));
+    const known = new Map();
+    for (const root of new Set(sample.map((r) => String(r.root)))) known.set(root, await this.starknet.isKnownRoot(BigInt(root)));
+    for (const request of sample) {
+      const refused = precheck(request, known.get(String(request.root)), this.now());
+      if (refused) throw new Error(`refused: ${refused}`);
+    }
     return new Promise((resolve, reject) => {
-      this.queue.push({ request, resolve, reject });
+      this.queue.push({ build, size: sample.length, resolve, reject });
       if (this.intervalMs) return; // the clock closes batches
-      if (this.queue.length >= this.maxBatch) this.flush();
+      if (sizeOf(this.queue) >= this.maxBatch) this.flush();
       else if (!this.timer) this.timer = setTimeout(() => this.flush(), this.windowMs);
     });
   }
@@ -132,7 +146,9 @@ export class Bundler {
   flush() {
     clearTimeout(this.timer);
     this.timer = null;
-    const batch = this.queue.splice(0, this.maxBatch);
+    let n = 0;
+    for (let size = 0; n < this.queue.length && (n === 0 || size + this.queue[n].size <= this.maxBatch); n++) size += this.queue[n].size;
+    const batch = this.queue.splice(0, n);
     if (!batch.length) return Promise.resolve();
     // Batches are proved one after another: a prover holds one proof in memory at a time.
     const run = (this.chain = (this.chain ?? Promise.resolve()).then(() => this.run(batch)));
@@ -145,22 +161,24 @@ export class Bundler {
       const block = await this.starknet.provingBlock();
       // The gate rolls budget windows at this block's timestamp: roles need it to rebuild their note.
       const provedAt = await this.starknet.blockTimestamp(block);
-      const padding = this.batchSize ? Math.max(this.batchSize - items.length, 0) : 0;
-      if (!items.length && !padding) return;
-      const roots = items.map((i) => BigInt(i.request.root));
+      const groups = items.map((i) => i.build(BigInt(provedAt)));
+      const requests = groups.flat();
+      const padding = this.batchSize ? Math.max(this.batchSize - requests.length, 0) : 0;
+      if (!requests.length && !padding) return;
+      const roots = requests.map((r) => BigInt(r.root));
       if (!roots.length) roots.push(BigInt(await this.starknet.currentRoot()));
       // Dummies pretend to sign on the curves and chains of the batch (or the configured ones).
       const targets = this.dummyChains.length
         ? this.dummyChains.map((c) => (typeof c === "object" ? c : { domain: 0n, chain: BigInt(c) }))
-        : items.flatMap((i) => i.request.targets ?? [{ domain: 0n, chain: BigInt(i.request.tx.chainId) }]);
+        : requests.flatMap((r) => r.targets ?? [{ domain: 0n, chain: BigInt(r.tx.chainId) }]);
       const dummies = Array.from({ length: padding }, () => {
         const t = targets[this.random.int(targets.length)] ?? { domain: 0n, chain: 8453n };
         return { seed: this.random.felt(), root: roots[this.random.int(roots.length)], domain: BigInt(t.domain), chain: BigInt(t.chain) };
       });
-      const layout = randomLayout(items.length + padding, padding, this.random.int);
+      const layout = randomLayout(requests.length + padding, padding, this.random.int);
       const virtualTx = (l2) => ({
         type: "INVOKE", version: "0x3", sender_address: num.toHex(this.gate),
-        calldata: g.authorizeBatchExecuteCalldata(this.gate, items.map((i) => i.request), { dummies, layout }).map((x) => num.toHex(x)),
+        calldata: g.authorizeBatchExecuteCalldata(this.gate, requests, { dummies, layout }).map((x) => num.toHex(x)),
         signature: [], nonce: "0x0",
         resource_bounds: virtualBounds(l2),
         tip: "0x0", paymaster_data: [], account_deployment_data: [], nonce_data_availability_mode: "L1", fee_data_availability_mode: "L1",
@@ -168,7 +186,7 @@ export class Bundler {
       const t0 = Date.now();
       let proved;
       try {
-        proved = this.prover.gas ? await this.prover.gas.prove(`gate:${items.length}`, (l2) => this.prover.prove({ block, virtualTx: virtualTx(l2) })) : await this.prover.prove({ block, virtualTx: virtualTx(1_000_000_000n) });
+        proved = this.prover.gas ? await this.prover.gas.prove(`gate:${requests.length}`, (l2) => this.prover.prove({ block, virtualTx: virtualTx(l2) })) : await this.prover.prove({ block, virtualTx: virtualTx(1_000_000_000n) });
       } catch (e) {
         e.fromProver = true;
         throw e;
@@ -177,8 +195,8 @@ export class Bundler {
       const provingMs = Date.now() - t0;
       const entries = g.decodeBatchMessage(messages[0].payload);
       const published = await this.starknet.publish(g.publishBatchCalldata(entries), { proof, proofFacts });
-      this.stats.push({ size: items.length, provingMs, transactionHash: published.transactionHash, receipt: published.receipt });
-      this.log(`batch of ${items.length} (+${padding} dummies) published ${published.transactionHash} (proof ${(provingMs / 1000).toFixed(0)} s)`);
+      this.stats.push({ size: requests.length, provingMs, transactionHash: published.transactionHash, receipt: published.receipt });
+      this.log(`batch of ${requests.length} (+${padding} dummies) published ${published.transactionHash} (proof ${(provingMs / 1000).toFixed(0)} s)`);
       // `layout` places each request's entries (several for a Bitcoin transaction) as one block.
       const real = [];
       const padded = [];
@@ -186,22 +204,22 @@ export class Bundler {
       for (let k = 0, r = 0; k < layout.length; k++) {
         if (layout[k]) padded.push(entries[at++]);
         else {
-          const n = items[r++].request.targets?.length ?? 1;
+          const n = requests[r++].targets?.length ?? 1;
           real.push(entries.slice(at, at + n));
           at += n;
         }
       }
-      items.forEach((item, k) => item.resolve({ ...real[k][0], entries: real[k], provedAt, transactionHash: published.transactionHash }));
+      let done = 0;
+      items.forEach((item, k) => {
+        const mine = real.slice(done, (done += groups[k].length));
+        item.resolve({ entries: mine.map((e) => ({ ...e[0], entries: e })), provedAt, transactionHash: published.transactionHash });
+      });
       if (padded.length) this.onDummies(padded.map((e) => ({ ...e, transactionHash: published.transactionHash })));
     } catch (e) {
       // Only a proving failure points at a bad request; a publication failure (expired proof,
       // fees...) fails the whole batch, which the roles may resubmit.
       if (items.length === 1 || !e.fromProver) {
         items.forEach((item) => item.reject(e));
-        return;
-      }
-      if (items.length === 1) {
-        items[0].reject(e);
         return;
       }
       this.log(`batch of ${items.length} failed (${String(e.message).slice(0, 120)}), splitting`);

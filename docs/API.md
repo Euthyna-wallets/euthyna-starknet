@@ -219,7 +219,7 @@ approval adds about 0.7M steps to a proof.
 
 **Nothing fixed in sizes and gas.** The prover tries its small (fast) configuration first and
 falls back to the large one if a transaction does not fit. Transaction gas comes from the node's
-estimate, or from what the same call used last time, and doubles when a transaction runs out;
+estimate the first time, then from what the same call used last, and doubles when one runs out;
 prices follow the latest block (`client/relayer/gas.mjs`). The gas cap of a proved run grows the
 same way.
 
@@ -268,8 +268,20 @@ types. The activity feed (`GET …/events`) holds the same events.
 
 `POST /v1/member/swaps/quote { chain, sell, buy, amount, slippagePercent? }` prices a swap on Uniswap
 v3 (the best of its pools) and gives the transactions it takes, in order: `wrap` (ETH sold),
-`approve` (once per token), `swap`, `unwrap` (ETH bought). Each one is a normal request under the
-role. `GET /v1/member/requests/:id/receipt` says when a transaction is mined and what it moved.
+`approve` (once per token), `swap`, `unwrap` (ETH bought). They go out as one **batch**:
+
+- `POST /v1/member/batches { intents, note?, dryRun? }`: 1 to 10 transactions of one chain, in order.
+  All inside the role, each counting on the budget the previous ones leave, or `status: "refused"`
+  and nothing is taken. The answer gives the `signingHash` of each.
+- `POST /v1/member/batches/:id/signatures { signatures }`: one per request. One proof covers them all,
+  NEAR signs them in parallel, they are broadcast in order. A batch too big for one proof is cut.
+- `GET /v1/member/batches/:id`, and `GET /v1/member/requests/:id/receipt` (mined or not, what moved).
+
+When ETH is bought, the guaranteed minimum is unwrapped; what the swap brought above it (at most
+`slippagePercent`) stays as WETH (`asWeth`) and is unwrapped with the next one.
+
+About 55 s for a whole swap on testnets (2026-12-23): 3 s to check and sign, 16 s of proof, 7 s to
+publish on Starknet, about 26 s for the NEAR MPC network (it verifies the Starknet event, then signs).
 
 The SDK does it all:
 
@@ -283,7 +295,7 @@ const s = await agent.member.swap({ chain: 8453, sell: "USDC", buy: "ETH", amoun
 The role needs `{ "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC", "ETH"],
 "tokensOut": ["USDC", "ETH"] } }`. `"ETH"` in a list adds the right to wrap or unwrap it; selling ETH
 also needs `limits.maxValuePerTx`. The role bounds the tokens, the amount (budget) and the recipient,
-not the price: `slippagePercent` (default 1) is the caller's choice.
+not the price: `slippagePercent` (default 0.5) is the caller's choice.
 
 ## Agents over MCP
 
