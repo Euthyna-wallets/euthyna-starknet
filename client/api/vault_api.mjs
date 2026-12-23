@@ -277,9 +277,21 @@ export class VaultApi {
       approvals: p.approvals.map((a) => ({ address: addr(a.signer), name: name(a.signer), at: a.at ?? null })),
       waitingFor: p.approvers.filter((o) => !p.approvals.some((a) => BigInt(a.signer.kind) === BigInt(o.kind) && BigInt(a.signer.id) === BigInt(o.id))).map((o) => ({ address: addr(o), name: name(o) })),
       createdBy: p.meta?.createdBy ?? null, createdAt: p.createdAt ?? null, publishedAt: p.publishedAt ?? null, after: p.after ?? null, replacedBy: p.replacedBy ?? null,
-      starknetTransaction: p.transactionHash ?? null, error: p.error ?? p.reason ?? null,
+      starknetTransaction: p.transactionHash ?? null, error: p.error ?? p.reason ?? null, progress: this.progressOf(p, result),
       result: p.action.SignForeign ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
     };
+  }
+
+  /** Where an action is: { step, seconds (in this step), took: { step: seconds } }.
+   *  step: approvals | queued | proof | publish | sign | done | failed (with `failed`: at which). */
+  progressOf(p, result) {
+    const s = p.stages ?? {};
+    const at = { queued: s.approved, proof: s.proving, publish: s.publishing, sign: p.publishedAt, done: s.signed };
+    const sign = Boolean(p.action.SignForeign);
+    const reached = p.status === "failed" ? "failed" : ["cancelled", "stale"].includes(p.status) ? p.status : p.status === "pending" ? "approvals" : ["approved", "queued"].includes(p.status) ? "queued" : p.status === "proving" ? (s.publishing ? "publish" : "proof") : !sign || typeof result?.broadcast === "string" ? "done" : result?.broadcast?.error ? "failed" : "sign";
+    const gap = (a, b) => (a && b ? Math.max(0, Math.round((Date.parse(b) - Date.parse(a)) / 1000)) : null);
+    const took = { proof: gap(s.proving, s.publishing), publish: gap(s.publishing, p.publishedAt), sign: sign ? gap(p.publishedAt, s.signed) : null };
+    return { step: reached, seconds: at[reached] ? gap(at[reached], new Date().toISOString()) : null, took, ...(reached === "failed" ? { failed: p.status === "published" ? "sign" : s.publishing ? "publish" : "proof" } : {}) };
   }
 
   /** What a proposal does, in words, and why the owners are asked (explain.mjs). */
