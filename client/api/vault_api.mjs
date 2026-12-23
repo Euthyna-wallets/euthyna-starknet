@@ -16,6 +16,8 @@ import * as btc from "../bitcoin_owner.mjs";
 import * as wo from "../wallet_owners.mjs";
 import { quoteSwap, receiptOf } from "./swap.mjs";
 import { transactionsOf } from "./transactions.mjs";
+import { allowedBy, budgetOf, explainTransaction, whyAsked } from "./explain.mjs";
+import { contractAbi } from "./abi.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
 import { compileRole, describe, makeContext } from "./roles.mjs";
 import { newId } from "./store.mjs";
@@ -94,8 +96,8 @@ export class VaultApi {
    * `relayer`: { expect, done }; `boxKey`: the service's own box key (always a recipient, so the
    * service can rebuild a vault from the chain); `solana`: cluster name of the vaults' Solana wallet.
    */
-  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank = null, solana = "solana-devnet", starknet = null, now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, starknet, now, log });
+  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank = null, solana = "solana-devnet", starknet = null, fetchAbi = (chain, address) => contractAbi(chain, address, { raw: true }), now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, starknet, fetchAbi, now, log });
     shielded.onPublished = (p, next) => this.published(p, next);
     shielded.onFailed = (p) => this.failed(p);
     shielded.beforeExecute = (p) => this.nonceCheck(p);
@@ -200,13 +202,16 @@ export class VaultApi {
     return { evm: evm.address ?? evm, ...(sol ? { solana: sol.address ?? sol, solanaCluster: this.solana } : {}) };
   }
 
+  /** An owner or guardian, as people read them. */
+  personOf(doc, o) {
+    const identity = ownerIdentity(o);
+    const via = doc.via?.[identity];
+    return { address: BigInt(o.kind) === 1n && !via ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[identity] ?? null, kind: via ?? ["starknet_account", "ethereum", "passkey", "email", "bitcoin", "starknet", "solana"][Number(o.kind)] ?? String(o.kind), identity, name: doc.names?.[identity] ?? null, ...(via ? { key: `0x${BigInt(o.id).toString(16).padStart(40, "0")}` } : {}) };
+  }
+
   vaultView(doc) {
     const c = doc.state.config;
-    const person = (o) => {
-      const identity = ownerIdentity(o);
-      const via = doc.via?.[identity];
-      return { address: BigInt(o.kind) === 1n && !via ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[identity] ?? null, kind: via ?? ["starknet_account", "ethereum", "passkey", "email", "bitcoin", "starknet", "solana"][Number(o.kind)] ?? String(o.kind), identity, name: doc.names?.[identity] ?? null, ...(via ? { key: `0x${BigInt(o.id).toString(16).padStart(40, "0")}` } : {}) };
-    };
+    const person = (o) => this.personOf(doc, o);
     const pending = BigInt(doc.state.pendingKind) === 0n ? null : { kind: BigInt(doc.state.pendingKind) === sh.PENDING.config ? "owners_change" : "recovery", appliesAt: iso(doc.state.pendingAfter), change: doc.pendingChange ?? null };
     return {
       id: doc.id, name: doc.name, owners: c.owners.map(person), threshold: Number(c.threshold), guardians: (c.guardians ?? []).map(person), guardianThreshold: Number(c.guardianThreshold ?? 0),
@@ -275,6 +280,70 @@ export class VaultApi {
       starknetTransaction: p.transactionHash ?? null, error: p.error ?? p.reason ?? null,
       result: p.action.SignForeign ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
     };
+  }
+
+  /** What a proposal does, in words, and why the owners are asked (explain.mjs). */
+  async explain(vaultId, id) {
+    const p = this.rawProposal(vaultId, id);
+    const doc = this.vault(vaultId);
+    const m = p.meta ?? {};
+    const view = m.view ?? {};
+    const about = { chains: this.chains, payeeName: (r) => this.store.get("payees", r)?.name ?? null };
+    const said = (o) => { const x = this.personOf(doc, o); return `${x.name ? `${x.name} · ` : ""}${x.address ?? x.kind}`; };
+    const role = (r) => { const x = this.store.get("roles", r); return x && x.vaultId === doc.id ? x : null; };
+    const plain = (type, headline, rows = [], more = {}) => ({ type, headline, about: null, rows, warnings: [], contract: null, function: null, why: null, ...more });
+    const rules = (spec) => [...allowedBy(spec, about).map((value, k) => ({ label: k ? "" : "On its own, it may", value })), ...(budgetOf(spec) ? [{ label: "Up to", value: budgetOf(spec) }] : []), { label: "Beyond that", value: spec?.outsideRules === "refuse" ? "Refused" : "It asks the owners" }];
+
+    if (p.foreign?.evmTx) {
+      const tx = p.foreign.evmTx;
+      const chain = this.chains[Number(tx.chainId)] ?? null;
+      const owners = [...doc.state.config.owners, ...(doc.state.config.guardians ?? [])].map((o) => this.personOf(doc, o));
+      const who = (a) => {
+        const o = owners.find((x) => x.address?.toLowerCase() === a.toLowerCase());
+        if (o) return { name: o.name, kind: "owner" };
+        const pay = this.payeeAt(doc.id, a);
+        return pay ? { name: pay.name, kind: "payee" } : null;
+      };
+      const code = async (a) => { const c = await this.intents.client(chain).getCode({ address: a }); return Boolean(c && c !== "0x"); };
+      const what = await explainTransaction({ tx: { to: tx.to, value: tx.value, data: tx.data }, chain, from: m.from ?? view.from, who, isContract: code, abiOf: (a) => this.abiOf(Number(tx.chainId), a), claimed: view.function?.signature ?? null });
+      if (view.bank) Object.assign(what, { type: "bank_payout", headline: `Pays ${view.bank.fiatAmount ?? view.bank.amount} EUR by bank transfer to ${view.bank.name}`, about: `To the account ${view.bank.ibanHint}. The euros leave as ${view.asset} to the bank partner (Noah), which sends the transfer.` });
+      const r = view.role ? role(view.role.id) : null;
+      const why = view.member ? { asker: view.member.name, role: view.role?.name ?? null, reasons: view.bank ? ["Bank payouts always need the owners."] : whyAsked(view.outsideRules ?? [], what, view.role?.name ?? ""), allowed: r ? allowedBy(r.live ?? r.draft, about) : [], budget: r ? budgetOf(r.live ?? r.draft) : null } : null;
+      return { ...what, network: chain?.name ?? null, why };
+    }
+    const before = p.state.config;
+    if (p.action.ProposeConfig) {
+      const c = p.action.ProposeConfig;
+      const key = (o) => ownerIdentity(o);
+      const has = (l, o) => l.some((x) => key(x) === key(o));
+      const diff = (a, b, one, rows) => { for (const o of b) if (!has(a, o)) rows.push({ label: `Adds ${one}`, value: said(o) }); for (const o of a) if (!has(b, o)) rows.push({ label: `Removes ${one}`, value: said(o) }); };
+      const rows = [];
+      diff(before.owners, c.owners, "an owner", rows);
+      diff(before.guardians ?? [], c.guardians ?? [], "a guardian", rows);
+      const change = (label, a, b) => { if (String(a) !== String(b)) rows.push({ label, value: `${a} → ${b}` }); };
+      change("Signatures needed", `${before.threshold} of ${before.owners.length}`, `${c.threshold} of ${c.owners.length}`);
+      change("Guardians needed", Number(before.guardianThreshold ?? 0), Number(c.guardianThreshold ?? 0));
+      change("Delay before a change of owners", `${Number(before.adminDelay ?? 0) / 3600} h`, `${Number(c.adminDelay ?? 0) / 3600} h`);
+      change("Delay before a recovery", `${Number(before.recoveryDelay ?? 0) / 86400} days`, `${Number(c.recoveryDelay ?? 0) / 86400} days`);
+      return plain("owners", "Changes who controls this account", rows, { about: "Owners approve everything: payments, roles, members. Check every line.", warnings: before.owners.every((o) => !has(c.owners, o)) ? ["None of the current owners stays."] : [] });
+    }
+    if (p.action.ProposeRecovery) return plain("owners", "Recovers the account: the guardians replace its owners", p.action.ProposeRecovery.owners.map((o) => ({ label: "New owner", value: said(o) })), { about: "It applies after the recovery delay, unless a current owner cancels it." });
+    if (m.kind === "owners.apply") return plain("owners", "Puts the approved change of owners into effect", [], { about: "Already approved: nothing to sign." });
+    if (m.kind === "owners.cancel") return plain("owners", "Cancels the change of owners that is waiting", []);
+    if (m.kind === "member.add") return plain("member", `Lets ${view.name} act alone, as “${role(view.role)?.name ?? "a role"}”`, rules(m.spec), { about: view.kind === "agent" ? "An AI agent. It never holds the account's keys." : "A person. They never hold the account's keys." });
+    if (m.kind === "member.remove") return plain("member", `Takes ${view.name}'s role away`, [], { about: "It can no longer do anything on this account." });
+    if (m.kind === "role.update") return plain("role", `Changes what “${m.spec?.name ?? "the role"}” may do alone`, rules(m.spec), { about: "The new rules, once approved:" });
+    return plain("other", m.title ?? Object.keys(p.action)[0]);
+  }
+
+  /** A contract's verified code, kept a day (Sourcify). */
+  async abiOf(chainId, address) {
+    const key = `${chainId}:${String(address).toLowerCase()}`;
+    const hit = (this.abis ??= new Map()).get(key);
+    if (hit && hit.until > Date.now()) return hit.abi;
+    const abi = await this.fetchAbi(chainId, address);
+    this.abis.set(key, { abi, until: Date.now() + 86_400_000 });
+    return abi;
   }
 
   listProposals(vaultId, { status } = {}) {

@@ -297,6 +297,16 @@ The role needs `{ "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": 
 also needs `limits.maxValuePerTx`. The role bounds the tokens, the amount (budget) and the recipient,
 not the price: `slippagePercent` (default 0.5) is the caller's choice.
 
+## What a proposal does, in words
+
+`GET /v1/vaults/:vault/proposals/:id/explanation`: `{ type, headline, about, rows, warnings, function,
+why }`. It is read from the transaction itself, not from what the asker says: `transfer`,
+`token_transfer`, `approval`, `swap`, `wrap`, `unwrap`, `call`, `unknown_call`, `bank_payout`, and
+`owners`, `member`, `role` for changes of the account. A function's name comes from a short list of
+known ones or from the contract's verified code (Sourcify); `function.source: "claimed"` means only the
+asker gave it, with a warning. `why`: for a member's request, what its role lacks and what it may do
+alone.
+
 ## What moved
 
 `GET /v1/vaults/:vault/transactions` (scope `read`): payments, swaps and calls, latest first, one line

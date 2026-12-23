@@ -140,6 +140,8 @@ export class EuthynaClient {
       list: (params) => this.get(`${base}${q(params)}`),
       create: (intent, opts) => this.post(base, intent, opts),
       get: (id) => this.get(`${base}/${id}`),
+      /** What it does, in words, and why the owners are asked. */
+      explain: (id) => this.get(`${base}/${id}/explanation`),
       /** `account`: the owner's signer ({ address, signMessage }); signs the proposal's digest. */
       approve: async (id, account) => {
         const p = await api.get(id);
