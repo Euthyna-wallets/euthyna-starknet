@@ -43,7 +43,7 @@ const serial = (fn) => {
 };
 
 const adapters = await makeAdapters(env);
-const prover = { prove: serial((x) => adapters.prover.prove(x)) };
+const prover = { gas: adapters.prover.gas, prove: serial((x) => adapters.prover.prove(x)) };
 const publishLane = serial((f) => f());
 const shieldedChain = { ...adapters.shielded, publish: (c, p) => publishLane(() => adapters.shielded.publish(c, p)), create: (c, b) => publishLane(() => adapters.shielded.create(c, b)) };
 const gateChain = { ...adapters.gate, publish: (c, p) => publishLane(() => adapters.gate.publish(c, p)) };
