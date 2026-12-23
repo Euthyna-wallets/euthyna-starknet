@@ -8,7 +8,7 @@ import { newId } from "./store.mjs";
 
 export const EVENT_TYPES = [
   "proposal.created", "proposal.approved", "proposal.executed", "proposal.failed", "proposal.cancelled", "proposal.stale",
-  "transaction.signed", "transaction.broadcast",
+  "transaction.signed", "transaction.broadcast", "transaction.reverted",
   "request.created", "request.refused", "request.escalated", "request.rejected", "request.executed", "request.failed",
   "role.updated", "member.added", "member.removed", "member.paused",
   "payee.created", "payee.updated", "payee.deleted", "payee.proposed", "payee.confirmed",

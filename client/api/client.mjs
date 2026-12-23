@@ -209,6 +209,11 @@ export class EuthynaClient {
     return { list: () => this.get(base), create: (b) => this.post(base, b), update: (id, b) => this.patch(`${base}/${id}`, b), delete: (id) => this.del(`${base}/${id}`), confirm: (id) => this.post(`${base}/${id}/confirm`), reject: (id) => this.post(`${base}/${id}/reject`) };
   }
 
+  /** Payments, swaps and calls of the account, one line each, latest first. */
+  transactions(vault, params) {
+    return this.get(`/v1/vaults/${vault}/transactions${q(params)}`);
+  }
+
   events(vault, params) {
     return this.get(`/v1/vaults/${vault}/events${q(params)}`);
   }
