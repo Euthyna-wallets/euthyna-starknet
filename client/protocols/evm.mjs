@@ -22,10 +22,21 @@ export const erc20Transfer = ({ chainId, tokens, recipients }) =>
 
 // ------------------------------------------------------------------ Uniswap v3 (SwapRouter02)
 
-export const UNISWAP_ROUTER = { 1: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", 8453: "0x2626664c2603336E57B271c5C0b26F421741e481", 42161: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45" };
+/** Per chain: SwapRouter02, QuoterV2 and wrapped ETH (same factory behind both, checked on chain). */
+export const UNISWAP = {
+  1: { router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", weth: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" },
+  8453: { router: "0x2626664c2603336E57B271c5C0b26F421741e481", quoter: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a", weth: "0x4200000000000000000000000000000000000006" },
+  42161: { router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1" },
+  84532: { router: "0x94cC0AaC535CCDB3C01d6787D6413C739ae12bc4", quoter: "0xC5290058841028F1614F3A6F0F5816cAd0df5E27", weth: "0x4200000000000000000000000000000000000006" },
+  421614: { router: "0x101F443B4d1b059569D643917553c771E1b9663E", quoter: "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B", weth: "0x980B62Da83eFf3D4576C647993b0c1D7faf17c73" },
+};
+export const UNISWAP_ROUTER = Object.fromEntries(Object.entries(UNISWAP).map(([c, u]) => [c, u.router]));
 
-export function uniswap({ chainId, tokensIn, tokensOut }) {
-  const target = UNISWAP_ROUTER[chainId];
+/** `wrap` / `unwrap`: the role may turn ETH into WETH (to sell it) or WETH into ETH (after buying
+ *  it). Both stay in the wallet; the ETH wrapped is bounded by the role's `maxValuePerTx`. */
+export function uniswap({ chainId, tokensIn, tokensOut, wrap = false, unwrap = false }) {
+  const { router: target, weth } = UNISWAP[chainId] ?? {};
+  if (!target) throw new Error(`Uniswap is not configured on chain ${chainId}`);
   return [
     allowCall({
       chainId, target, label: "Uniswap exactInputSingle",
@@ -37,6 +48,8 @@ export function uniswap({ chainId, tokensIn, tokensOut }) {
       fn: "exactOutputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountOut,uint256 amountInMaximum,uint160 sqrtPriceLimitX96) params)",
       where: { params: { ...spend("tokenIn", "amountInMaximum", tokensIn), tokenOut: oneOf(addrs(tokensOut)), recipient: self() } },
     }),
+    ...(wrap ? [allowCall({ chainId, target: weth, label: "Wrap ETH", fn: "deposit()", maxValue: (1n << 128n) - 1n, support: true })] : []),
+    ...(unwrap ? [allowCall({ chainId, target: weth, label: "Unwrap ETH", fn: "withdraw(uint256 wad)", support: true })] : []),
     ...erc20Approve({ chainId, tokens: tokensIn, spenders: [target] }),
   ];
 }

@@ -14,6 +14,7 @@ import { payloadTargets } from "../role_payloads.mjs";
 import { verifyStark, ownerIdentity } from "./auth.mjs";
 import * as btc from "../bitcoin_owner.mjs";
 import * as wo from "../wallet_owners.mjs";
+import { quoteSwap, receiptOf } from "./swap.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
 import { compileRole, describe, makeContext } from "./roles.mjs";
 import { newId } from "./store.mjs";
@@ -340,7 +341,7 @@ export class VaultApi {
   async bankIntent(doc, intent) {
     if (intent?.type !== "bank_payout") return { intent, bank: null };
     if (!this.bank) throw new ApiError(404, "not_found", "no bank partner on this service");
-    const payee = intent.payee ? this.payee(doc.id, intent.payee) : null;
+    const payee = intent.payee ? this.usablePayee(doc.id, intent.payee) : null;
     if (payee && !payee.iban) throw bad("this payee has no IBAN");
     const out = await this.bank.preparePayout(this.vault(doc.id), { iban: payee?.iban ?? intent.iban, name: payee?.name ?? intent.name, holderType: payee?.holderType ?? intent.holderType, amount: intent.amount, reference: intent.reference ?? payee?.reference ?? "Euthyna" });
     return { intent: { type: "transfer", chain: out.chain, asset: out.token, amount: out.amount, to: out.depositAddress }, bank: { ...out, payee: payee ? { id: payee.id, name: payee.name } : null } };
@@ -541,7 +542,7 @@ export class VaultApi {
   }
 
   contextFor(doc, role, spec) {
-    return makeContext({ self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, payee: (id) => this.payee(doc.id, id).address });
+    return makeContext({ self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, payee: (id) => this.usablePayee(doc.id, id).address });
   }
 
   compile(doc, role, spec) {
@@ -873,30 +874,82 @@ export class VaultApi {
     return p;
   }
 
+  /** A payee that may be paid: added by an owner, or confirmed by one. */
+  usablePayee(vaultId, id) {
+    const p = this.payee(vaultId, id);
+    if (p.unconfirmed) throw unprocessable("payee_unconfirmed", `${p.name}: an owner must confirm this payee first (console, Payees)`);
+    return p;
+  }
+
+  /** A confirmed payee at this address (named in what the owners read). */
+  payeeAt(vaultId, address) {
+    return this.listPayees(vaultId).find((p) => !p.unconfirmed && p.address?.toLowerCase() === String(address).toLowerCase());
+  }
+
   listPayees(vaultId) {
     return this.store.list("payees", (p) => p.vaultId === hex(vaultId) && !p.deletedAt);
   }
 
-  createPayee(vaultId, body, by) {
+  /** `owner`: asked by an owner's session. From an API key (a server, an admin agent), a payee
+   *  waits for an owner: a name on the wrong address is how a payment gets diverted. */
+  createPayee(vaultId, body, by, { owner = true } = {}) {
     const doc = this.vault(vaultId);
     if (!body.name) throw bad("name required");
     const iban = body.iban ? String(body.iban).replace(/\s+/g, "").toUpperCase() : null;
     if (iban && !/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) throw bad("iban: an IBAN");
     if (!iban && !/^0x[0-9a-fA-F]{40}$/.test(body.address ?? "")) throw bad("address: an EVM address (or iban for a bank payee)");
     if (body.holderType && !["Business", "Individual"].includes(body.holderType)) throw bad("holderType: Business or Individual");
-    const p = { id: newId("pay"), vaultId: doc.id, name: body.name, rail: iban ? "sepa" : "crypto", address: iban ? null : body.address, iban, holderType: iban ? body.holderType ?? "Business" : null, chains: body.chains ?? null, email: body.email ?? null, reference: body.reference ?? null, createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    const p = { id: newId("pay"), vaultId: doc.id, name: body.name, rail: iban ? "sepa" : "crypto", address: iban ? null : body.address, iban, holderType: iban ? body.holderType ?? "Business" : null, chains: body.chains ?? null, email: body.email ?? null, reference: body.reference ?? null, ...(owner ? {} : { unconfirmed: true }), createdBy: by, createdAt: new Date(this.now()).toISOString() };
     this.store.put("payees", p);
-    this.events.emit(doc.id, "payee.created", { payee: p.id });
+    this.events.emit(doc.id, owner ? "payee.created" : "payee.proposed", { payee: p.id });
     return p;
   }
 
-  updatePayee(vaultId, id, body) {
+  updatePayee(vaultId, id, body, by, { owner = true } = {}) {
     const p = this.payee(vaultId, id);
     if (body.address !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(body.address)) throw bad("address: an EVM address");
     const allowed = Object.fromEntries(["name", "address", "chains", "email", "reference", "holderType"].filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
-    this.store.update("payees", p.id, allowed);
+    const { name, address, chains, ...rest } = allowed;
+    const sensitive = Object.fromEntries(Object.entries({ name, address, chains }).filter(([k, v]) => v !== undefined && JSON.stringify(v) !== JSON.stringify(p[k])));
+    if (!owner && Object.keys(sensitive).length) {
+      // Who is paid changes only with an owner: the current payee stays in use until then.
+      this.store.update("payees", p.id, { ...rest, proposed: { ...sensitive, by, at: new Date(this.now()).toISOString() } });
+      this.events.emit(p.vaultId, "payee.proposed", { payee: p.id });
+      return this.payee(vaultId, id);
+    }
+    this.store.update("payees", p.id, { ...allowed, ...(owner ? { unconfirmed: false, proposed: null } : {}) });
     this.events.emit(p.vaultId, "payee.updated", { payee: p.id });
     return this.payee(vaultId, id);
+  }
+
+  /** An owner accepts what an API key asked for (a new payee, or a change of name or address). */
+  confirmPayee(vaultId, id, by) {
+    const p = this.payee(vaultId, id);
+    if (!p.unconfirmed && !p.proposed) throw conflict("nothing to confirm");
+    const { by: _b, at: _a, ...change } = p.proposed ?? {};
+    this.store.update("payees", p.id, { ...change, unconfirmed: false, proposed: null, confirmedBy: by });
+    this.events.emit(p.vaultId, "payee.confirmed", { payee: p.id, by });
+    return this.payee(vaultId, id);
+  }
+
+  rejectPayee(vaultId, id) {
+    const p = this.payee(vaultId, id);
+    if (p.unconfirmed) return this.deletePayee(vaultId, id);
+    if (!p.proposed) throw conflict("nothing to reject");
+    this.store.update("payees", p.id, { proposed: null });
+    return this.payee(vaultId, id);
+  }
+
+  // ------------------------------------------------------------------ swaps
+
+  /** Prices a swap from the wallet a member acts on, with the transactions it takes. */
+  quoteSwap(member, body) {
+    return quoteSwap(this.intents, this.store.get("roles", member.roleId).wallet.address, body);
+  }
+
+  requestReceipt(member, id) {
+    const r = this.request(id, { memberId: member.id });
+    return receiptOf(this.intents, { chainId: Number(r.transaction.chainId), hash: r.transactionHash, wallet: r.from });
   }
 
   deletePayee(vaultId, id) {

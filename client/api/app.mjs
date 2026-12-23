@@ -175,7 +175,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("GET", "/v1/vaults/:vault/members/:member", (ctx) => api.memberView(api.member(vaultFor(ctx, "read").id, ctx.params.member)), { tag: "Members", scope: "read", summary: "A member: budget used, status" });
   r.add("DELETE", "/v1/vaults/:vault/members/:member", (ctx) => api.removeMember(vaultFor(ctx, "manage").id, ctx.params.member, by(ctx)), { tag: "Members", scope: "manage", summary: "Remove (proposal: revokes the role on chain)" });
   r.add("POST", "/v1/vaults/:vault/members/:member/pause", (ctx) => api.pauseMember(vaultFor(ctx, "manage").id, ctx.params.member, true), { tag: "Members", scope: "manage", summary: "Pause now (the service stops proving its requests)" });
-  r.add("POST", "/v1/vaults/:vault/members/:member/resume", (ctx) => api.pauseMember(vaultFor(ctx, "manage").id, ctx.params.member, false), { tag: "Members", scope: "manage", summary: "Resume" });
+  r.add("POST", "/v1/vaults/:vault/members/:member/resume", (ctx) => api.pauseMember(vaultFor(ctx, "owner").id, ctx.params.member, false), { tag: "Members", scope: "owner", summary: "Resume (an owner: a server or an admin agent can pause, not give back)" });
   r.add("GET", "/v1/vaults/:vault/requests", (ctx) => page(ctx, api.listRequests({ vaultId: vaultFor(ctx, "read").id }).filter((x) => !ctx.query.get("member") || x.memberId === ctx.query.get("member"))), { tag: "Members", scope: "read", summary: "Members' requests (?member=)" });
   r.add("GET", "/v1/vaults/:vault/requests/:id", (ctx) => api.listRequests({ vaultId: vaultFor(ctx, "read").id }).find((x) => x.id === ctx.params.id) ?? (() => { throw notFound("request"); })(), { tag: "Members", scope: "read", summary: "A member's request" });
 
@@ -195,10 +195,15 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("GET", "/v1/member/requests/:id", (ctx) => api.listRequests({ memberId: memberFor(ctx).id }).find((x) => x.id === ctx.params.id) ?? (() => { throw notFound("request"); })(), { auth: "member", tag: "Member", summary: "One of my requests" });
   r.add("POST", "/v1/member/requests/:id/signature", (ctx) => api.signRequest(memberFor(ctx), ctx.params.id, ctx.body), { auth: "member", tag: "Member", summary: "Sign a request (Stark signature of `signingHash`): proved, signed by NEAR, broadcast", body: { r: "0x…", s: "0x…" } });
 
+  r.add("GET", "/v1/member/requests/:id/receipt", (ctx) => api.requestReceipt(memberFor(ctx), ctx.params.id), { auth: "member", tag: "Member", summary: "Its transaction on the chain: pending, success or reverted, and the tokens in and out" });
+  r.add("POST", "/v1/member/swaps/quote", (ctx) => api.quoteSwap(memberFor(ctx), ctx.body), { auth: "member", tag: "Member", summary: "Price a swap (Uniswap v3, best pool) and get the transactions it takes, to send in order as requests", body: { chain: 8453, sell: "USDC", buy: "ETH", amount: "100", slippagePercent: 1 } });
+
   // ---------- payees
   r.add("GET", "/v1/vaults/:vault/payees", (ctx) => page(ctx, api.listPayees(vaultFor(ctx, "read").id)), { tag: "Payees", scope: "read", summary: "Payees" });
-  r.add("POST", "/v1/vaults/:vault/payees", (ctx) => ({ status: 201, body: api.createPayee(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Payees", scope: "manage", summary: "Add a payee", body: { name: "Inkwell", address: "0x…", chains: [8453], email: "billing@inkwell.io", reference: "INK" } });
-  r.add("PATCH", "/v1/vaults/:vault/payees/:id", (ctx) => api.updatePayee(vaultFor(ctx, "manage").id, ctx.params.id, ctx.body), { tag: "Payees", scope: "manage", summary: "Edit a payee" });
+  r.add("POST", "/v1/vaults/:vault/payees", (ctx) => { const doc = vaultFor(ctx, "manage"); return { status: 201, body: api.createPayee(doc.id, ctx.body, by(ctx), { owner: ctx.scopes.has("owner") }) }; }, { tag: "Payees", scope: "manage", summary: "Add a payee (from an API key: usable once an owner confirms it)", body: { name: "Inkwell", address: "0x…", chains: [8453], email: "billing@inkwell.io", reference: "INK" } });
+  r.add("PATCH", "/v1/vaults/:vault/payees/:id", (ctx) => { const doc = vaultFor(ctx, "manage"); return api.updatePayee(doc.id, ctx.params.id, ctx.body, by(ctx), { owner: ctx.scopes.has("owner") }); }, { tag: "Payees", scope: "manage", summary: "Edit a payee (from an API key: a new name or address waits for an owner)" });
+  r.add("POST", "/v1/vaults/:vault/payees/:id/confirm", (ctx) => api.confirmPayee(vaultFor(ctx, "owner").id, ctx.params.id, by(ctx)), { tag: "Payees", scope: "owner", summary: "Confirm a payee, or a change, asked by an API key" });
+  r.add("POST", "/v1/vaults/:vault/payees/:id/reject", (ctx) => api.rejectPayee(vaultFor(ctx, "owner").id, ctx.params.id), { tag: "Payees", scope: "owner", summary: "Reject it" });
   r.add("DELETE", "/v1/vaults/:vault/payees/:id", (ctx) => api.deletePayee(vaultFor(ctx, "manage").id, ctx.params.id), { tag: "Payees", scope: "manage", summary: "Delete a payee" });
 
   // ---------- bank account (Noah): euros in as EURC in the vault's wallet, payouts approved by the owners

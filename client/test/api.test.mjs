@@ -28,6 +28,12 @@ import { signSolanaMessage, solanaAddress, solanaMessage, starknetApprovalHash, 
 import { ec as starkEc } from "starknet";
 const STARK_ACCOUNTS = new Map();
 import { secp256k1 } from "@noble/curves/secp256k1.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { UNISWAP } from "../protocols/evm.mjs";
 
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
 const NOW = 1_800_000_000;
@@ -41,7 +47,7 @@ const wait = async (fn, ms = 3000) => {
   }
 };
 
-async function setup() {
+async function setup({ evm = {} } = {}) {
   const store = Store.memory();
   const published = [];
   const starknet = {
@@ -98,13 +104,14 @@ async function setup() {
     estimateGas: async () => 50_000n,
     getBalance: async () => 10n ** 17n,
     readContract: async () => 5_000_000n,
+    ...evm,
   });
   const events = new Events({ store, now: () => NOW * 1000 });
   // Starknet wallets, mocked: an account answers for its one stark key (as an OpenZeppelin account does).
   const starknetWallets = { chainId: "SN_SEPOLIA", verify: async (account, digest, sig) => { const pub = STARK_ACCOUNTS.get(BigInt(account)); try { return Boolean(pub) && starkEc.starkCurve.verify(new starkEc.starkCurve.Signature(BigInt(sig[0]), BigInt(sig[1])), starknetApprovalHash(account, digest, "SN_SEPOLIA"), pub); } catch { return false; } } };
   const auth = new Auth({ store, secret: "s", starknet: starknetWallets, now: () => NOW * 1000 });
   let api;
-  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.payee(vaultId, id), payeeAt: (vaultId, a) => api.listPayees(vaultId).find((p) => p.address?.toLowerCase() === a.toLowerCase()) });
+  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.usablePayee(vaultId, id), payeeAt: (vaultId, a) => api.payeeAt(vaultId, a) });
   // Noah's sandbox, mocked: the holder is approved at once, the IBAN settles where asked.
   const noahCalls = [];
   const noahFetch = async (url, init) => {
@@ -509,5 +516,159 @@ test("Starknet and Solana wallets own a vault: they sign in, are added with a si
     assert.equal(done.approvals.length, 3);
   } finally {
     server.close();
+  }
+});
+
+/** A small Base Sepolia: balances, one allowance, Uniswap at 2000 USDC per ETH in the 0.05% pool. */
+function fakeChain(state) {
+  const pad = (a) => `0x${a.slice(2).toLowerCase().padStart(64, "0")}`;
+  const word = (x) => `0x${BigInt(x).toString(16).padStart(64, "0")}`;
+  const TRANSFER = keccak256(toHex("Transfer(address,address,uint256)"));
+  const uni = UNISWAP[84532];
+  const price = (tokenIn, amount) => (tokenIn.toLowerCase() === USDC.toLowerCase() ? (amount * 10n ** 18n) / 2_000_000_000n : (amount * 2_000_000_000n) / 10n ** 18n);
+  const receipts = new Map();
+  const evm = {
+    getTransactionCount: async () => state.nonce,
+    getBalance: async () => state.ETH,
+    getTransactionReceipt: async ({ hash }) => { if (!receipts.has(hash)) throw new Error("not found"); return receipts.get(hash); },
+    readContract: async ({ address, functionName, args }) => {
+      if (functionName === "balanceOf") return address.toLowerCase() === USDC.toLowerCase() ? state.USDC : state.WETH;
+      if (functionName === "allowance") return state.allowance[address.toLowerCase()] ?? 0n;
+      if (functionName === "quoteExactInputSingle") {
+        if (args[0].fee === 100) throw new Error("no pool");
+        const out = price(args[0].tokenIn, args[0].amountIn);
+        return [args[0].fee === 500 ? out : (out * 9n) / 10n, 0n, 0, 0n];
+      }
+      throw new Error(functionName);
+    },
+  };
+  /** Mines a transaction of the wallet, as the chain would. */
+  const mine = (tx, wallet) => {
+    const hash = keccak256(toHex(JSON.stringify([tx, receipts.size])));
+    const logs = [];
+    const args = (i) => BigInt(`0x${tx.data.slice(10 + 64 * i, 74 + 64 * i)}`);
+    const sel = tx.data.slice(0, 10);
+    if (sel === "0xd0e30db0") { state.ETH -= BigInt(tx.value); state.WETH += BigInt(tx.value); }
+    else if (sel === "0x2e1a7d4d") { state.WETH -= args(0); state.ETH += args(0); }
+    else if (sel === "0x095ea7b3") state.allowance[tx.to.toLowerCase()] = args(1);
+    else {
+      const [tokenIn, tokenOut, , , amountIn, min] = [0, 1, 2, 3, 4, 5].map(args);
+      const inn = `0x${tokenIn.toString(16).padStart(40, "0")}`;
+      const got = price(inn, amountIn) - 1n; // a little less than quoted
+      assert.ok(got >= min && state.allowance[inn] >= amountIn);
+      const usdcIn = inn === USDC.toLowerCase();
+      if (usdcIn) { state.USDC -= amountIn; state.WETH += got; } else { state.WETH -= amountIn; state.USDC += got; }
+      const outAddr = `0x${tokenOut.toString(16).padStart(40, "0")}`;
+      logs.push({ address: outAddr, topics: [TRANSFER, pad(uni.router), pad(wallet)], data: word(got) }, { address: inn, topics: [TRANSFER, pad(wallet), pad(uni.router)], data: word(amountIn) });
+    }
+    state.nonce = tx.nonce + 1;
+    receipts.set(hash, { status: "success", blockNumber: 1n, logs });
+    return hash;
+  };
+  return { evm, mine };
+}
+
+test("an agent swaps in one call; an admin agent runs the account through MCP and never past the owners", async () => {
+  const state = { ETH: 10n ** 18n, WETH: 0n, USDC: 500_000_000n, allowance: {}, nonce: 0 };
+  const chain = fakeChain(state);
+  const { baseUrl, server, api, relayer, store } = await setup({ evm: chain.evm });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "euthyna-agents-"));
+  // The relayer's part: what is published gets signed, broadcast and mined.
+  const loop = setInterval(async () => {
+    for (const r of store.list("requests", (x) => x.status === "published" && !relayer.done.has(x.requestKey))) relayer.done.set(r.requestKey, { broadcast: chain.mine(r.transaction, r.from) });
+    await api.tick();
+  }, 10);
+  const mcp = async (env) => {
+    const c = new McpClient({ name: "t", version: "1" });
+    await c.connect(new StdioClientTransport({ command: "node", args: [new URL("../mcp/server.mjs", import.meta.url).pathname], env: { PATH: process.env.PATH, EUTHYNA_API_URL: baseUrl, EUTHYNA_AGENTS_DIR: dir, ...env } }));
+    const call = async (name, args = {}) => { const o = await c.callTool({ name, arguments: args }); if (o.isError) throw new Error(o.content[0].text); return JSON.parse(o.content[0].text); };
+    return { call, tools: async () => (await c.listTools()).tools.map((t) => t.name), close: () => c.close() };
+  };
+  try {
+    const [a] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl, account: a });
+    const vault = await A.vaults.create({ name: "Agency", owners: [{ address: a.address }], threshold: 1 });
+    const { secret } = await A.apiKeys(vault.id).create({ name: "Admin agent", scopes: ["read", "propose", "manage"] });
+
+    // ---- the admin agent: finds the account by itself, writes the rules, asks for the member
+    const admin = await mcp({ EUTHYNA_ADMIN_KEY: secret });
+    assert.ok(!(await admin.tools()).includes("euthyna_swap"));
+    assert.equal((await admin.call("euthyna_vault")).id, vault.id);
+    assert.ok((await admin.call("euthyna_protocols", { chain: 84532 })).protocols.some((p) => p.id === "uniswap"));
+    const limits = { budget: { amountUsd: "250", periodDays: 1 }, prices: { WETH: "2500" }, maxValuePerTx: "0.1", maxNetworkFee: "0.01" };
+    const permissions = [{ protocol: "uniswap", chain: 84532, params: { tokensIn: ["USDC", "ETH"], tokensOut: ["USDC", "ETH"] } }];
+    await assert.rejects(admin.call("euthyna_role_create", { name: "Trader", permissions, limits: { ...limits, maxValuePerTx: "0" } }), /maxValuePerTx/);
+    const role = await admin.call("euthyna_role_create", { name: "Trader", permissions, limits });
+    assert.ok(role.permissions.some((p) => p.label === "Wrap ETH") && role.permissions.some((p) => p.label === "Unwrap ETH"));
+    const added = await admin.call("euthyna_member_add", { role: role.id, name: "Trading agent" });
+    assert.equal(added.member.status, "pending"); // nothing without the owners
+    const config = JSON.parse(fs.readFileSync(added.configFile, "utf8")).mcpServers.euthyna.env;
+    assert.equal(fs.statSync(added.configFile).mode & 0o777, 0o600);
+    assert.ok(!JSON.stringify(added).includes(config.EUTHYNA_MEMBER_KEY)); // the key stays out of the conversation
+    await A.proposals(vault.id).approve(added.proposal.id, a);
+    await wait(async () => (await A.members(vault.id).get(added.member.id)).status === "active");
+
+    // A payee from the admin agent waits for an owner; a changed address too.
+    const shop = await admin.call("euthyna_payee_save", { name: "Shop", address: "0x41a3000000000000000000000000000000000007" });
+    assert.equal(shop.unconfirmed, true);
+    const pay = { type: "transfer", chain: 84532, asset: "USDC", amount: "1", to: shop.id };
+    await assert.rejects(admin.call("euthyna_propose", pay), /payee_unconfirmed/);
+    const K = new EuthynaClient({ baseUrl, apiKey: secret });
+    await assert.rejects(K.payees(vault.id).confirm(shop.id), (e) => e.status === 403);
+    await A.payees(vault.id).confirm(shop.id);
+    const p1 = await admin.call("euthyna_propose", pay);
+    assert.equal(p1.details.payee.name, "Shop");
+    await A.proposals(vault.id).cancel(p1.id);
+    const moved = await admin.call("euthyna_payee_save", { id: shop.id, address: "0xdead000000000000000000000000000000000000" });
+    assert.match(moved.address, /^0x41a3/);
+    assert.match(moved.proposed.address, /^0xdead/);
+    await A.payees(vault.id).reject(shop.id);
+    assert.equal((await A.payees(vault.id).list()).data[0].proposed, null);
+
+    // ---- the user agent: its key is all it has. ETH bought: approve, swap, unwrap.
+    const user = await mcp(config);
+    assert.ok(!(await user.tools()).includes("euthyna_propose"));
+    const quote = await user.call("euthyna_swap", { chain: 84532, sell: "usdc", buy: "eth", amount: "100", quoteOnly: true });
+    assert.deepEqual(quote.steps.map((s) => s.kind), ["approve", "swap", "unwrap"]);
+    assert.equal(quote.poolFeePercent, 0.05);
+    assert.equal(quote.buy.amount, "0.05");
+    assert.equal(quote.buy.minimum, "0.0495");
+    const agent = new EuthynaClient({ baseUrl, memberKey: config.EUTHYNA_MEMBER_KEY });
+    const done = await agent.member.swap({ chain: 84532, sell: "USDC", buy: "ETH", amount: "100" }, { everyMs: 15 });
+    assert.equal(done.status, "done", done.reason);
+    assert.equal(done.bought, "0.049999999999999999 ETH");
+    assert.deepEqual([state.USDC, state.WETH, state.ETH], [400_000_000n, 0n, 10n ** 18n + 49_999_999_999_999_999n]);
+    assert.deepEqual(done.steps.map((s) => s.status), ["done", "done", "done"]);
+    // Again: no approval left to give. ETH sold: wrapped first.
+    assert.deepEqual((await agent.member.quoteSwap({ chain: 84532, sell: "USDC", buy: "WETH", amount: "1" })).steps.map((s) => s.kind), ["swap"]);
+    const back = await agent.member.swap({ chain: 84532, sell: "ETH", buy: "USDC", amount: "0.05" }, { everyMs: 15 });
+    assert.equal(back.status, "done", back.reason);
+    assert.deepEqual(back.steps.map((s) => s.kind), ["wrap", "approve", "swap"]);
+    assert.equal(back.bought, "99.999999 USDC");
+    assert.equal(state.WETH, 0n);
+
+    // Outside its budget ($100 + $125 of $250 used): nothing is sent, not even an approval.
+    const before = store.list("requests").length;
+    const over = await user.call("euthyna_swap", { chain: 84532, sell: "USDC", buy: "ETH", amount: "200" });
+    assert.equal(over.status, "outside_rules");
+    assert.match(over.reason, /budget/i);
+    assert.equal(store.list("requests").length, before);
+    assert.equal((await user.call("euthyna_swap", { chain: 84532, sell: "USDC", buy: "ETH", amount: "9999" })).status, "not_enough");
+
+    // The admin agent may stop it at once; only an owner gives it back.
+    await admin.call("euthyna_member_pause", { id: added.member.id });
+    await assert.rejects(K.members(vault.id).resume(added.member.id), (e) => e.status === 403);
+    await assert.rejects(agent.member.swap({ chain: 84532, sell: "USDC", buy: "ETH", amount: "1" }), (e) => e.code === "member_inactive");
+    await A.members(vault.id).resume(added.member.id);
+    // Wider rules: a proposal, live only once approved.
+    const wider = await admin.call("euthyna_role_update", { id: role.id, limits: { ...limits, budget: { amountUsd: "1000", periodDays: 1 } } });
+    assert.equal(wider.proposals.length, 1);
+    assert.equal((await A.members(vault.id).get(added.member.id)).budget.limitUsd, "250");
+    await user.close();
+    await admin.close();
+  } finally {
+    clearInterval(loop);
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
