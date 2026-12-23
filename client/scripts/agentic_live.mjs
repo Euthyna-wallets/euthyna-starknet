@@ -47,7 +47,7 @@ for (;;) {
   await new Promise((r) => setTimeout(r, 4000));
 }
 log("owner approved: the trader is active (proved)");
-await base.waitForTransactionReceipt({ hash: await createWalletClient({ account: funder, chain: baseSepolia, transport: http("https://sepolia.base.org") }).sendTransaction({ to: vault.wallets[0].address, value: parseEther("0.0008") }) });
+await base.waitForTransactionReceipt({ hash: await createWalletClient({ account: funder, chain: baseSepolia, transport: http("https://sepolia.base.org") }).sendTransaction({ to: vault.wallets[0].address, value: parseEther(process.env.FUND_ETH ?? "0.0008") }) });
 
 const trader = await agent(JSON.parse(fs.readFileSync(added.configFile, "utf8")).mcpServers.euthyna.env);
 const swap = async (args) => {
