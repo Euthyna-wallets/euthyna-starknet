@@ -130,7 +130,7 @@ if (admin) {
 
   server.tool("euthyna_propose", `Propose a payment or a contract call from the account. ${approve}`, { ...intent, note: z.string().optional() }, on((v, a) => admin.proposals(v).create({ ...pick(a), note: a.note })));
   server.tool("euthyna_proposals", "Proposals and their status (pending, published...)", { status: z.string().optional() }, on((v, { status }) => admin.proposals(v).list({ status })));
-  server.tool("euthyna_proposal", "One proposal: decoded transaction, approvals, result", { id: z.string() }, on((v, { id }) => admin.proposals(v).get(id)));
+  server.tool("euthyna_proposal", "One proposal: what it does in words, the decoded transaction, approvals, result", { id: z.string() }, on(async (v, { id }) => { const [p, explanation] = await Promise.all([admin.proposals(v).get(id), admin.proposals(v).explain(id).catch(() => null)]); return { explanation, ...p }; }));
   server.tool("euthyna_proposal_cancel", "Withdraw a proposal the owners have not executed", { id: z.string() }, on((v, { id }) => admin.proposals(v).cancel(id)));
 
   // Roles: what an agent or a person may do on its own.

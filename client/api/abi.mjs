@@ -10,7 +10,7 @@ const param = (p) => `${typeOf(p)}${p.name ? ` ${p.name}` : ""}`;
 export const signatureOf = (fn) => `${fn.name}(${fn.inputs.map(param).join(",")})`;
 
 /** `{ verified, name, implementation, functions: [{ name, signature, stateMutability, callable }] }` */
-export async function contractAbi(chainId, address, { fetch: f = globalThis.fetch } = {}) {
+export async function contractAbi(chainId, address, { fetch: f = globalThis.fetch, raw = false } = {}) {
   const get = async (a) => {
     const res = await f(`${SOURCIFY}/${Number(chainId)}/${a}?fields=abi,proxyResolution,compilation`, { signal: AbortSignal.timeout(10_000) });
     if (res.status === 404) return null;
@@ -33,5 +33,5 @@ export async function contractAbi(chainId, address, { fetch: f = globalThis.fetc
     .filter((x) => x.type === "function")
     .map((fn) => ({ name: fn.name, signature: signatureOf(fn), stateMutability: fn.stateMutability, callable: !["view", "pure"].includes(fn.stateMutability) }))
     .sort((a, b) => Number(b.callable) - Number(a.callable) || a.name.localeCompare(b.name));
-  return { verified: true, name: top.compilation?.name ?? null, implementation, functions };
+  return { verified: true, name: top.compilation?.name ?? null, implementation, functions, ...(raw ? { abi } : {}) };
 }

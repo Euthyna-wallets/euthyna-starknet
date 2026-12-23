@@ -250,6 +250,13 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     const asked = await agent.member.send({ type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" });
     assert.equal(asked.status, "awaiting_approval");
     const escalated = await A.proposals(vault.id).get(asked.proposalId);
+    const said = await A.proposals(vault.id).explain(asked.proposalId);
+    assert.deepEqual([said.type, said.headline], ["token_transfer", "Sends 5 USDC to 0xdEad…0000"]);
+    assert.equal(said.why.asker, "Treasury agent");
+    assert.ok(said.why.reasons.length && said.why.allowed.some((x) => /^Send USDC to Inkwell/.test(x)));
+    const giving = await A.proposals(vault.id).explain(added.proposal.id);
+    assert.equal(giving.headline, "Lets Treasury agent act alone, as “Payments agent”");
+    assert.ok(giving.rows.some((x) => x.label === "Up to" && x.value === "$100 a day"));
     assert.equal(escalated.kind, "member.request");
     assert.match(escalated.title, /^Treasury agent asks: send 5 USDC/);
     assert.ok(escalated.details.outsideRules.length);
@@ -522,6 +529,7 @@ test("Starknet and Solana wallets own a vault: they sign in, are added with a si
     assert.equal((await N.vaults.list()).data[0].id, vault.id);
     assert.equal((await P.vaults.list()).data[0].id, vault.id);
     const p = await A.owners(vault.id).change({ adminDelayHours: 1 });
+    assert.deepEqual((await A.proposals(vault.id).explain(p.id)).rows, [{ label: "Delay before a change of owners", value: `${vault.adminDelayHours} h → 1 h` }]);
     await A.proposals(vault.id).approve(p.id, a);
     await assert.rejects(N.post(`/v1/vaults/${vault.id}/proposals/${p.id}/approvals`, { starknet: { address: account, signature: snSign("0x1") } }), (e) => e.status === 422);
     await N.post(`/v1/vaults/${vault.id}/proposals/${p.id}/approvals`, { starknet: { address: account, signature: snSign(p.digest) } });
