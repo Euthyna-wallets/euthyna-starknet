@@ -13,6 +13,7 @@
 import { makeAdapters } from "../relayer/adapters.mjs";
 import { Bundler } from "../relayer/bundler.mjs";
 import { Relayer } from "../relayer/core.mjs";
+import { serveRpc } from "../relayer/rpc_router.mjs";
 import { createServer } from "../relayer/server.mjs";
 import { ShieldedService } from "../relayer/shielded_service.mjs";
 import { boxKeyFromSeed } from "../state_box.mjs";
@@ -42,6 +43,12 @@ const serial = (fn) => {
   };
 };
 
+// Two Starknet nodes behind one address, for the API and the prover (RPC_URL on the private network).
+if (env.STARKNET_RPC_FAST) {
+  const { port: rpcPort } = await serveRpc({ fast: env.STARKNET_RPC_FAST, full: env.STARKNET_RPC }, Number(env.RPC_PORT ?? 8791));
+  log(`Starknet: reads from ${new URL(env.STARKNET_RPC_FAST).host}, the rest from ${new URL(env.STARKNET_RPC).host}`);
+  env.STARKNET_RPC = `http://127.0.0.1:${rpcPort}`;
+}
 const adapters = await makeAdapters(env);
 const prover = { gas: adapters.prover.gas, prove: serial((x) => adapters.prover.prove(x)) };
 const publishLane = serial((f) => f());
@@ -51,7 +58,7 @@ const gateChain = { ...adapters.gate, publish: (c, p) => publishLane(() => adapt
 const relayer = new Relayer({ ...adapters, hub: env.HUB, log });
 const store = Store.open({ file: env.STORE_FILE, key: env.STORE_KEY });
 const shielded = new ShieldedService({ starknet: shieldedChain, prover, relayer, contract: env.SHIELDED_VAULTS, store: store.kv("shielded"), background: true, log });
-const bundler = new Bundler({ prover, starknet: gateChain, gate: env.SHARED_GATE, windowMs: Number(env.BATCH_WINDOW_MS ?? 3000), log });
+const bundler = new Bundler({ prover, starknet: gateChain, gate: env.SHARED_GATE, windowMs: Number(env.BATCH_WINDOW_MS ?? 300), log });
 const chains = chainsFrom(env);
 const events = new Events({ store, log });
 // Starknet wallet owners: their accounts are asked over RPC (SN_SEPOLIA or SN_MAIN, STARKNET_CHAIN).
@@ -65,7 +72,7 @@ const intents = new Intents({ chains, payees: (vaultId, id) => api.usablePayee(v
 api = new VaultApi({
   store, events, intents, chains, shielded, relayer, boxKey, bank, solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
-  gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q) },
+  gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submit: (q) => bundler.submit(q), submitMany: (build) => bundler.submitMany(build) },
 });
 const guardians = new EmailGuardians({ store, events, api, address: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", log });
 const handler = createApp({ api, auth, events, guardians, inboundSecret: env.INBOUND_SECRET ?? null, recoveryAddress: env.RECOVERY_ADDRESS ?? "proof@recover.euthyna.io", cors: env.CORS_ORIGIN ?? "*" });
@@ -74,10 +81,10 @@ createServer({ relayer, adapters, shielded: env.LEGACY_SHIELDED ? shielded : und
 
 // Requests from before a restart: the published ones wait for NEAR again, the interrupted ones failed.
 await api.resume();
-const every = Number(env.POLL_MS ?? 5000);
+const every = Number(env.POLL_MS ?? 1500);
 const loop = async () => {
   try {
-    await relayer.poll();
+    await relayer.poll({ background: true });
     shielded.collect();
     await api.tick();
   } catch (e) {

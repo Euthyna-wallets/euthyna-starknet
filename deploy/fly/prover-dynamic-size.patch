@@ -1,5 +1,5 @@
 diff --git a/crates/starknet_transaction_prover/src/proving/prover.rs b/crates/starknet_transaction_prover/src/proving/prover.rs
-index f4be0185c..925abbf1e 100644
+index f4be0185c..658583c86 100644
 --- a/crates/starknet_transaction_prover/src/proving/prover.rs
 +++ b/crates/starknet_transaction_prover/src/proving/prover.rs
 @@ -7,7 +7,7 @@ use std::sync::Arc;
@@ -11,7 +11,7 @@ index f4be0185c..925abbf1e 100644
  use starknet_api::transaction::fields::Proof;
  use starknet_proof_verifier::ProgramOutput;
  
-@@ -32,23 +32,54 @@ pub(crate) async fn prove(
+@@ -32,23 +32,72 @@ pub(crate) async fn prove(
      cairo_pie: CairoPie,
      precomputes: Arc<RecursiveProverPrecomputes>,
  ) -> Result<ProverOutput, ProvingError> {
@@ -40,11 +40,22 @@ index f4be0185c..925abbf1e 100644
 +                proof: Proof::from(out.proof),
 +                program_output: ProgramOutput::from(out.output_preimage),
 +            },
++            Err(error) if !large_prover_enabled() => {
++                return Err(ProvingError::ProverExecution(format!(
++                    "the run does not fit the prover ({n_steps} steps): {error}"
++                )));
++            }
 +            Err(error) => {
 +                tracing::info!(n_steps, %error, "small prover failed, proving with the large prover");
 +                prove_large(cairo_pie).await?
 +            }
 +        }
++    } else if !large_prover_enabled() {
++        return Err(if unsupported_builtins.is_empty() {
++            ProvingError::ProverExecution(format!("the run does not fit the prover ({n_steps} steps)"))
++        } else {
++            ProvingError::UnsupportedBuiltins { unsupported_builtins }
++        });
 +    } else {
 +        tracing::info!(n_steps, ?unsupported_builtins, "proving with the large prover");
 +        prove_large(cairo_pie).await?
@@ -60,6 +71,13 @@ index f4be0185c..925abbf1e 100644
  
 -    let proof_output = spawn_blocking_in_current_span(move || {
 -        privacy_recursive_prove(cairo_pie, precomputes).map_err(|e| e.to_string())
++/// `LARGE_PROVER=1`: fall back to the large prover. Off by default: upstream has not finished it (it
++/// needs over 32 GB, then refuses runs that do not use every component); a clear error lets the
++/// caller cut its batch in two at once.
++fn large_prover_enabled() -> bool {
++    std::env::var("LARGE_PROVER").is_ok_and(|v| v == "1")
++}
++
 +async fn prove_large(cairo_pie: CairoPie) -> Result<ProverOutput, ProvingError> {
 +    let out = spawn_blocking_in_current_span(move || {
 +        privacy_recursive_prove_large(cairo_pie).map_err(|e| e.to_string())

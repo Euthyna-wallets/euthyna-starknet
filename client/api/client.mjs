@@ -243,9 +243,18 @@ function memberApi(c) {
     /** The request's transaction on its chain: { status: pending | success | reverted, transfers }. */
     receipt: (id) => c.get(`/v1/member/requests/${id}/receipt`),
     quoteSwap: (swap) => c.post("/v1/member/swaps/quote", swap),
+    /** Several transactions in order, as one: proved together, signed together, sent in order. All
+     *  inside the role (`status: "refused"` otherwise, nothing sent). -> { id, status, requests } */
+    sendBatch: async (intents, { note, idempotencyKey } = {}) => {
+      if (!c.memberKey) throw new Error("memberKey required to sign requests");
+      const b = await c.post("/v1/member/batches", { intents, note }, { idempotencyKey });
+      if (b.status !== "awaiting_signature") return b;
+      return c.post(`/v1/member/batches/${b.id}/signatures`, { signatures: b.requests.map((r) => signStark(c.memberKey, r.signingHash)) });
+    },
+    batch: (id) => c.get(`/v1/member/batches/${id}`),
     /** `{ chain, sell: "USDC", buy: "ETH", amount: "100", slippagePercent? }`, start to finish: price,
-     *  wrap, approval, swap, unwrap, each one a request under the role. Outside the role nothing is
-     *  sent, unless `askOwners` (then the owners approve what is outside).
+     *  wrap, approval, swap, unwrap, in one batch. Outside the role nothing is sent, unless
+     *  `askOwners` (then step by step, the owners approve what is outside).
      *  `onProgress(state)`: { status, step, steps, quote } after each move. */
     swap: (swap, opts) => runSwap(api, swap, opts),
     wait: async (id, { timeoutMs = 900_000, everyMs = 4000 } = {}) => {
@@ -261,21 +270,60 @@ function memberApi(c) {
   return api;
 }
 
+/** a - b for decimal strings (18 decimals at most). */
+const minus = (a, b) => {
+  const raw = (x) => { const [i, f = ""] = String(x).split("."); return BigInt(i + f.padEnd(18, "0")); };
+  const d = raw(a) - raw(b);
+  const t = d.toString().padStart(19, "0");
+  return `${t.slice(0, -18)}.${t.slice(-18)}`.replace(/\.?0+$/, "") || "0";
+};
 const OVER = ["executed", "signed", "refused", "rejected", "failed"];
 
-async function runSwap(api, swap, { note, askOwners = false, onProgress = () => {}, everyMs = 4000, timeoutMs = 86_400_000 } = {}) {
+async function runSwap(api, swap, { note, askOwners = false, onProgress = () => {}, everyMs = 1500, timeoutMs = 86_400_000 } = {}) {
   const quote = await api.quoteSwap(swap);
   const steps = quote.steps.map(({ kind, label }) => ({ kind, label, status: "waiting" }));
   const state = { status: "running", step: null, sell: `${quote.sell.amount} ${quote.sell.symbol}`, buy: `about ${quote.buy.amount} ${quote.buy.symbol}`, chain: quote.chainName, quote, steps };
   const end = (patch) => { Object.assign(state, patch); onProgress(state); return state; };
   if (!quote.enough) return end({ status: "not_enough", reason: `the wallet holds ${quote.sell.balance} ${quote.sell.symbol}` });
-  // Every step against the role before the first one is sent (no approval for a swap it refuses).
-  const checked = await Promise.all(quote.steps.map((s) => api.check(s.intent)));
-  const refused = checked.map((r, i) => ({ step: steps[i].label, reason: r.reason, failed: (r.checks ?? []).filter((x) => !x.ok) })).filter((_, i) => checked[i].status !== "awaiting_signature");
-  if (refused.length && !askOwners) return end({ status: "outside_rules", refused, reason: `outside the role: ${refused.map((r) => `${r.step} (${r.reason})`).join("; ")}` });
-
   const until = Date.now() + timeoutMs;
   const pause = async (what) => { if (Date.now() > until) throw new Error(`${what}: no answer in time`); await sleep(everyMs); };
+  const received = (rc) => rc.transfers.filter((t) => t.direction === "in" && t.token.toLowerCase() === quote.buy.address.toLowerCase()).at(-1);
+
+  // All the steps together: the role takes the whole swap or nothing is sent.
+  const batch = await api.sendBatch(quote.steps.map((s) => s.intent), { note: note ?? `Swap ${state.sell} for ${quote.buy.symbol}` });
+  if (batch.status !== "refused") {
+    try {
+      let reqs = batch.requests;
+      const show = () => { reqs.forEach((r, i) => { if (steps[i].status !== "done") Object.assign(steps[i], { status: r.status, request: r.id, ...(r.transactionHash ? { transactionHash: r.transactionHash, explorer: r.explorer } : {}) }); }); end({ step: steps.find((x) => x.status !== "done")?.label ?? null }); };
+      show();
+      while (!reqs.every((r) => OVER.includes(r.status))) {
+        await pause("the swap");
+        reqs = (await api.batch(batch.id)).requests;
+        show();
+      }
+      const lost = reqs.findIndex((r) => r.status !== "executed");
+      if (lost >= 0) throw new Error(`${steps[lost].label}: ${reqs[lost].status} (${reqs[lost].reason ?? reqs[lost].broadcastError ?? "?"})`);
+      const receipts = [];
+      for (const [i, r] of reqs.entries()) {
+        let rc = await api.receipt(r.id);
+        while (rc.status === "pending") { await pause(steps[i].label); rc = await api.receipt(r.id); }
+        Object.assign(steps[i], { status: rc.status === "success" ? "done" : rc.status });
+        if (rc.status !== "success") throw new Error(`${steps[i].label}: the transaction ${rc.status} on ${quote.chainName}`);
+        receipts.push(rc);
+      }
+      const at = Math.max(steps.findIndex((x) => x.kind === "swap"), 0);
+      const got = steps[at].kind === "swap" ? received(receipts[at]) : null;
+      const total = got?.amount ?? quote.buy.amount;
+      const main = reqs[at];
+      return end({ status: "done", step: null, bought: `${total} ${quote.buy.symbol}`, ...(got && quote.buy.native ? { asWeth: minus(got.amount, quote.buy.minimum) } : {}), transactionHash: main.transactionHash, explorer: main.explorer });
+    } catch (e) {
+      return end({ status: "failed", reason: e.message });
+    }
+  }
+  const refused = batch.requests.map((r, i) => ({ step: steps[i].label, reason: r.reason, failed: (r.checks ?? []).filter((x) => !x.ok) })).filter((r) => r.failed.length);
+  if (!askOwners) return end({ status: "outside_rules", refused, reason: `outside the role: ${refused.map((r) => `${r.step} (${r.reason})`).join("; ")}` });
+
+  // The owners decide on what is outside: one step after the other.
   const run = async (i, intent) => {
     const step = steps[i];
     for (let attempt = 0; ; attempt++) {
@@ -310,7 +358,7 @@ async function runSwap(api, swap, { note, askOwners = false, onProgress = () => 
       if (s.kind === "unwrap" && raw) intent = { ...intent, args: [raw] };
       const { r, rc } = await run(i, intent);
       if (s.kind === "swap") {
-        const got = rc.transfers.filter((t) => t.direction === "in" && t.token.toLowerCase() === quote.buy.address.toLowerCase()).at(-1);
+        const got = received(rc);
         if (got) { bought = got.amount ?? bought; raw = got.amountRaw; }
       }
       if (s.kind === "swap" || !main) main = r;

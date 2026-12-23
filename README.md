@@ -108,9 +108,10 @@ from `starkware-libs/sequencer` `91dd392c` for the local CPU, RPC `api.zan.top` 
   Arbitrum Sepolia into that wallet. Proofs run with 4 threads here (memory: up to ~26 GB with 16).
 - **Agentic** (2026-12-23, `agentic_live.mjs`): over MCP, an admin agent writes a trading role and
   adds a trader; the owner approves; the trader swaps 0.0003 ETH -> 6.958309 USDC -> ETH on Uniswap
-  (Base Sepolia) with its key alone, each step proved and signed by NEAR. Online: 487 s for the
-  round trip, six transactions, about 80 s each (proof 29 s, NEAR 35 s). (Swaps `0xc5fb3817…af0f`,
-  `0x3508153a…d5e0`); a swap over its budget is stopped before anything is sent. Prover: sequencer
+  (Base Sepolia) with its key alone, proved and signed by NEAR; a swap over its budget is stopped
+  before anything is sent. A whole swap (three transactions) takes about 55 s online: one proof for
+  the three (2.3M steps, 14 s on 8 cores), signatures in parallel, state reads from a fast node
+  (swaps `0x2db2c3f6…097c`, `0x240dad69…4c0c`). One by one it took 4 minutes. Prover: sequencer
   `1e9fb7a3c` (StarkWare changed the proof circuit; proofs of the earlier build are refused).
 - **Owners of every kind** (2026-12-20): hub v9 `0x00c4bfea…2542`, shielded vaults `0x018f19ab…849f`,
   gate `0x01a0198a…14dc`, NEAR arm `signer-v11.euthyna-sn-377231.testnet` (keys deleted). A native

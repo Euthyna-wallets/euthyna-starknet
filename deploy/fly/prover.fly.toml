@@ -7,10 +7,11 @@ primary_region = "fra"
   dockerfile = "prover.Dockerfile"
 
 [env]
-  RPC_URL = "https://api.zan.top/public/starknet-sepolia/rpc/v0_10"
+  # The API's router: a fast node for reads, a full one for storage proofs (relayer/rpc_router.mjs).
+  RPC_URL = "http://euthyna-vault-api.internal:8791"
   CHAIN_ID = "SN_SEPOLIA"
   MAX_CONCURRENT_REQUESTS = "1"
-  RAYON_NUM_THREADS = "4"
+  RAYON_NUM_THREADS = "8"
   MALLOC_ARENA_MAX = "2"
   MALLOC_TRIM_THRESHOLD_ = "134217728"
 
@@ -28,5 +29,5 @@ primary_region = "fra"
     soft_limit = 1
 
 [[vm]]
-  size = "performance-4x"
+  size = "performance-8x"
   memory = "32gb"

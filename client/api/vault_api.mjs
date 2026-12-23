@@ -823,47 +823,156 @@ export class VaultApi {
     return requestView(this.request(req.id), this.chains);
   }
 
-  async runRequest(id) {
-    const req = this.request(id);
-    const m = this.store.get("members", req.memberId);
+  runRequest(id) {
+    return this.runGroup([id]);
+  }
+
+  /** Requests of one member proved together: each one's budget note follows the one before, inside
+   *  one proof; their signatures are asked together, their transactions sent in order. A group too
+   *  big for the prover is cut in two (and the size remembered). True: all published. */
+  async runGroup(ids) {
+    if (ids.length > (this.groupMax ?? Infinity)) return this.runHalves(ids);
+    const reqs = ids.map((id) => this.request(id));
+    const m = this.store.get("members", reqs[0].memberId);
+    const set = (id, patch) => this.store.update("requests", id, patch);
+    const keys = [];
     try {
       if (m.status !== "active") throw new Error(`member ${m.status}`);
       const leaf = m.leaf;
-      const tx = txFromJson(req.transaction);
       const doc = this.vault(m.vaultId);
       const role = this.store.get("roles", m.roleId);
       // Checked again on the latest note (an earlier request may have used the budget).
-      const r = this.check(doc, role, { tx, leaf });
-      if (!r.allowed) {
-        this.store.update("requests", req.id, { status: "refused", reason: r.checks.find((c) => !c.ok)?.label ?? "refused", checks: r.checks });
-        this.events.emit(m.vaultId, "request.refused", { request: req.id, member: m.id });
-        return;
+      const steps = this.checkChain(doc, role, leaf, reqs.map((r) => txFromJson(r.transaction)));
+      const bad = steps.findIndex((s) => !s.allowed);
+      if (bad >= 0) {
+        for (const [k, r] of reqs.entries()) {
+          const reason = k === bad || bad >= steps.length ? steps[bad].checks.find((c) => !c.ok)?.label ?? "refused" : "another step of the same batch is refused";
+          set(r.id, { status: "refused", reason, ...(steps[k] ? { checks: steps[k].checks } : {}) });
+          this.events.emit(m.vaultId, "request.refused", { request: r.id, member: m.id });
+        }
+        return false;
       }
-      const onChain = await this.chainNonce(req.from, tx.chainId).catch(() => null);
-      if (onChain !== null && Number(tx.nonce) < onChain) throw new Error(`nonce ${tx.nonce} was used meanwhile: send the request again`);
-      this.store.update("requests", req.id, { status: "proving" });
+      const first = steps[0].tx;
+      const onChain = await this.chainNonce(reqs[0].from, first.chainId).catch(() => null);
+      if (onChain !== null && Number(first.nonce) < onChain) throw new Error(`nonce ${first.nonce} was used meanwhile: send the request again`);
+      for (const r of reqs) set(r.id, { status: "proving" });
       const tree = g.permissionTree(leaf.permissions);
-      const newSalt = g.randomSalt();
       const vaultId = sh.vaultId(doc.state.idSeed);
+      const [chainId, roles] = await Promise.all([this.gate.chainId(), this.gate.roleTree()]);
+      const salts = steps.map(() => g.randomSalt());
       // Watched before it is published: the relayer must not pass its block before knowing it.
-      const path = v.walletPath({ vault: vaultId, walletSecret: leaf.walletSecret, domain: 0n, chain: tx.chainId });
-      const { key } = this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx } });
-      const q = g.roleRequest({ chainId: await this.gate.chainId(), gate: this.gate.address, role: { vault: vaultId, publicKey: leaf.publicKey, policy: leaf.policy, walletSecret: leaf.walletSecret, roleSecret: leaf.roleSecret, epoch: leaf.epoch }, index: leaf.index, tree: await this.gate.roleTree(), tx, note: leaf.note, newSalt, permission: tree.witness(r.permission.index), signature: req.signature });
-      let entry;
-      try {
-        entry = await this.gate.submit(q);
-      } catch (e) {
-        this.relayer.pending?.delete(key);
-        throw e;
-      }
-      const note = g.nextBudgetNote({ note: leaf.note, period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: r.charged, now: entry.provedAt, newSalt });
+      for (const { tx } of steps) keys.push(this.relayer.expect({ path: v.walletPath({ vault: vaultId, walletSecret: leaf.walletSecret, domain: 0n, chain: tx.chainId }), domain: 0n, foreign: { evmTx: tx }, after: keys.at(-1) }).key);
+      const notesAt = (now) => {
+        const notes = [leaf.note];
+        for (const [k, s] of steps.entries()) notes.push(g.nextBudgetNote({ note: notes[k], period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: s.charged, now, newSalt: salts[k] }));
+        return notes;
+      };
+      const build = (now) => {
+        const notes = notesAt(now);
+        return steps.map((s, k) => g.roleRequest({ chainId, gate: this.gate.address, role: { vault: vaultId, publicKey: leaf.publicKey, policy: leaf.policy, walletSecret: leaf.walletSecret, roleSecret: leaf.roleSecret, epoch: leaf.epoch }, index: leaf.index, tree: roles, tx: s.tx, note: notes[k], newSalt: salts[k], permission: tree.witness(s.permission.index), signature: reqs[k].signature }));
+      };
+      const out = await this.gate.submitMany(build);
+      const note = notesAt(out.provedAt).at(-1);
       this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, note } }));
-      const starknetBlock = await this.gate.blockOf?.(entry.transactionHash).catch(() => null);
-      this.store.update("requests", req.id, { status: "published", starknetTransaction: entry.transactionHash, starknetBlock: starknetBlock ?? null, requestKey: key, chargedUsd: r.chargedUsd });
+      const starknetBlock = (await this.gate.blockOf?.(out.transactionHash).catch(() => null)) ?? null;
+      for (const [k, r] of reqs.entries()) set(r.id, { status: "published", starknetTransaction: out.transactionHash, starknetBlock, requestKey: keys[k], chargedUsd: steps[k].chargedUsd, ...(k ? { after: keys[k - 1] } : {}) });
+      this.relayer.poll?.({ background: true })?.catch?.(() => {});
+      return true;
     } catch (e) {
-      this.store.update("requests", req.id, { status: "failed", reason: String(e.message ?? e).slice(0, 300) });
-      this.events.emit(m.vaultId, "request.failed", { request: req.id, member: m.id, error: String(e.message ?? e).slice(0, 300) });
+      for (const key of keys) this.relayer.pending?.delete(key);
+      if (ids.length > 1 && e.fromProver && !/unreachable/.test(e.message)) {
+        this.groupMax = ids.length - 1;
+        this.log(`${ids.length} requests do not fit one proof (${String(e.message).slice(0, 120)}): in two`);
+        return this.runHalves(ids);
+      }
+      for (const r of reqs) {
+        set(r.id, { status: "failed", reason: String(e.message ?? e).slice(0, 300) });
+        this.events.emit(m.vaultId, "request.failed", { request: r.id, member: m.id, error: String(e.message ?? e).slice(0, 300) });
+      }
+      return false;
     }
+  }
+
+  async runHalves(ids) {
+    const half = Math.ceil(ids.length / 2);
+    if (await this.runGroup(ids.slice(0, half))) return this.runGroup(ids.slice(half));
+    for (const id of ids.slice(half)) this.store.update("requests", id, { status: "failed", reason: "the step before it did not go through" });
+    return false;
+  }
+
+  /** `check` of transactions one after another: each counts on the budget the previous ones leave. */
+  checkChain(doc, role, leaf, txs) {
+    const now = BigInt(Math.floor(this.now() / 1000));
+    let note = leaf.note;
+    const out = [];
+    for (const tx of txs) {
+      const r = this.check(doc, role, { tx, leaf: { ...leaf, note } });
+      out.push({ ...r, tx });
+      if (!r.allowed) break;
+      note = g.nextBudgetNote({ note, period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: r.charged, now, newSalt: 0n });
+    }
+    return out;
+  }
+
+  /** Several transactions of a member, in order, as one: all inside its role or none is taken.
+   *  The answer lists them with what to sign (`signingHash` of each). */
+  async createBatch(member, body) {
+    const m = this.store.get("members", member.id);
+    if (m.status !== "active") throw unprocessable("member_inactive", `member ${m.status}`);
+    const intents = body.intents;
+    if (!Array.isArray(intents) || !intents.length || intents.length > 10) throw bad("intents: 1 to 10, in order");
+    if (new Set(intents.map((x) => Number(x?.chain))).size > 1) throw bad("intents: on one chain");
+    if (intents.some((x) => x?.type === "bank_payout")) throw bad("intents: transfers and calls only");
+    const doc = this.vault(m.vaultId);
+    const role = this.store.get("roles", m.roleId);
+    const from = role.wallet.address;
+    const first = await this.intents.build(doc.id, intents[0], { from, minNonce: this.nextNonce(from, Number(intents[0].chain)) });
+    const built = [first, ...(await Promise.all(intents.slice(1).map((x, k) => this.intents.build(doc.id, x, { from, minNonce: Number(first.tx.nonce) + k + 1 }))))];
+    built.forEach((b, k) => { b.tx.nonce = Number(first.tx.nonce) + k; });
+    const steps = this.checkChain(doc, role, m.leaf, built.map((b) => b.tx));
+    const chainId = await this.gate.chainId();
+    const allowed = steps.length === built.length && steps.every((s) => s.allowed);
+    const id = newId("bat");
+    const reqs = built.map(({ tx, view }, k) => {
+      const s = steps[k];
+      const reason = s ? s.checks.find((c) => !c.ok)?.label ?? null : "a step before it is refused";
+      return {
+        id: newId("req"), vaultId: doc.id, memberId: m.id, roleId: role.id, from, transaction: txJson(tx), details: view, note: body.note ?? null, batch: { id, index: k, size: built.length },
+        checks: s?.checks ?? [], permission: s?.permission ? { index: s.permission.index, label: s.permission.label } : null, chargedUsd: s?.chargedUsd ?? "0", charged: s?.charged ?? 0n,
+        status: allowed ? "awaiting_signature" : "refused", reason,
+        signingHash: hex(g.roleRequestHash({ chainId, gate: this.gate.address, leaf: m.leaf.leaf, payloadHash: payloadTargets({ evm: tx }).digest })), createdAt: new Date(this.now()).toISOString(),
+      };
+    });
+    if (allowed && !body.dryRun) {
+      for (const r of reqs) {
+        this.store.put("requests", r);
+        this.events.emit(doc.id, "request.created", { request: r.id, member: m.id, reason: null });
+      }
+      this.store.update("members", m.id, { lastRequestAt: reqs[0].createdAt });
+    }
+    return { id, status: allowed ? "awaiting_signature" : "refused", requests: reqs.map((r) => requestView(r, this.chains)) };
+  }
+
+  batch(member, id) {
+    const reqs = this.store.list("requests", (r) => r.batch?.id === id && r.memberId === member.id).sort((a, b) => a.batch.index - b.batch.index);
+    if (!reqs.length) throw notFound("batch");
+    return reqs;
+  }
+
+  batchView(member, id) {
+    return { id, requests: this.batch(member, id).map((r) => requestView(r, this.chains)) };
+  }
+
+  /** `signatures`: one `{ r, s }` per request, over its `signingHash`. */
+  signBatch(member, id, signatures) {
+    const reqs = this.batch(member, id);
+    const m = this.store.get("members", member.id);
+    if (reqs.some((r) => r.status !== "awaiting_signature")) throw conflict("this batch is not waiting for signatures");
+    if (!Array.isArray(signatures) || signatures.length !== reqs.length || reqs.some((r, k) => !signatures[k] || !verifyStark(m.publicKey, r.signingHash, signatures[k]))) throw unprocessable("bad_signature", "signatures: one { r, s } of the member's key per request, over its signingHash");
+    reqs.forEach((r, k) => this.store.update("requests", r.id, { status: "queued", signature: { r: hex(signatures[k].r), s: hex(signatures[k].s) } }));
+    const run = (this.memberQueues.get(m.id) ?? Promise.resolve()).then(() => this.runGroup(reqs.map((r) => r.id))).catch(() => {});
+    this.memberQueues.set(m.id, run);
+    return this.batchView(member, id);
   }
 
   // ------------------------------------------------------------------ payees
@@ -971,7 +1080,7 @@ export class VaultApi {
       if (!m?.leaf || !doc) continue;
       const tx = txFromJson(r.transaction);
       const path = v.walletPath({ vault: sh.vaultId(doc.state.idSeed), walletSecret: m.leaf.walletSecret, domain: 0n, chain: tx.chainId });
-      this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx } });
+      this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx }, after: r.after });
       // The relayer looks again from the request's block.
       const block = r.starknetBlock ?? (await this.gate.blockOf?.(r.starknetTransaction).catch(() => null));
       if (block !== null && block !== undefined) this.relayer.cursor = Math.min(this.relayer.cursor ?? block, block);
