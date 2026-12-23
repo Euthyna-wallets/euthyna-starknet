@@ -7,7 +7,7 @@ import * as eg from "../email_guardian.mjs";
 
 const pem = fs.readFileSync(new URL("../test/fixtures/dkim-test-key.pem", import.meta.url), "utf8");
 const DIGEST = 0x4a3b2c1d0e0f00112233445566778899aabbccddeeff00112233445566778n;
-export async function signedEmail(digest = DIGEST, from = "Alice <alice@example.com>", subject = `Euthyna recovery ${eg.approvalSubject(digest)}`) {
+export async function signedEmail(digest = DIGEST, from = "Alice <alice@example.com>", subject = eg.approvalSubject(digest)) {
   const message = [
     `From: ${from}`,
     "To: recovery@euthyna.io",

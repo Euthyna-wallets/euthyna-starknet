@@ -13,6 +13,10 @@
 //   const r = await agent.member.send({ type: "transfer", chain: 8453, asset: "USDC", amount: "50", to: "pay_…" });
 //   await agent.member.wait(r.id);                                // executed | refused | failed
 import { ec, hash } from "starknet";
+import { decodeFunctionData, encodeFunctionData, erc20Abi, parseAbiItem, parseUnits } from "viem";
+import { roleRequestHash } from "../gate.mjs";
+import { payloadTargets } from "../role_payloads.mjs";
+import { checkApproval } from "../verify.mjs";
 
 export class EuthynaError extends Error {
   constructor(status, body) {
@@ -44,6 +48,36 @@ export function memberKeyFromSignature(signatureHex) {
 export function signStark(privateKey, felt) {
   const sig = ec.starkCurve.sign(`0x${BigInt(felt).toString(16)}`, privateKey);
   return { r: `0x${sig.r.toString(16)}`, s: `0x${sig.s.toString(16)}` };
+}
+
+/** A member signs what it asked for, not what it is told: the hash is computed here from the
+ *  transaction the service built, and the transaction compared with the intent. `about`: { chainId,
+ *  gate, leaf } of the role (`member.me()`). Returns the hash to sign. */
+export function requestHash(intent, r, about) {
+  const t = r.transaction;
+  const tx = { ...t, value: BigInt(t.value), gas: BigInt(t.gas), maxFeePerGas: BigInt(t.maxFeePerGas), maxPriorityFeePerGas: BigInt(t.maxPriorityFeePerGas) };
+  const wrong = (what) => { throw new Error(`the service built another transaction than asked (${what}): not signed`); };
+  const low = (x) => String(x ?? "").toLowerCase();
+  const isAddress = (x) => /^0x[0-9a-fA-F]{40}$/.test(String(x));
+  if (Number(tx.chainId) !== Number(intent.chain ?? intent.transaction?.chainId ?? tx.chainId)) wrong("network");
+  if (intent.type === "call") {
+    if (low(tx.to) !== low(intent.to)) wrong("contract");
+    const fn = intent.function ? parseAbiItem(`function ${intent.function.replace(/^function\s+/, "")}`) : null;
+    if (low(tx.data) !== low(fn ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: intent.args ?? [] }) : intent.data)) wrong("call");
+    if (tx.value !== BigInt(intent.valueRaw ?? parseUnits(String(intent.value ?? 0), 18))) wrong("value");
+  }
+  if (intent.type === "transfer") {
+    const token = tx.data !== "0x";
+    const { args: [to, amount] } = token ? decodeFunctionData({ abi: erc20Abi, data: tx.data }) : { args: [tx.to, tx.value] };
+    if (isAddress(intent.to) && low(to) !== low(intent.to)) wrong("recipient");
+    if (isAddress(intent.asset) && low(tx.to) !== low(intent.asset)) wrong("token");
+    if (token && tx.value !== 0n) wrong("value");
+    const asked = intent.amountRaw !== undefined ? BigInt(intent.amountRaw) : !token ? parseUnits(String(intent.amount), 18) : null;
+    if (asked !== null && asked !== amount) wrong("amount");
+  }
+  const digest = roleRequestHash({ chainId: about.chainId, gate: about.gate, leaf: about.leaf, payloadHash: payloadTargets({ evm: tx }).digest });
+  if (BigInt(r.signingHash) !== digest) wrong("hash");
+  return `0x${digest.toString(16)}`;
 }
 
 export class EuthynaClient {
@@ -142,11 +176,18 @@ export class EuthynaClient {
       get: (id) => this.get(`${base}/${id}`),
       /** What it does, in words, and why the owners are asked. */
       explain: (id) => this.get(`${base}/${id}/explanation`),
-      /** `account`: the owner's signer ({ address, signMessage }); signs the proposal's digest. */
-      approve: async (id, account) => {
-        const p = await api.get(id);
-        const signature = await account.signMessage({ message: { raw: p.digest } });
-        return this.post(`${base}/${id}/approvals`, { address: account.address, signature });
+      /** All an approval commits to: for `checkApproval` (verify.mjs). */
+      signing: (id) => this.get(`${base}/${id}/signing`),
+      /** `account`: the owner's signer ({ address, signTypedData } or { address, signMessage }, as a
+       *  viem account). What it signs is computed here, from the action itself. `pinned`: { chainId,
+       *  contract } to check against (Starknet's chain and the vaults contract). */
+      approve: async (id, account, pinned = {}) => {
+        const [p, signing] = await Promise.all([api.get(id), api.signing(id)]);
+        const chainId = pinned.chainId ?? signing.chainId;
+        const { ok, problems, digest, typedData } = checkApproval({ signing, vault, chainId: typeof chainId === "object" ? chainId.$n : chainId, contract: pinned.contract ?? signing.contract?.$n ?? signing.contract, shown: p });
+        if (!ok) throw new Error(`not signed: ${problems.join(" ")}`);
+        const signature = account.signTypedData ? await account.signTypedData(typedData) : await account.signMessage({ message: { raw: digest } });
+        return this.post(`${base}/${id}/approvals`, { address: account.address, signature, ...(account.signTypedData ? { typed: true } : {}) });
       },
       addApproval: (id, address, signature) => this.post(`${base}/${id}/approvals`, { address, signature }),
       cancel: (id) => this.post(`${base}/${id}/cancel`),
@@ -169,7 +210,8 @@ export class EuthynaClient {
   owners(vault) {
     return {
       change: (body) => this.post(`/v1/vaults/${vault}/owners/changes`, body),
-      cancelChange: () => this.post(`/v1/vaults/${vault}/owners/changes/cancel`),
+      /** `what`: "change" (the owners') or "recovery" (the guardians'); default: the one that waits. */
+      cancelChange: (what) => this.post(`/v1/vaults/${vault}/owners/changes/cancel`, what ? { what } : {}),
       recover: (body) => this.post(`/v1/vaults/${vault}/recovery`, body),
     };
   }
@@ -232,6 +274,12 @@ export class EuthynaClient {
 }
 
 function memberApi(c) {
+  /** What the member's requests are bound to (its role's leaf; it changes when the owners change the role). */
+  const about = async () => (await c.get("/v1/member")).signing;
+  const signed = async (intents, reqs) => {
+    const it = await about();
+    return reqs.map((r, i) => signStark(c.memberKey, requestHash(intents[i], r, it)));
+  };
   const api = {
     me: () => c.get("/v1/member"),
     balances: (chain) => c.get(`/v1/member/balances${q({ chain })}`),
@@ -242,7 +290,7 @@ function memberApi(c) {
       if (!c.memberKey) throw new Error("memberKey required to sign requests");
       const r = await c.post("/v1/member/requests", { intent, note }, { idempotencyKey });
       if (r.status !== "awaiting_signature") return r;
-      return c.post(`/v1/member/requests/${r.id}/signature`, signStark(c.memberKey, r.signingHash));
+      return c.post(`/v1/member/requests/${r.id}/signature`, (await signed([intent], [r]))[0]);
     },
     sign: (id, signingHash) => c.post(`/v1/member/requests/${id}/signature`, signStark(c.memberKey, signingHash)),
     requests: (params) => c.get(`/v1/member/requests${q(params)}`),
@@ -256,7 +304,7 @@ function memberApi(c) {
       if (!c.memberKey) throw new Error("memberKey required to sign requests");
       const b = await c.post("/v1/member/batches", { intents, note }, { idempotencyKey });
       if (b.status !== "awaiting_signature") return b;
-      return c.post(`/v1/member/batches/${b.id}/signatures`, { signatures: b.requests.map((r) => signStark(c.memberKey, r.signingHash)) });
+      return c.post(`/v1/member/batches/${b.id}/signatures`, { signatures: await signed(intents, b.requests) });
     },
     batch: (id) => c.get(`/v1/member/batches/${id}`),
     /** `{ chain, sell: "USDC", buy: "ETH", amount: "100", slippagePercent? }`, start to finish: price,

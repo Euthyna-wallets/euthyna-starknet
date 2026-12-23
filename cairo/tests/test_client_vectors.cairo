@@ -4,7 +4,8 @@ use core::num::traits::Bounded;
 use core::poseidon::poseidon_hash_span;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
 use euthyna_starknet::gate_policy::{
-    BudgetRule, Erc20Limit, EthStateCondition, GatePolicy, gate_policy_commitment,
+    BudgetRule, ChainRule, Erc20Limit, EthStateCondition, GatePolicy, PriceRule,
+    gate_policy_commitment,
 };
 use euthyna_starknet::role_gate::{
     BudgetNote, BudgetNote as RoleBudgetNote, agent_request_hash, budget_note_commitment,
@@ -45,7 +46,10 @@ fn transfer_data() -> ByteArray {
 fn test_js_encoders_match_cairo() {
     let policy = GatePolicy {
         expires_at: 1_800_003_600,
-        chain_ids: array![11155111, 84532].span(),
+        chains: array![
+            ChainRule { id: 11155111, native: 0 }, ChainRule { id: 84532, native: 0 },
+        ]
+            .span(),
         max_value: 0,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
@@ -60,6 +64,11 @@ fn test_js_encoders_match_cairo() {
             .span(),
         erc20_recipients: array![addr(0x2222222222222222222222222222222222222222)].span(),
         budget: BudgetRule { period: 86400, limit: 15 * USDC },
+        prices: array![
+            PriceRule { pair: 'ETH/USD', reference: 3_000_000_000_000_000_000_000 },
+            PriceRule { pair: 0, reference: 3_850_000_000_000 },
+        ]
+            .span(),
         conditions: array![
             EthStateCondition {
                 chain_id: 1,
@@ -79,7 +88,7 @@ fn test_js_encoders_match_cairo() {
     };
     assert_eq!(
         gate_policy_commitment(@policy),
-        0x1edfc839cdeb1d3be037137b8775ae763c364b5977bc174ad67aa204abf50f6,
+        0x5c314a67d304aced72ffda5de9580701d080cc0a2f39e9efd4905beccbc5863,
     );
 
     let tx = Eip1559Tx {
@@ -317,31 +326,37 @@ fn test_js_shielded_encoders_match_cairo() {
         recovery_delay: 604800,
     };
     let state = sh::VaultState {
-        id_seed: 0x5eed,
+        id: 0x1d,
+        seed: 0x5eed,
         config,
         nonce: 3,
-        pending_kind: 1,
-        pending_hash: 0x77,
-        pending_after: 1800000000,
-        salt: 0x88,
+        change: 0x77,
+        change_after: 1800000000,
+        recovery: 0x88,
+        recovery_after: 1800000001,
     };
     assert_eq!(
         sh::state_commitment(@state),
-        0x36dd1affc1fc027ead9fcd184805ec48daf12799157fcfaebca08369e30931
+        0x203456128255b9ee5810fa660bcc87e9b54f9d1256a52cb06f6ecdaf8ab11d8,
     );
     assert_eq!(
-        sh::state_nullifier(0x5eed, 3),
-        0x747ffe144614233b64d91da418965de82eae19e60a8f603dd75d8dbb0fab179
+        sh::state_nullifier(0x5eed, 0x1d, 3),
+        0x5db6a58a970121e2e9afa14bd3803fbcd24c26d4d71c49b8dab4a0f4079c81c,
     );
     assert_eq!(
-        sh::vault_id(0x5eed), 0x1f74f3111267bf747098f847e41a8cf76ceed48a8d723e7d857ddce3c2f0743
+        sh::vault_id(0x5eed, @config),
+        0x3a370267bdcf74b867ccba687885b48e036388a134ee3cb182be825d9c2c186,
     );
     assert_eq!(
-        sh::config_hash(@config), 0x79100d047ebb1e43195bccde89fb345d182075482ac7cd2d7559b3de94b141c
+        sh::state_commitment(@sh::first_state(0x5eed, config)),
+        0x59b063658adc0294b8522feb236b3db0d01f93623699e661c3425340addebee,
+    );
+    assert_eq!(
+        sh::config_hash(@config), 0x93d13c8433882bcfe9725bb610380995479d632f7f3b052e032502d92f934d,
     );
     assert_eq!(
         sh::recovery_hash(owners, 1),
-        0xedb37bbe998216b78a7d7ba95300a1a557e012809a2f75a47b0adb118ecc26
+        0x7a2deac7762624cbcc54c90078c47b292c1f772bcaed1d223c73d5c93298070,
     );
     let mut payload: ByteArray = Default::default();
     payload.append_word(0x7e621e2084d8ba6d19adda0aefc5c135, 16);
@@ -350,26 +365,29 @@ fn test_js_shielded_encoders_match_cairo() {
         sh::ShieldedAction::SignForeign((0x11, 0, 8453, payload)),
         sh::ShieldedAction::RegisterRole((0x22, 0x33, 0x44)),
         sh::ShieldedAction::SetRole((5, 0x44, 0, 0)), sh::ShieldedAction::ProposeConfig(config),
-        sh::ShieldedAction::ProposeRecovery((owners, 1)), sh::ShieldedAction::CancelPending,
-        sh::ShieldedAction::ApplyPending(config),
+        sh::ShieldedAction::ProposeRecovery((owners, 1)), sh::ShieldedAction::CancelChange,
+        sh::ShieldedAction::CancelRecovery, sh::ShieldedAction::ApplyConfig(config),
+        sh::ShieldedAction::ApplyRecovery((owners, 1)),
     ];
     let expected = array![
-        0x324a4c80cd1ef253682774e5f0759debb2bddf921a082e65935703b73b750d5,
-        0x7018c7ce041fdc6d82ba122598bba7e6789c07ca3709cbf97c084afaba9ea59,
-        0x51f90af95ed8a04c0609e29f9a120ddb4bf1f67da59864c91ca1b7703623996,
-        0x32dbd870a9867765370c8270b7af03083afd9336c2f0d979462eb65a2e482c2,
-        0x6ebfeafbf4f79abb84439b6eb45c09394e34002a7c040baca8da46d262225fb,
-        0x54cc3b7c0ba849623da8f063f4daa76f632e3c10d3b64a27b9240dcb8d936ce,
-        0xf8a4ba546f50955cd9aff1ebd6c573731cc7b52d27560ef878d44072d5fcf5
+        0x4c5a15a36824ed78487b3e6a1c0a2ce15eec97c5419c51ccb23d1536caca341,
+        0x469c72c2121dcda7da72c6e0bd09dd67889b9527824cca5a96db92dd5d97065,
+        0x791eecbc227d8a75f5b13bf5b89e72615182242cdd1fce75de37e50b869f594,
+        0x46b560a5fda3615a88e5ffb0467cc3510e9e251243566209ec5f6f1c36565a4,
+        0x3b4b74806e3bb651a304d21e15fbcb3115fc461ef6f5ac8178470b27486d26b,
+        0x69cb653e285f1b1d79ad049724e0d2e5726631db8396cb5eaf9d8f535d3a593,
+        0x2e9a936dfaddba1ada6ad6ffdc45cb22db250a6d83ac753d693d32c0c7c4a15,
+        0x6e418f539343a94ccebe696c7f1d1c93e51f2f50c4d14cb87a2474ace710c2,
+        0x77a23444668dee21bdd1e097dd9bc964b85b2d7cf3b45f86cc71a12b10553a0,
     ];
     let mut i = 0;
-    while i != 7 {
+    while i != 9 {
         assert_eq!(sh::action_hash(actions.at(i)), *expected.at(i));
         i += 1;
     }
     assert_eq!(
         sh::approval_digest('SN_SEPOLIA', 0x1234.try_into().unwrap(), 0x99, 0xaa),
-        0x73722b5ec69b9010e2fb88a52b024286ef5c4fce24407d9d19e2a0c9faba52c,
+        0x5a60fd311b063f89baf2551e3beb493552bf1d3a8d82a4e303fd5d055b0502c,
     );
     assert_eq!(
         sh::leaf_owner_tag(0x5eed, 0x44),

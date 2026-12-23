@@ -5,20 +5,25 @@ import { encodeAbiParameters, encodeFunctionData, keccak256, parseAbiItem, toHex
 import * as P from "../protocols/index.mjs";
 import * as g from "../gate.mjs";
 import * as rp from "../role_payloads.mjs";
-import { checkCall, checkTyped, checkSolana } from "../permissions/evaluate.mjs";
+import { checkCall, checkTyped, checkSolana, feeCharge, priceIn } from "../permissions/evaluate.mjs";
 import { base58Decode } from "../mpc.mjs";
 import { bytesToHex } from "../bytes.mjs";
 
 const ME = "0x1111111111111111111111111111111111111111";
 const THIEF = "0x6666666666666666666666666666666666666666";
 const BASE = 8453;
-const T = P.tokenList(BASE, ["USDC", "WETH"], { WETH: 3000_000_000 });
+const book = new P.PriceBook();
+const T = P.tokenList(BASE, ["USDC", "WETH"], { WETH: "3000" }, book); // price 0: ETH
+book.index("SOL", { usd: "150" }); // price 1
+const prices = book.rules.map((r) => r.reference);
+const context = { self: ME, prices, coin: prices[0] };
 const [USDC, WETH] = T;
 const cases = [];
 const evmCase = (name, perm, fn, args, value = 0n) => {
   const data = encodeFunctionData({ abi: [parseAbiItem(`function ${fn}`)], args });
-  const r = checkCall(perm, { chainId: perm.chainId, to: perm.target, value, data }, ME);
-  cases.push({ name, perm, payload: { evm: { chainId: perm.chainId, nonce: 0, to: perm.target, value, data, gas: 100000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } }, ok: r.ok, charged: r.charged ?? 0n });
+  const tx = { chainId: perm.chainId, nonce: 0, to: perm.target, value, data, gas: 100000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1n };
+  const r = checkCall(perm, tx, context);
+  cases.push({ name, perm, payload: { evm: tx }, ok: r.ok, charged: (r.charged ?? 0n) + feeCharge(tx, prices[0]) });
 };
 const uni = P.evm.uniswap({ chainId: BASE, tokensIn: T, tokensOut: T })[0];
 const SWAP = "exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96) params)";
@@ -33,7 +38,7 @@ const acr = P.evm.across({ chainId: BASE, tokens: [USDC], destinations: [{ chain
 const AFN = "depositV3(address depositor,address recipient,address inputToken,address outputToken,uint256 inputAmount,uint256 outputAmount,uint256 destinationChainId,address exclusiveRelayer,uint32 quoteTimestamp,uint32 fillDeadline,uint32 exclusivityParameter,bytes message)";
 evmCase("across_ok", acr, AFN, [ME, ME, USDC.address, USDC.address, 8_000_000n, 1n, 42161n, zeroAddress, 1, 2, 0, "0x"]);
 evmCase("across_thief", acr, AFN, [ME, THIEF, USDC.address, USDC.address, 8_000_000n, 1n, 42161n, zeroAddress, 1, 2, 0, "0x"]);
-const lido = P.evm.lido({ maxEth: 10n ** 19n, ethPriceMicroUsd: 3_000_000_000n })[0];
+const lido = P.evm.lido({ maxEth: 10n ** 19n })[0];
 evmCase("lido_stake", lido, "submit(address _referral)", [zeroAddress], 2n * 10n ** 18n);
 // Pendle with the real ABI (dynamic structs: MATCHES).
 const pen = P.evm.pendle({ chainId: BASE, markets: [THIEF], tokens: T })[0];
@@ -45,7 +50,7 @@ evmCase("pendle_aggregator", pen, PFN, pargs(ME, THIEF));
 const cow = P.offchain.cow({ chainId: BASE, tokensIn: T, tokensOut: T })[0];
 const order = (receiver) => encodeAbiParameters(["bytes32", "address", "address", "address", "uint256", "uint256", "uint32", "bytes32", "uint256", "bytes32", "bool", "bytes32", "bytes32"].map((type) => ({ type })), [toHex(cow.typeHash, { size: 32 }), WETH.address, USDC.address, receiver, 2n * 10n ** 16n, 1n, 2000000000, `0x${"00".repeat(32)}`, 0n, keccak256(toHex("sell")), false, keccak256(toHex("erc20")), keccak256(toHex("erc20"))]);
 for (const [name, recv] of [["cow_ok", zeroAddress], ["cow_thief", THIEF]]) {
-  const r = checkTyped(cow, { domainSeparator: cow.domainSeparator, encoded: order(recv) }, ME);
+  const r = checkTyped(cow, { domainSeparator: cow.domainSeparator, encoded: order(recv) }, context);
   cases.push({ name, perm: cow, payload: { typed: { chainId: BASE, domainSeparator: cow.domainSeparator, encoded: order(recv) } }, ok: r.ok, charged: r.charged ?? 0n });
 }
 // Jupiter route (Solana, in_amount from the end).
@@ -58,15 +63,18 @@ for (const [name, dest] of [["jupiter_ok", hx(P.solana.ata(me, P.solana.MINTS.SO
   const ixData = `${P.solana.anchorDiscriminator("route")}02000000aabbccdd${tail(5_000_000n)}`;
   const message = rp.solanaMessage({ keys, header: [1, 0, 4], instructions: [{ program: 4, accounts: [3, 0, 1, 2, 4, 5, 4, 6, 4], data: ixData }] });
   const accounts = [3, 0, 1, 2, 4, 5, 4, 6, 4].map((i) => BigInt(`0x${keys[i]}`));
-  const r = checkSolana(jup, { program: BigInt(`0x${keys[4]}`), accounts, data: ixData });
-  cases.push({ name, perm: jup, payload: { solana: { cluster: "solana", message } }, ok: r.ok, charged: r.charged ?? 0n });
+  const r = checkSolana(jup, { program: BigInt(`0x${keys[4]}`), accounts, data: ixData }, context);
+  // One signature: 5,000 lamports.
+  cases.push({ name, perm: jup, payload: { solana: { cluster: "solana", message } }, ok: r.ok, charged: (r.charged ?? 0n) + priceIn(5000n, prices[1], 9) });
 }
 
 const felts = (xs) => xs.map((x) => `0x${BigInt(x).toString(16)}`).join(", ");
 let out = `// Generated by client/scripts/protocol_vectors.mjs: the protocol presets (client/protocols) give the
 // same answer and charge in Cairo as in client/permissions/evaluate.mjs.
 use euthyna_starknet::conditions::{AnyPermission, PermissionWitness, permission_leaf};
-use euthyna_starknet::gate_policy::{BudgetRule, GatePolicy};
+use euthyna_starknet::gate_policy::{
+    BudgetRule, ChainRule, GatePolicy, PriceRule, reference_prices,
+};
 use euthyna_starknet::payloads::{RolePayload, check_payload};
 
 fn run(permission: Span<felt252>, payload: Span<felt252>) -> u256 {
@@ -76,13 +84,21 @@ fn run(permission: Span<felt252>, payload: Span<felt252>) -> u256 {
     let payload = Serde::<RolePayload>::deserialize(ref q).unwrap();
     let policy = GatePolicy {
         expires_at: 3_000_000_000,
-        chain_ids: array![1, 8453].span(),
+        chains: array![
+            ChainRule { id: 1, native: 0 }, ChainRule { id: 8453, native: 0 },
+            ChainRule { id: 'solana', native: 1 },
+        ]
+            .span(),
         max_value: 10_000_000_000_000_000_000,
         max_gas_cost: 10_000_000_000_000_000_000,
         allowed_targets: array![].span(),
         erc20_limits: array![].span(),
         erc20_recipients: array![].span(),
         budget: BudgetRule { period: 0, limit: 0 },
+        prices: array![
+            PriceRule { pair: 0, reference: ${prices[0]} }, PriceRule { pair: 0, reference: ${prices[1]} },
+        ]
+            .span(),
         conditions: array![].span(),
         permissions_root: permission_leaf(@permission),
         permissions_depth: 0,
@@ -91,7 +107,7 @@ fn run(permission: Span<felt252>, payload: Span<felt252>) -> u256 {
         salt: 1,
     };
     let (_, _, charged) = check_payload(
-        @policy, @payload, array![PermissionWitness { permission, index: 0, siblings: array![].span() }].span(), 1_000_000,
+        @policy, @payload, array![PermissionWitness { permission, index: 0, siblings: array![].span() }].span(), 1_000_000, reference_prices(@policy),
     );
     charged
 }

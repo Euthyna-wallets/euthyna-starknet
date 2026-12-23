@@ -3,6 +3,7 @@
 //   Euthyna-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>
 // retried with backoff (1 min, 5 min, 30 min, 2 h, 12 h) until a 2xx.
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import { bad } from "./http.mjs";
 import { newId } from "./store.mjs";
 
@@ -12,7 +13,7 @@ export const EVENT_TYPES = [
   "request.created", "request.refused", "request.escalated", "request.rejected", "request.executed", "request.failed",
   "role.updated", "member.added", "member.removed", "member.paused",
   "payee.created", "payee.updated", "payee.deleted", "payee.proposed", "payee.confirmed",
-  "vault.created", "owners.changed", "bank.opened", "guardian.verified", "api_key.created", "api_key.revoked",
+  "vault.created", "owners.changed", "recovery.started", "bank.opened", "guardian.verified", "guardian.key_changed", "api_key.created", "api_key.revoked",
 ];
 const BACKOFF = [60, 300, 1800, 7200, 43200];
 
@@ -27,9 +28,23 @@ export function verifyWebhook({ secret, header, body, now = Date.now(), toleranc
   return want.length === parts.v1.length && crypto.timingSafeEqual(Buffer.from(want), Buffer.from(parts.v1));
 }
 
+/** Names and addresses of this machine or of a private network: the service must not be made to
+ *  call its own neighbours. */
+export function isLocal(host) {
+  const h = String(host).replace(/^\[|\]$/g, "").toLowerCase();
+  if (h === "localhost" || /\.(internal|flycast|local|localhost)$/.test(h) || (!h.includes(".") && !h.includes(":"))) return true;
+  const v4 = h.match(/^(?:::ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a, b] = v4.slice(1).map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168);
+  }
+  return h.includes(":") && (/^(::1?$|f[cd]|fe[89ab])/.test(h) || h.startsWith("::ffff:"));
+}
+
 export class Events {
-  constructor({ store, fetch = globalThis.fetch, now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { store, fetch, now, log });
+  /** `allowLocal`: webhooks to this machine (tests only). */
+  constructor({ store, fetch = globalThis.fetch, now = () => Date.now(), log = () => {}, allowLocal = false, lookup = dns.lookup }) {
+    Object.assign(this, { store, fetch, now, log, allowLocal, lookup });
   }
 
   emit(vaultId, type, data) {
@@ -49,7 +64,7 @@ export class Events {
     } catch {
       throw bad("url: an https URL");
     }
-    if (u.protocol !== "https:" && !(u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname))) throw bad("url: https only");
+    if (!(this.allowLocal && isLocal(u.hostname)) && (u.protocol !== "https:" || isLocal(u.hostname))) throw bad("url: a public https URL");
     const list = events?.length ? events : ["*"];
     for (const e of list) if (e !== "*" && !EVENT_TYPES.includes(e)) throw bad(`unknown event ${e}`);
     const secret = `whsec_${crypto.randomBytes(24).toString("base64url")}`;
@@ -76,7 +91,10 @@ export class Events {
         let status = 0;
         let error = null;
         try {
-          const res = await this.fetch(h.url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "Euthyna-Webhooks/1", "euthyna-signature": `t=${t},v1=${signPayload(h.secret, t, body)}`, "euthyna-event": ev.type, "euthyna-delivery": d.id }, body, signal: AbortSignal.timeout(10_000) });
+          const { hostname } = new URL(h.url);
+          // The name may have been pointed at a private address since.
+          if (!this.allowLocal && (await this.lookup(hostname, { all: true })).some((x) => isLocal(x.address))) throw new Error("the URL leads to a private address");
+          const res = await this.fetch(h.url, { method: "POST", redirect: "error", headers: { "content-type": "application/json", "user-agent": "Euthyna-Webhooks/1", "euthyna-signature": `t=${t},v1=${signPayload(h.secret, t, body)}`, "euthyna-event": ev.type, "euthyna-delivery": d.id }, body, signal: AbortSignal.timeout(10_000) });
           status = res.status;
         } catch (e) {
           error = String(e.message ?? e).slice(0, 200);

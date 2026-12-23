@@ -9,13 +9,12 @@ import { randomBoxKey } from "../state_box.mjs";
 
 const CONTRACT = 0x5e1e1dn;
 
-const SALT = 0x5a17n;
 const NOW = 1_800_000_000n;
 
 function setup() {
   const keys = [generatePrivateKey(), generatePrivateKey(), generatePrivateKey()];
   const owners = keys.map((k) => v.owner(v.OWNER_ETHEREUM, privateKeyToAccount(k).address));
-  const state = { idSeed: 0x1dn, config: { owners, threshold: 2, guardians: [], guardianThreshold: 0, adminDelay: 0, recoveryDelay: 0 }, nonce: 0n, pendingKind: 0n, pendingHash: 0n, pendingAfter: 0n, salt: 1n };
+  const state = sh.firstState({ seed: 0x1dn, config: { owners, threshold: 2, guardians: [], guardianThreshold: 0, adminDelay: 0, recoveryDelay: 0 } });
   const published = [];
   const starknet = {
     chainId: async () => 0x534e5f5345504f4c4941n,
@@ -31,12 +30,12 @@ function setup() {
     async prove({ virtualTx }) {
       proofs.push(virtualTx);
       // The contract would publish the next state's commitment: the mock rebuilds it.
-      const next = sh.nextState(service.current.state, service.current.action, { newSalt: SALT, now: NOW });
+      const next = sh.nextState(service.current.state, service.current.action, { now: NOW });
       const payload = [1n, sh.BATCH_TAG, 1n, 7n, sh.stateCommitment(next), 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n];
       return { proof: "p", proofFacts: [], messages: [{ payload }] };
     },
   };
-  const service = new ShieldedService({ starknet, prover, contract: CONTRACT, salt: () => SALT });
+  const service = new ShieldedService({ starknet, prover, contract: CONTRACT });
   const orig = service.execute.bind(service);
   service.execute = (id) => {
     service.current = service.proposals.get(String(id));
@@ -65,21 +64,21 @@ test("two of three owners approve: proved, published, next state sealed for the 
   assert.equal(second.status, "published");
   assert.equal(published.length, 1);
   const p = service.get(id);
-  assert.equal(p.next, sh.stateCommitment(sh.nextState(state, action, { newSalt: SALT, now: NOW })));
+  assert.equal(p.next, sh.stateCommitment(sh.nextState(state, action, { now: NOW })));
   assert.equal(p.state, undefined); // the state is not served back
 });
 
 test("refuses a stranger, a forged signature, and picks guardians for a recovery", async () => {
   const { keys, state, service } = setup();
   const box = await randomBoxKey();
-  const { id, digest } = await service.propose({ state, action: { CancelPending: true }, recipients: [box.publicKey] });
+  const { id, digest } = await service.propose({ state, action: { CancelRecovery: true }, recipients: [box.publicKey] });
   await assert.rejects(service.approve(id, await approval(generatePrivateKey(), digest)), /not one of the owners/);
   const forged = await approval(keys[1], 123n);
   await assert.rejects(service.approve(id, forged), /another key/);
   const g = { ...state, config: { ...state.config, guardians: [v.owner(v.OWNER_ETHEREUM, privateKeyToAccount(keys[2]).address)], guardianThreshold: 1, recoveryDelay: 86400 } };
   assert.deepEqual(approversOf(g, { ProposeRecovery: { owners: [], threshold: 1 } }).threshold, 1);
   assert.equal(approversOf(g, { ProposeRecovery: { owners: [], threshold: 1 } }).who, "guardians");
-  await assert.rejects(service.propose({ state, action: { CancelPending: true }, recipients: [] }), /recipients/);
+  await assert.rejects(service.propose({ state, action: { CancelRecovery: true }, recipients: [] }), /recipients/);
 });
 
 test("proposals survive a restart; a failed one runs again on retry", async () => {
@@ -96,16 +95,16 @@ test("proposals survive a restart; a failed one runs again on retry", async () =
   await assert.rejects(service.approve(id, await approval(keys[1], digest)), /prover restarted/);
   assert.equal(service.get(id).status, "failed");
   // Restart: the proposal, its approvals and its recipients' box keys are back.
-  const again = new ShieldedService({ starknet: service.starknet, prover: { prove }, contract: CONTRACT, salt: () => SALT, store: service.store });
+  const again = new ShieldedService({ starknet: service.starknet, prover: { prove }, contract: CONTRACT, store: service.store });
   const p = again.proposals.get(id);
   assert.equal(p.approvals.length, 2);
   assert.deepEqual(p.recipients[0], box.publicKey);
-  assert.equal(p.state.idSeed, state.idSeed);
+  assert.equal(p.state.seed, state.seed);
   const orig = again.execute.bind(again);
   again.execute = (x) => { service.current = again.proposals.get(String(x)); return orig(x); };
   assert.equal((await again.retry(id)).status, "published");
   assert.equal(decodeStore(encodeStore({ a: 1n, b: new Uint8Array([1, 2]) })).a, 1n);
   // Listed by vault, whatever its state since.
-  assert.equal(again.listVault(sh.vaultId(state.idSeed)).length, 1);
+  assert.equal(again.listVault(state.id).length, 1);
   assert.equal(again.listVault(123n).length, 0);
 });

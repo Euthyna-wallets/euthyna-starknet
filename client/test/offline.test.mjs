@@ -17,7 +17,7 @@ const USDC = 1_000_000n;
 const OWNERS_HASH = 0xe39169f0e46e8b0661213cb4d8e437e7d15d0f64b2cfb193901868ca3e4d7en; // = Cairo owners_hash([CAROL], 1)
 
 test("policy, tx, request and budget hashes match Cairo", () => {
-  assert.equal(g.policyCommitment(policy), 0x1edfc839cdeb1d3be037137b8775ae763c364b5977bc174ad67aa204abf50f6n);
+  assert.equal(g.policyCommitment(policy), 0x5c314a67d304aced72ffda5de9580701d080cc0a2f39e9efd4905beccbc5863n);
   assert.equal(BigInt(hash.computePoseidonHashOnElements(g.encodeTx(tx))), 0x20a81025e40f645e8a1a654396bc14d21f96dbe750336e19b0d49466a49ade6n);
   assert.equal(g.ethSigningHash(tx), 0x7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7n);
   const agentId = s("agent-treasury-1");
@@ -177,39 +177,47 @@ test("shielded vault encoders match Cairo (cairo/tests/test_client_vectors.cairo
   const sh = await import("../shielded.mjs");
   const owners = [v.owner(1, 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2An), v.owner(2, 0x55n)];
   const config = { owners, threshold: 1, guardians: [v.owner(0, 0x66n)], guardianThreshold: 1, adminDelay: 172800, recoveryDelay: 604800 };
-  const state = { idSeed: 0x5eedn, config, nonce: 3, pendingKind: 1, pendingHash: 0x77n, pendingAfter: 1800000000, salt: 0x88n };
-  assert.equal(sh.stateCommitment(state), 0x36dd1affc1fc027ead9fcd184805ec48daf12799157fcfaebca08369e30931n);
-  assert.equal(sh.stateNullifier(0x5eedn, 3), 0x747ffe144614233b64d91da418965de82eae19e60a8f603dd75d8dbb0fab179n);
-  assert.equal(sh.vaultId(0x5eedn), 0x1f74f3111267bf747098f847e41a8cf76ceed48a8d723e7d857ddce3c2f0743n);
-  assert.equal(sh.configHash(config), 0x79100d047ebb1e43195bccde89fb345d182075482ac7cd2d7559b3de94b141cn);
-  assert.equal(sh.recoveryHash(owners, 1), 0xedb37bbe998216b78a7d7ba95300a1a557e012809a2f75a47b0adb118ecc26n);
+  const state = { id: 0x1dn, seed: 0x5eedn, config, nonce: 3, change: 0x77n, changeAfter: 1800000000, recovery: 0x88n, recoveryAfter: 1800000001 };
+  assert.equal(sh.stateCommitment(state), 0x203456128255b9ee5810fa660bcc87e9b54f9d1256a52cb06f6ecdaf8ab11d8n);
+  assert.equal(sh.stateNullifier(state), 0x5db6a58a970121e2e9afa14bd3803fbcd24c26d4d71c49b8dab4a0f4079c81cn);
+  assert.equal(sh.vaultId(0x5eedn, config), 0x3a370267bdcf74b867ccba687885b48e036388a134ee3cb182be825d9c2c186n);
+  assert.equal(sh.stateCommitment(sh.firstState({ seed: 0x5eedn, config })), 0x59b063658adc0294b8522feb236b3db0d01f93623699e661c3425340addebeen);
+  assert.equal(sh.configHash(config), 0x93d13c8433882bcfe9725bb610380995479d632f7f3b052e032502d92f934dn);
+  assert.equal(sh.recoveryHash(owners, 1), 0x7a2deac7762624cbcc54c90078c47b292c1f772bcaed1d223c73d5c93298070n);
   const actions = [
     { SignForeign: { walletSecret: 0x11n, domain: 0n, chain: 8453, payload: "7e621e2084d8ba6d19adda0aefc5c135bf7e5e69d386dd2d24dc2de9322588b7" } },
     { RegisterRole: { inner: 0x22n, budgetNote: 0x33n, ownerSalt: 0x44n } },
     { SetRole: { index: 5, ownerSalt: 0x44n, inner: 0n, budgetNote: 0n } },
-    { ProposeConfig: config }, { ProposeRecovery: { owners, threshold: 1 } }, { CancelPending: true }, { ApplyPending: config },
+    { ProposeConfig: config }, { ProposeRecovery: { owners, threshold: 1 } },
+    { CancelChange: true }, { CancelRecovery: true }, { ApplyConfig: config }, { ApplyRecovery: { owners, threshold: 1 } },
   ];
-  const expected = [0x324a4c80cd1ef253682774e5f0759debb2bddf921a082e65935703b73b750d5n, 0x7018c7ce041fdc6d82ba122598bba7e6789c07ca3709cbf97c084afaba9ea59n, 0x51f90af95ed8a04c0609e29f9a120ddb4bf1f67da59864c91ca1b7703623996n, 0x32dbd870a9867765370c8270b7af03083afd9336c2f0d979462eb65a2e482c2n, 0x6ebfeafbf4f79abb84439b6eb45c09394e34002a7c040baca8da46d262225fbn, 0x54cc3b7c0ba849623da8f063f4daa76f632e3c10d3b64a27b9240dcb8d936cen, 0xf8a4ba546f50955cd9aff1ebd6c573731cc7b52d27560ef878d44072d5fcf5n];
+  const expected = [0x4c5a15a36824ed78487b3e6a1c0a2ce15eec97c5419c51ccb23d1536caca341n, 0x469c72c2121dcda7da72c6e0bd09dd67889b9527824cca5a96db92dd5d97065n, 0x791eecbc227d8a75f5b13bf5b89e72615182242cdd1fce75de37e50b869f594n, 0x46b560a5fda3615a88e5ffb0467cc3510e9e251243566209ec5f6f1c36565a4n, 0x3b4b74806e3bb651a304d21e15fbcb3115fc461ef6f5ac8178470b27486d26bn, 0x69cb653e285f1b1d79ad049724e0d2e5726631db8396cb5eaf9d8f535d3a593n, 0x2e9a936dfaddba1ada6ad6ffdc45cb22db250a6d83ac753d693d32c0c7c4a15n, 0x6e418f539343a94ccebe696c7f1d1c93e51f2f50c4d14cb87a2474ace710c2n, 0x77a23444668dee21bdd1e097dd9bc964b85b2d7cf3b45f86cc71a12b10553a0n];
   actions.forEach((a, i) => assert.equal(sh.actionHash(a), expected[i]));
-  assert.equal(sh.approvalDigest({ chainId: s("SN_SEPOLIA"), contract: 0x1234n, commitment: 0x99n, actionHash: 0xaan }), 0x73722b5ec69b9010e2fb88a52b024286ef5c4fce24407d9d19e2a0c9faba52cn);
+  assert.equal(sh.approvalDigest({ chainId: s("SN_SEPOLIA"), contract: 0x1234n, commitment: 0x99n, actionHash: 0xaan }), 0x5a60fd311b063f89baf2551e3beb493552bf1d3a8d82a4e303fd5d055b0502cn);
   assert.equal(sh.leafOwnerTag(0x5eedn, 0x44n), 0x2b114a50fb34d1f3406edb8849c962d53e0ad2f1ef6eb5022f5eeed751892b7n);
-  // The state the owners keep after each action.
-  const next = sh.nextState({ ...state, pendingKind: 0, pendingHash: 0n, pendingAfter: 0 }, { ProposeConfig: config }, { newSalt: 9n, now: 100n });
-  assert.equal(next.nonce, 4n);
-  assert.equal(next.pendingKind, sh.PENDING.config);
-  assert.equal(next.pendingAfter, 172900n);
+  // The state after each action, as the contract computes it: nothing to be told but the time.
+  const free = { ...state, change: 0n, changeAfter: 0n, recovery: 0n, recoveryAfter: 0n };
+  const changed = sh.nextState(free, { ProposeConfig: config }, { now: 100n });
+  assert.deepEqual([changed.nonce, changed.change, changed.changeAfter], [4n, sh.configHash(config), 172900n]);
+  const both = sh.nextState(changed, { ProposeRecovery: { owners, threshold: 1 } }, { now: 200n });
+  assert.deepEqual([both.change, both.recovery, both.recoveryAfter], [changed.change, sh.recoveryHash(owners, 1), 605000n]);
+  // Same guardians: the recovery still waits; without them, it goes.
+  assert.equal(sh.nextState(both, { ApplyConfig: { ...config, threshold: 2 } }).recovery, both.recovery);
+  assert.equal(sh.nextState(both, { ApplyConfig: { ...config, guardians: [], guardianThreshold: 0 } }).recovery, 0n);
+  const recovered = sh.nextState(both, { ApplyRecovery: { owners: owners.slice(1), threshold: 1 } });
+  assert.deepEqual([recovered.config.owners.length, recovered.change, recovered.recovery, recovered.id], [1, 0n, 0n, state.id]);
   const entries = sh.decodeBatchMessage([1n, sh.BATCH_TAG, 1n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n]);
   assert.deepEqual(sh.publishBatchCalldata(entries, [[1n, 2n]]), [1n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 1n, 2n, 1n, 2n]);
 });
 
 test("Zodiac-style permissions: leaf and tree match Cairo (cairo/tests/test_conditions.cairo)", () => {
-  const perm = { chainId: 8453, target: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238n, selector: 0x095ea7b3, anyFunction: false, maxValue: 0n, conditions: [
+  const perm = { chainId: 8453, target: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238n, selector: 0x095ea7b3, maxValue: 0n, conditions: [
     { parent: 0, op: g.OP.AND }, { parent: 0, op: g.OP.EQ, param: 0, value: 0x2222222222222222222222222222222222222222n }, { parent: 0, op: g.OP.ALLOWANCE, param: 1, value: 6n },
   ] };
-  const anyFn = { chainId: 8453, target: 0x3333333333333333333333333333333333333333n, anyFunction: true, maxValue: 10n ** 15n };
-  assert.equal(g.permissionLeaf(perm), 0x7bd9b8c82daf2390700b1c181a0898a56eee50f7f71c3e044995960bf254913n);
+  const anyFn = { chainId: 8453, target: 0x3333333333333333333333333333333333333333n, call: "any", maxValue: 10n ** 15n };
+  assert.equal(g.permissionLeaf(perm), 0x774e0d3304567ee6881143468087fcab94321f8fa63ba707666ef2dabdad456n);
   const tree = g.permissionTree([perm, anyFn, perm]);
-  assert.equal(tree.root, 0x17be1159e5e3c45c24b75607cacabec8f6ed2c94087438e5358ee0e470adec2n);
+  assert.equal(tree.root, 0x2fd8eb37f2169004a25dc9e7f31381547c41498b1624d4b219a1d335d9200ecn);
   assert.equal(tree.depth, 2);
   const w = tree.witness(2);
   let node = g.permissionLeaf(w.permission);

@@ -27,6 +27,26 @@ test("BIP143 vector and targets (as in test_payloads.cairo)", () => {
   assert.equal(targets[0].chain, 0x626974636f696en); // 'bitcoin'
 });
 
+/** A transaction (without witnesses) that pays `amounts` to the wallet of the BIP143 example. */
+const paying = (amounts) => {
+  const le = (v, n) => [...Array(n)].map((_, i) => Number((BigInt(v) >> BigInt(8 * i)) & 255n).toString(16).padStart(2, "0")).join("");
+  return `02000000` + "01" + "11".repeat(32) + "00000000" + "00" + "ffffffff" + le(amounts.length, 1) + amounts.map((a) => `${le(a, 8)}160014${bip143.pubkeyHash}`).join("") + "00000000";
+};
+
+test("Bitcoin amounts are read in the previous transactions, never claimed", () => {
+  const previous = paying([1000n, 600_000_000n]);
+  const parsed = rp.parseBitcoinTx(previous);
+  assert.deepEqual(parsed.outputs.map((o) => o.amount), [1000n, 600_000_000n]);
+  const [spent] = rp.spentOutputs([{ previous, vout: 1, amount: 5 }]);
+  assert.equal(spent.amount, 600_000_000n);
+  assert.throws(() => rp.spentOutputs([{ previous, vout: 2 }]), /no output 2/);
+  assert.throws(() => rp.parseBitcoinTx(`${previous}00`), /malformed/);
+  // As nodes give it, with witnesses: they are dropped, the id is the same.
+  const signed = `${previous.slice(0, 8)}0001${previous.slice(8, -8)}0102abcd${previous.slice(-8)}`;
+  assert.equal(rp.withoutWitness(signed), previous);
+  assert.throws(() => rp.spentOutputs([{ previous: signed, vout: 0 }]), /without its witnesses/);
+});
+
 test("Solana and typed data targets", () => {
   const message = rp.solanaMessage({ keys: ["aa".repeat(32), "bb".repeat(32), "00".repeat(32)], instructions: [{ program: 2, accounts: [0, 1], data: "020000000065cd1d00000000" }] });
   const { targets } = rp.payloadTargets({ solana: { cluster: "solana", message } });
@@ -75,13 +95,14 @@ test("a Bitcoin wallet signs its own transaction: P2WPKH address, DER low-S, wit
 });
 
 test("gate: role requests carry the payload's targets and encode their permissions", () => {
-  const role = g.newRole({ gate: 0x6a7en, vault: 0xa11cen, roleKey: "0x1234", policy: { expiresAt: 2e9, chainIds: [], maxValue: 0, maxGasCost: 0, allowedTargets: [], erc20Limits: [], erc20Recipients: [], salt: 1n }, walletSecret: 5n, roleSecret: 7n });
+  const role = g.newRole({ gate: 0x6a7en, vault: 0xa11cen, roleKey: "0x1234", policy: { expiresAt: 2e9, chains: [{ id: "bitcoin", native: 0 }], prices: [{ pair: "BTC/USD", reference: 46_700n * 10n ** 18n }], maxValue: 0, maxGasCost: 0, allowedTargets: [], erc20Limits: [], erc20Recipients: [], salt: 1n }, walletSecret: 5n, roleSecret: 7n });
   const tree = new g.RoleTree();
   tree.set(0, role.leaf);
   const btcPermission = { kind: "bitcoin", network: "bitcoin", selfPubkeyHash: `0x${bip143.pubkeyHash}`, recipients: [], maxAmount: 1n, maxFee: 1n };
-  const q = g.roleRequest({ chainId: 1n, gate: 0x6a7en, role, index: 0, tree, payload: { bitcoin: bip143 }, note: { windowStart: 0n, spent: 0n, salt: 1n }, newSalt: 2n, permission: g.permissionTree([btcPermission]).witness(0) });
+  const spend = { ...bip143, inputs: [{ previous: paying([625_000_000n]), vout: 0, sequence: 0xffffffee }, { previous: paying([1n, 600_000_000n]), vout: 1, sequence: 0xffffffff }] };
+  const q = g.roleRequest({ chainId: 1n, gate: 0x6a7en, role, index: 0, tree, payload: { bitcoin: spend }, note: { windowStart: 0n, spent: 0n, salt: 1n }, newSalt: 2n, permission: g.permissionTree([btcPermission]).witness(0) });
   assert.equal(q.targets.length, 2);
-  assert.equal(q.digest, 0xc94659727f9c6395117d61dd69db66d1ea9edb80d6d8f0397469200f1d5d27b1n);
+  assert.equal(q.digest, rp.payloadTargets({ bitcoin: spend }).digest);
   const calldata = g.authorizeBatchExecuteCalldata(0x6a7en, [q]);
   assert.ok(calldata.length > 40);
 });

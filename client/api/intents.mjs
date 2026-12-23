@@ -5,7 +5,7 @@
 //   { type: "transaction", chain, transaction: { to, data, value, gas?, nonce?, maxFeePerGas?, maxPriorityFeePerGas? } }
 // The service fills the nonce, gas and fees, and returns what will be signed, decoded.
 import { createPublicClient, decodeFunctionData, encodeFunctionData, erc20Abi, formatUnits, http, isAddress, keccak256, parseAbiItem, parseUnits, serializeTransaction } from "viem";
-import { bad } from "./http.mjs";
+import { bad } from "./errors.mjs";
 
 const big = (x, what) => {
   try {
@@ -31,6 +31,24 @@ export class Intents {
     this.client = client ?? ((c) => createPublicClient({ transport: http(c.rpc) }));
     this.payees = payees ?? (() => null);
     this.payeeAt = payeeAt ?? (() => null);
+    this.learned = new Map();
+  }
+
+  /** A token outside the catalog, read on its chain: `{ symbol, decimals, address }`. */
+  async tokenInfo(chainId, address) {
+    const chain = this.chain(chainId);
+    const key = `${chain.id}:${address.toLowerCase()}`;
+    if (this.learned.has(key)) return this.learned.get(key);
+    const c = this.client(chain);
+    const read = (functionName) => c.readContract({ address, abi: erc20Abi, functionName });
+    const decimals = await read("decimals").catch(() => null);
+    if (decimals === null || !(Number(decimals) >= 0 && Number(decimals) <= 36)) throw bad(`${address} is not a token on ${chain.name}`);
+    // A label anyone can choose: it never takes the name of a token we know.
+    const given = String(await read("symbol").catch(() => "")).replace(/[^\x21-\x7e]/g, "").slice(0, 12);
+    const symbol = !given || given === chain.symbol || chain.tokens[given] ? `${given || "token"}·${address.slice(2, 6)}` : given;
+    const t = { symbol, decimals: Number(decimals), address };
+    this.learned.set(key, t);
+    return t;
   }
 
   chain(id) {
@@ -44,9 +62,9 @@ export class Intents {
     const bySymbol = chain.tokens[asset];
     if (bySymbol) return bySymbol;
     if (typeof asset === "string" && isAddress(asset, { strict: false })) {
-      const known = Object.values(chain.tokens).find((t) => t.address.toLowerCase() === asset.toLowerCase());
+      const known = Object.values(chain.tokens).find((t) => t.address.toLowerCase() === asset.toLowerCase()) ?? this.learned.get(`${chain.id}:${asset.toLowerCase()}`);
       if (known) return known;
-      throw bad(`token ${asset} is not known on ${chain.name}: use a \`call\` intent with its decimals`);
+      throw bad(`${asset} is not a token on ${chain.name}`);
     }
     throw bad(`asset ${asset} unknown on ${chain.name} (known: ${[chain.symbol, ...Object.keys(chain.tokens)].join(", ")})`);
   }
@@ -111,6 +129,7 @@ export class Intents {
 
   /** The EIP-1559 transaction from `from`, priced now. `minNonce`: after the wallet's open ones. */
   async build(vaultId, intent, { from, minNonce = 0 }) {
+    if (intent?.type === "transfer" && isAddress(intent.asset ?? "", { strict: false }) && !Object.values(this.chain(intent.chain).tokens).some((t) => t.address.toLowerCase() === intent.asset.toLowerCase())) await this.tokenInfo(intent.chain, intent.asset);
     const built = this.call(vaultId, intent);
     const { chain, call } = built;
     const c = this.client(chain);

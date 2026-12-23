@@ -25,7 +25,6 @@ pub mod errors {
     pub const GATE_HUB_MISMATCH: felt252 = 'GATE_HUB_MISMATCH';
     pub const BAD_DOMAIN: felt252 = 'BAD_DOMAIN';
     pub const BAD_PAYLOAD: felt252 = 'BAD_PAYLOAD';
-    pub const ALREADY_REQUESTED: felt252 = 'ALREADY_REQUESTED';
     pub const NOT_SHARED_GATE: felt252 = 'NOT_SHARED_GATE';
     pub const NOT_SHIELDED_VAULTS: felt252 = 'NOT_SHIELDED_VAULTS';
     pub const BAD_CHAIN: felt252 = 'BAD_CHAIN';
@@ -166,13 +165,17 @@ pub mod VaultHub {
         shared_gate_class_hash: ClassHash,
         shielded_vaults_class_hash: ClassHash,
         proof_validity_blocks: u64,
+        root_validity_blocks: u64,
         fact_registry: ContractAddress,
+        price_board: ContractAddress,
     ) {
         self.vault_class_hash.write(vault_class_hash);
         let mut calldata = array![];
         get_contract_address().serialize(ref calldata);
         proof_validity_blocks.serialize(ref calldata);
+        root_validity_blocks.serialize(ref calldata);
         fact_registry.serialize(ref calldata);
+        price_board.serialize(ref calldata);
         let (gate, _) = deploy_syscall(shared_gate_class_hash, 0, calldata.span(), false)
             .unwrap_syscall();
         self.shared_gate.write(gate);
@@ -272,10 +275,9 @@ pub mod VaultHub {
             assert(chain != 0, errors::BAD_CHAIN);
             assert(domain == DOMAIN_SECP256K1 || domain == DOMAIN_ED25519, errors::BAD_DOMAIN);
             if final_l1 {
-                let key = (path_id, domain, payload_hash);
-                assert(!self.requested.read(key), errors::ALREADY_REQUESTED);
-                self.requested.write(key, true);
-                self.emit(SignRequestedFinal { path_id, domain, payload_hash });
+                if self.first_time(path_id, domain, payload_hash) {
+                    self.emit(SignRequestedFinal { path_id, domain, payload_hash });
+                }
             } else {
                 self.emit_path(path_id, domain, payload_hash);
             }
@@ -327,10 +329,22 @@ pub mod VaultHub {
         }
 
         fn emit_path(ref self: ContractState, path_id: felt252, domain: u64, payload_hash: u256) {
+            if self.first_time(path_id, domain, payload_hash) {
+                self.emit(SignRequested { path_id, domain, payload_hash });
+            }
+        }
+
+        /// A signature is asked once. Asking again does nothing (it must not revert: requests of
+        /// many vaults are published together, one repeated must not take the others down).
+        fn first_time(
+            ref self: ContractState, path_id: felt252, domain: u64, payload_hash: u256,
+        ) -> bool {
             let key = (path_id, domain, payload_hash);
-            assert(!self.requested.read(key), errors::ALREADY_REQUESTED);
+            if self.requested.read(key) {
+                return false;
+            }
             self.requested.write(key, true);
-            self.emit(SignRequested { path_id, domain, payload_hash });
+            true
         }
     }
 }

@@ -20,6 +20,8 @@ import { EVENT_TYPES, publicWebhook } from "./events.mjs";
 import { ApiError, Idempotency, Router, bad, forbidden, notFound, paginate, readBody, send, unauthorized } from "./http.mjs";
 import { NOT_OFFERED, PROTOCOLS, protocolFunctions } from "./roles.mjs";
 import { TOKENS } from "../protocols/tokens.mjs";
+import { recoveryHash } from "../shielded.mjs";
+import { toWire } from "../verify.mjs";
 
 /** Tokens the protocol presets know, per chain (with the served chains' own). */
 const catalogTokens = (chains) => {
@@ -48,6 +50,11 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
     if (scope === "approve" ? !(scopes.has("read") || scopes.has("guardian")) : scope === "propose_or_guardian" ? !(scopes.has("manage") || scopes.has("guardian")) : !scopes.has(scope)) need(scopes, scope === "propose_or_guardian" || scope === "approve" ? "read" : scope);
     ctx.scopes = scopes;
     return doc;
+  };
+  /** Only a person's own session (not an API key), as an owner or a guardian of the vault. */
+  const person = (ctx) => {
+    if (ctx.principal.kind !== "session" || !(ctx.scopes.has("owner") || ctx.scopes.has("guardian"))) throw forbidden("an owner's or a guardian's own session");
+    return ctx.principal.identity;
   };
   const by = (ctx) => (ctx.principal.kind === "key" ? `key:${ctx.principal.key.id}` : ctx.principal.identity);
   const memberFor = (ctx) => {
@@ -93,10 +100,10 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("POST", "/v1/vaults", async (ctx) => {
     if (ctx.principal.kind !== "session" || !ctx.principal.identity.startsWith("eth:")) throw forbidden("an owner creates a vault from their own session");
     return { status: 201, body: await api.createVault(ctx.body, ctx.principal.identity) };
-  }, { auth: "any", tag: "Vaults", summary: "Create a vault (hidden: only its commitment goes on chain)", body: { name: "Treasury", owners: [{ address: "0x…", name: "Alex" }], threshold: 2, guardians: [{ address: "0x…" }], guardianThreshold: 1, adminDelayHours: 24, recoveryDelayDays: 7, boxKeys: ["0x… owners' box keys (read the state from chain)"] } });
+  }, { auth: "any", tag: "Vaults", summary: "Create a vault (hidden: only its commitment goes on chain)", body: { name: "Treasury", owners: [{ address: "0x…", name: "Alex" }], threshold: 2, guardians: [{ address: "0x…" }], guardianThreshold: 1, adminDelayHours: 24, recoveryDelayDays: 7, boxKey: "0x… your own box key (reads the state from the chain)" } });
   r.add("GET", "/v1/vaults/:vault", (ctx) => api.vaultView(vaultFor(ctx, "read")), { tag: "Vaults", scope: "read", summary: "A vault: owners, threshold, guardians, wallets" });
-  r.add("PATCH", "/v1/vaults/:vault", (ctx) => api.rename(vaultFor(ctx, "manage").id, ctx.body), { tag: "Vaults", scope: "manage", summary: "Rename, name owners (labels only)", body: { name: "Treasury", names: { "eth:0x…": "Alex" } } });
-  r.add("POST", "/v1/vaults/:vault/box-keys", (ctx) => api.addBoxKey(vaultFor(ctx, "owner").id, ctx.body.boxKey), { tag: "Vaults", scope: "owner", summary: "Add my box key (next states sealed for it too)", body: { boxKey: "0x…" } });
+  r.add("PATCH", "/v1/vaults/:vault", (ctx) => { const doc = vaultFor(ctx, "manage"); return api.rename(doc.id, ctx.body, { owner: ctx.scopes.has("owner") }); }, { tag: "Vaults", scope: "manage", summary: "Rename, name owners (labels only)", body: { name: "Treasury", names: { "eth:0x…": "Alex" } } });
+  r.add("POST", "/v1/vaults/:vault/box-keys", (ctx) => { const doc = vaultFor(ctx, "approve"); return api.addBoxKey(doc.id, person(ctx), ctx.body.boxKey); }, { tag: "Vaults", scope: "owner", summary: "Give my own box key: the next states are sealed for it too", body: { boxKey: "0x…" } });
   r.add("GET", "/v1/vaults/:vault/balances", (ctx) => ({ data: api.balances(vaultFor(ctx, "read").id, { chain: ctx.query.get("chain") ?? undefined }) }), { tag: "Vaults", scope: "read", summary: "Balances of the vault's wallet, per chain" });
 
   // ---------- proposals
@@ -104,14 +111,19 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("POST", "/v1/vaults/:vault/proposals", async (ctx) => ({ status: 201, body: await api.proposeTransaction(vaultFor(ctx, "propose").id, ctx.body, by(ctx)) }), { tag: "Proposals", scope: "propose", summary: "Propose a payment, a contract call or a bank payout (the owners approve)", body: { type: "transfer", chain: 8453, asset: "USDC", amount: "2000", to: "0x… or pay_…", note: "Invoice INK-2041", "or a bank payout": { type: "bank_payout", payee: "pay_… (with an IBAN)", amount: "500" } } });
   r.add("GET", "/v1/vaults/:vault/proposals/:id", (ctx) => api.proposalView(api.rawProposal(vaultFor(ctx, "read").id, ctx.params.id)), { tag: "Proposals", scope: "read", summary: "A proposal: decoded transaction, digest to sign, approvals, result" });
   r.add("GET", "/v1/vaults/:vault/proposals/:id/explanation", (ctx) => api.explain(vaultFor(ctx, "read").id, ctx.params.id), { tag: "Proposals", scope: "read", summary: "What it does, in words, read from the transaction itself (transfer, approval, swap, contract call…), warnings, and why the owners are asked" });
-  r.add("POST", "/v1/vaults/:vault/proposals/:id/approvals", (ctx) => api.approve(vaultFor(ctx, "approve").id, ctx.params.id, ctx.body), { tag: "Proposals", scope: "read", summary: "Add an owner's (or guardian's) approval: Ethereum personal_sign of `digest`, or a Bitcoin message signature of it", body: { address: "0x… owner", signature: "0x… 65 bytes", bitcoin: { signature: "base64 BIP-137 of \"0x<digest>\"" }, starknet: { address: "0x… account", signature: ["felts of the typed data Approval { digest }"] } } });
+  r.add("GET", "/v1/vaults/:vault/proposals/:id/signing", async (ctx) => {
+    const doc = vaultFor(ctx, "approve");
+    const chainId = await api.shielded.starknet.chainId();
+    return toWire({ chainId, ...api.signing(doc.id, ctx.params.id, person(ctx)) });
+  }, { tag: "Proposals", scope: "read", summary: "All an approval commits to (state, action, what a role's hash stands for): your device recomputes the digest and what you read (verify.mjs), instead of trusting this answer" });
+  r.add("POST", "/v1/vaults/:vault/proposals/:id/approvals", (ctx) => api.approve(vaultFor(ctx, "approve").id, ctx.params.id, ctx.body), { tag: "Proposals", scope: "read", summary: "Add an owner's (or guardian's) approval: Ethereum personal_sign of `digest`, or a Bitcoin message signature of it", body: { address: "0x… owner", signature: "0x… 65 bytes", typed: "true: signed as typed data (the action itself, EIP-712)", bitcoin: { signature: "base64 BIP-137 of \"0x<digest>\"" }, starknet: { address: "0x… account", signature: ["felts of the typed data Approval { digest }"] } } });
   r.add("POST", "/v1/vaults/:vault/proposals/:id/cancel", (ctx) => api.cancel(vaultFor(ctx, "propose").id, ctx.params.id, by(ctx)), { tag: "Proposals", scope: "propose", summary: "Cancel" });
   r.add("POST", "/v1/vaults/:vault/proposals/:id/retry", (ctx) => api.retry(vaultFor(ctx, "propose").id, ctx.params.id), { tag: "Proposals", scope: "propose", summary: "Run a failed (approved) proposal again" });
 
   // ---------- owners and recovery
-  r.add("POST", "/v1/vaults/:vault/owners/changes", async (ctx) => ({ status: 201, body: await api.proposeOwners(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Owners", scope: "manage", summary: "Propose new owners, threshold, guardians or delays (applies after the delay)", body: { owners: [{ address: "0x…", name: "Maya" }], threshold: 2, guardians: [], guardianThreshold: 0, adminDelayHours: 24, recoveryDelayDays: 7, boxKeys: [] } });
-  r.add("POST", "/v1/vaults/:vault/owners/changes/cancel", async (ctx) => ({ status: 201, body: await api.cancelPending(vaultFor(ctx, "manage").id, by(ctx)) }), { tag: "Owners", scope: "manage", summary: "Propose to cancel the pending change (or recovery)" });
-  r.add("POST", "/v1/vaults/:vault/recovery", async (ctx) => ({ status: 201, body: await api.proposeRecovery(vaultFor(ctx, "propose_or_guardian").id, ctx.body, by(ctx)) }), { tag: "Owners", scope: "guardian", summary: "Guardians propose new owners (applies after the recovery delay)", body: { owners: [{ address: "0x…" }], threshold: 1, boxKeys: [] } });
+  r.add("POST", "/v1/vaults/:vault/owners/changes", async (ctx) => ({ status: 201, body: await api.proposeOwners(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Owners", scope: "manage", summary: "Propose new owners, threshold, guardians or delays (applies after the delay)", body: { owners: [{ address: "0x…", name: "Maya" }], threshold: 2, guardians: [], guardianThreshold: 0, adminDelayHours: 24, recoveryDelayDays: 7 } });
+  r.add("POST", "/v1/vaults/:vault/owners/changes/cancel", async (ctx) => ({ status: 201, body: await api.cancelPending(vaultFor(ctx, "manage").id, by(ctx), ctx.body.what) }), { tag: "Owners", scope: "manage", summary: "Propose to cancel what waits: the owners' change, or the guardians' recovery", body: { what: "change | recovery" } });
+  r.add("POST", "/v1/vaults/:vault/recovery", async (ctx) => ({ status: 201, body: await api.proposeRecovery(vaultFor(ctx, "propose_or_guardian").id, ctx.body, by(ctx)) }), { tag: "Owners", scope: "guardian", summary: "Guardians propose new owners (applies after the recovery delay)", body: { owners: [{ address: "0x…" }], threshold: 1 } });
 
   // ---------- email guardians (ZK Email) and recovery by the guardians
   const eg = () => {
@@ -133,23 +145,26 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
       throw e;
     }
   }, { auth: "public", raw: true, tag: "Owners", summary: "Emails to the recovery address (from its mail worker)" });
+  // Open to anyone who knows an account's id: it asks, and changes nothing until the guardians
+  // approve. The answer says nothing about the account (not even who its guardians are).
   r.add("POST", "/v1/recoveries", async (ctx) => {
     const vaultId = String(ctx.body.vault ?? "").toLowerCase();
     if (!store.get("vaults", vaultId)) throw notFound("vault");
-    const p = await api.proposeRecovery(vaultId, ctx.body, "recovery");
+    const p = await api.proposeRecovery(vaultId, ctx.body, "recovery", { open: true });
     const raw = api.rawProposal(vaultId, p.id);
-    return { status: 201, body: { proposal: p.id, digest: p.digest, threshold: p.threshold, emailGuardians: raw.approvers.some((o) => BigInt(o.kind) === 3n) ? { to: recoveryAddress, subject: `euthyna approve ${p.digest}` } : null, approvers: p.waitingFor } };
-  }, { auth: "public", tag: "Owners", summary: "Whoever lost the keys asks the guardians: new owners (applied after the recovery delay unless the owners cancel)", body: { vault: "0x… (the account's id)", owners: [{ address: "0x…" }], threshold: 1, boxKeys: [] } });
+    return { status: 201, body: { proposal: p.id, digest: p.digest, threshold: p.threshold, emailGuardians: raw.approvers.some((o) => BigInt(o.kind) === 3n) ? { to: recoveryAddress, subject: `euthyna approve ${p.digest}` } : null } };
+  }, { auth: "public", tag: "Owners", summary: "Whoever lost the keys asks the guardians: new owners (applied after the recovery delay unless the owners cancel)", body: { vault: "0x… (the account's id)", owners: [{ address: "0x…" }], threshold: 1 } });
   r.add("GET", "/v1/recoveries/:vault/:id", (ctx) => {
-    const p = api.proposalView(api.rawProposal(ctx.params.vault.toLowerCase(), ctx.params.id));
-    if (p.kind !== "recovery" && p.kind !== "owners.apply") throw notFound("recovery");
+    const p = api.rawProposal(ctx.params.vault.toLowerCase(), ctx.params.id);
+    if (!p.action.ProposeRecovery) throw notFound("recovery");
     const doc = store.get("vaults", ctx.params.vault.toLowerCase());
-    return { status: p.status, approvals: p.approvals.length, threshold: p.threshold, appliesAt: doc?.state && BigInt(doc.state.pendingKind) === 2n ? new Date(Number(doc.state.pendingAfter) * 1000).toISOString() : null };
+    const waits = doc && p.next !== undefined && BigInt(doc.state.recovery) === recoveryHash(p.action.ProposeRecovery.owners, p.action.ProposeRecovery.threshold);
+    return { status: p.status, approvals: p.approvals.length, threshold: p.threshold, appliesAt: waits ? new Date(Number(doc.state.recoveryAfter) * 1000).toISOString() : null };
   }, { auth: "public", tag: "Owners", summary: "A recovery's progress" });
 
   // ---------- roles and members
   r.add("GET", "/v1/vaults/:vault/roles", (ctx) => page(ctx, api.listRoles(vaultFor(ctx, "read").id)), { tag: "Roles", scope: "read", summary: "Roles" });
-  r.add("POST", "/v1/vaults/:vault/roles", async (ctx) => ({ status: 201, body: await api.createRole(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Roles", scope: "manage", summary: "Create a role (draft)", body: { name: "Treasury · DeFi", wallet: "vault | separate", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensIn: ["USDC", "WETH"], tokensOut: ["USDC", "WETH"] } }], limits: { budget: { amountUsd: "1000", periodDays: 1 }, prices: { WETH: "3000" }, expiresAt: "2027-03-18T00:00:00Z" } } });
+  r.add("POST", "/v1/vaults/:vault/roles", async (ctx) => ({ status: 201, body: await api.createRole(vaultFor(ctx, "manage").id, ctx.body, by(ctx)) }), { tag: "Roles", scope: "manage", summary: "Create a role (draft)", body: { name: "Treasury · DeFi", wallet: "vault | separate", permissions: [{ protocol: "uniswap", chain: 8453, params: { tokensIn: ["USDC", "WETH"], tokensOut: ["USDC", "WETH"] } }], limits: { budget: { amountUsd: "1000", periodDays: 1 }, expiresAt: "2027-03-18T00:00:00Z" } } });
   r.add("GET", "/v1/vaults/:vault/roles/:role", (ctx) => api.roleView(api.role(vaultFor(ctx, "read").id, ctx.params.role)), { tag: "Roles", scope: "read", summary: "A role: draft, live version, changes, permissions, members" });
   r.add("PATCH", "/v1/vaults/:vault/roles/:role", (ctx) => api.updateRole(vaultFor(ctx, "manage").id, ctx.params.role, ctx.body), { tag: "Roles", scope: "manage", summary: "Edit the draft" });
   r.add("DELETE", "/v1/vaults/:vault/roles/:role", (ctx) => api.deleteRole(vaultFor(ctx, "manage").id, ctx.params.role), { tag: "Roles", scope: "manage", summary: "Delete (no members left)" });
@@ -181,10 +196,13 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("GET", "/v1/vaults/:vault/requests/:id", (ctx) => api.listRequests({ vaultId: vaultFor(ctx, "read").id }).find((x) => x.id === ctx.params.id) ?? (() => { throw notFound("request"); })(), { tag: "Members", scope: "read", summary: "A member's request" });
 
   // ---------- member side (agents and people acting under a role)
-  const memberRole = (m) => {
+  const memberRole = async (m) => {
+    const chainId = await api.gate.chainId();
     const role = store.get("roles", m.roleId);
     const leaf = m.leaf;
-    return { member: api.memberView(m), role: { id: role.id, name: role.name, spec: role.live ?? role.draft, permissions: leaf ? leaf.permissions.map((p, i) => ({ index: i, label: p.label, chain: p.chainId, target: p.target, selector: `0x${Number(p.selector ?? 0).toString(16).padStart(8, "0")}` })) : [] } };
+    // The account's id stays with its owners.
+    const { vaultId: _v, ...mine } = api.memberView(m);
+    return { member: mine, account: store.get("vaults", m.vaultId)?.name ?? null, signing: leaf ? { chainId, gate: api.gate.address, leaf: leaf.leaf } : null, role: { id: role.id, name: role.name, spec: role.live ?? role.draft, permissions: leaf ? leaf.permissions.map((p, i) => ({ index: i, label: p.label, chain: p.chainId, target: p.target, selector: `0x${Number(p.selector ?? 0).toString(16).padStart(8, "0")}` })) : [] } };
   };
   r.add("GET", "/v1/member", (ctx) => memberRole(memberFor(ctx)), { auth: "member", tag: "Member", summary: "My role: what I may do, my budget, my wallet" });
   r.add("GET", "/v1/member/balances", async (ctx) => {

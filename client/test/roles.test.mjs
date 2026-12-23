@@ -8,6 +8,7 @@ import { TOKENS } from "../protocols/tokens.mjs";
 
 const SELF = "0x00000000000000000000000000000000000000A1";
 const ctx = makeContext({ self: SELF, prices: { WETH: "3000" } });
+const CTX = { self: SELF, prices: [3000n * 10n ** 18n], coin: 3000n * 10n ** 18n };
 const USDC = TOKENS[8453].USDC.address;
 const WETH = TOKENS[8453].WETH.address;
 const ROUTER = "0x2626664c2603336E57B271c5C0b26F421741e481";
@@ -22,10 +23,10 @@ test("a protocol's functions: kept, dropped, with conditions added", () => {
   assert.deepEqual(only.map((l) => l.label), ["Uniswap exactInputSingle", "approve USDC"]);
   assert.throws(() => compilePermission({ ...base, functions: [] }, ctx, 0), /at least one/);
   const capped = compilePermission({ ...base, functions: ["exactInputSingle"], conditions: { exactInputSingle: { params: { amountIn: { lte: "5000", token: "USDC" }, fee: { oneOf: ["500"] } } } } }, ctx, 0)[0];
-  assert.equal(checkCall(capped, swap(4_000_000_000n), SELF).ok, true);
-  assert.equal(checkCall(capped, swap(4_000_000_000n), SELF).charged, 4_000_000_000n); // still charged
-  assert.equal(checkCall(capped, swap(6_000_000_000n), SELF).ok, false);
-  assert.equal(checkCall(capped, swap(4_000_000_000n, 3000), SELF).ok, false);
+  assert.equal(checkCall(capped, swap(4_000_000_000n), CTX).ok, true);
+  assert.equal(checkCall(capped, swap(4_000_000_000n), CTX).charged, 4_000_000_000n); // still charged
+  assert.equal(checkCall(capped, swap(6_000_000_000n), CTX).ok, false);
+  assert.equal(checkCall(capped, swap(4_000_000_000n, 3000), CTX).ok, false);
 });
 
 test("what the editor shows of a preset", () => {

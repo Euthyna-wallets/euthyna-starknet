@@ -11,13 +11,16 @@ import { bytesToHex } from "../bytes.mjs";
 const ME = "0x1111111111111111111111111111111111111111";
 const THIEF = "0x6666666666666666666666666666666666666666";
 const BASE = 8453;
-const T = P.tokenList(BASE, ["USDC", "WETH"], { WETH: 3000_000_000 });
+const book = new P.PriceBook();
+const T = P.tokenList(BASE, ["USDC", "WETH"], { WETH: "3000" }, book);
+const prices = book.rules.map((r) => r.reference);
+const CTX = { self: ME, prices, coin: P.usd18("3000") };
 const [USDC, WETH] = T;
 const call = (permissionList, label, fn, args, value = 0n) => {
   const p = permissionList.find((x) => x.label === label);
   assert.ok(p, `no permission ${label}`);
   const data = encodeFunctionData({ abi: [parseAbiItem(`function ${fn}`)], args });
-  return checkCall(p, { chainId: p.chainId, to: p.target, value, data }, ME);
+  return checkCall(p, { chainId: p.chainId, to: p.target, value, data }, CTX);
 };
 
 test("every preset builds leaves and a tree", () => {
@@ -30,7 +33,7 @@ test("every preset builds leaves and a tree", () => {
     ...P.evm.cctp({ chainId: BASE, usdc: USDC.address, destinations: [{ domain: 0, wallet: ME }] }),
     ...P.offchain.cow({ chainId: BASE, tokensIn: T, tokensOut: T }),
     ...P.offchain.hyperliquid({ agents: [ME], selfAddress: ME }),
-    ...P.evm.lido({ maxEth: 10n ** 19n, ethPriceMicroUsd: 3_000_000_000n }),
+    ...P.evm.lido({ maxEth: 10n ** 19n }),
     ...P.evm.ethena(),
     ...P.evm.compound({ chainId: BASE, tokens: [USDC] }),
     ...P.evm.morpho({ chainId: BASE, tokens: [USDC], markets: [{ loanToken: USDC.address, collateralToken: WETH.address, oracle: THIEF, irm: THIEF, lltv: 86n * 10n ** 16n }] }),
@@ -93,7 +96,7 @@ test("Pendle: receiver is the wallet, no aggregator, no limit-order fills (dynam
   // The selector of the simplified Order (test ABI) differs: compare against the preset's own.
   const check = (a) => {
     const data = encodeFunctionData({ abi, functionName: "swapExactTokenForPt", args: a });
-    return checkCall({ ...p, selector: Number(BigInt(data.slice(0, 10))) }, { chainId: BASE, to: p.target, value: 0n, data }, ME);
+    return checkCall({ ...p, selector: Number(BigInt(data.slice(0, 10))) }, { chainId: BASE, to: p.target, value: 0n, data }, CTX);
   };
   const ok = check(args(ME, zeroAddress));
   assert.deepEqual([ok.ok, ok.charged], [true, 4_000_000n]);
@@ -122,7 +125,7 @@ test("Across and CCTP: only to the vault's wallets on the destination chain", ()
 });
 
 test("Lido: staking charges the ETH sent", () => {
-  const ps = P.evm.lido({ maxEth: 10n ** 19n, ethPriceMicroUsd: 3_000_000_000n });
+  const ps = P.evm.lido({ maxEth: 10n ** 19n });
   const r = call(ps, "Lido stake", "submit(address _referral)", [zeroAddress], 2n * 10n ** 18n);
   assert.deepEqual([r.ok, r.charged], [true, 6_000_000_000n]);
   assert.equal(call(ps, "Lido stake", "submit(address _referral)", [zeroAddress], 11n * 10n ** 18n).ok, false);
@@ -135,11 +138,11 @@ const encodeOrder = (o) => encodeAbiParameters(
 test("CoW: sell orders paid to the wallet (receiver 0 or itself), sold amount charged", () => {
   const [order] = P.offchain.cow({ chainId: BASE, tokensIn: T, tokensOut: T });
   const ds = P.offchain.cowDomainSeparator(BASE);
-  const r = checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: zeroAddress, sellAmount: 2_000_000n }) }, ME);
+  const r = checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: zeroAddress, sellAmount: 2_000_000n }) }, CTX);
   assert.deepEqual([r.ok, r.charged], [true, 2_000_000n]);
-  assert.equal(checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: ME, sellAmount: 1n }) }, ME).ok, true);
-  assert.equal(checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: THIEF, sellAmount: 1n }) }, ME).ok, false);
-  assert.equal(checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: ME, sellAmount: 1n, kind: "buy" }) }, ME).ok, false);
+  assert.equal(checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: ME, sellAmount: 1n }) }, CTX).ok, true);
+  assert.equal(checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: THIEF, sellAmount: 1n }) }, CTX).ok, false);
+  assert.equal(checkTyped(order, { domainSeparator: ds, encoded: encodeOrder({ sellToken: USDC.address, buyToken: WETH.address, receiver: ME, sellAmount: 1n, kind: "buy" }) }, CTX).ok, false);
   // The type hash is CoW's (GPv2Order.TYPE_HASH).
   assert.equal(order.typeHash, 0xd5a25ba2e97094ad7d83dc28a6572da797d6b3e7fc6663bd93efb789fc17e489n);
 });
@@ -148,8 +151,8 @@ test("Hyperliquid: withdrawals only to the wallet; agents listed", () => {
   const ps = P.offchain.hyperliquid({ agents: [ME], selfAddress: ME });
   const w = ps.find((p) => p.label === "Hyperliquid withdraw to the wallet");
   const enc = (dest) => encodeAbiParameters([{ type: "bytes32" }, { type: "bytes32" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint64" }], [toHex(w.typeHash, { size: 32 }), keccak256(toHex("Mainnet")), keccak256(toHex(dest)), keccak256(toHex("100")), 1n]);
-  assert.equal(checkTyped(w, { domainSeparator: w.domainSeparator, encoded: enc(ME.toLowerCase()) }, ME).ok, true);
-  assert.equal(checkTyped(w, { domainSeparator: w.domainSeparator, encoded: enc(THIEF) }, ME).ok, false);
+  assert.equal(checkTyped(w, { domainSeparator: w.domainSeparator, encoded: enc(ME.toLowerCase()) }, CTX).ok, true);
+  assert.equal(checkTyped(w, { domainSeparator: w.domainSeparator, encoded: enc(THIEF) }, CTX).ok, false);
 });
 
 test("Jupiter: output to the wallet's own token account, input charged by mint (from the end)", async () => {
@@ -175,4 +178,37 @@ test("builder refuses what it cannot enforce", async () => {
   assert.throws(() => b.allowCall({ chainId: 1, target: ME, fn: "f(int256 x)", where: { x: b.gt(1) } }), /unsigned/);
   assert.throws(() => b.allowCall({ chainId: 1, target: ME, fn: "f((address a,bytes b)[] xs)", where: { xs: b.every(b.self()) } }), /maxLength/);
   assert.throws(() => P.tokenList(1, ["WETH"]), /price/);
+  assert.throws(() => b.allowCall({ chainId: 1, target: ME, fn: "f(address to)", where: { to: b.eq((1n << 160n) + 5n) } }), /not an address/);
+  assert.throws(() => b.allowCall({ chainId: 1, target: ME, fn: "f(bytes4 x)", where: { x: b.none(b.eq("0x12345678")) } }), /none/);
+});
+
+test("\"none of\" cannot be met by another way of writing the value", async () => {
+  const b = await import("../permissions/builder.mjs");
+  const fn = "f(address to,uint8 kind,uint256 n)";
+  const data = (to, kind) => `${encodeFunctionData({ abi: [parseAbiItem(`function ${fn}`)], args: [ME, 0, 0n] }).slice(0, 10)}${[to, kind, 7n].map((x) => BigInt(x).toString(16).padStart(64, "0")).join("")}`;
+  const p = b.allowCall({ chainId: 1, target: ME, fn, where: { to: b.none(b.eq(THIEF)), kind: b.none(b.eq(5)), n: b.none(b.eq(8)) } });
+  const ok = (to, kind) => checkCall(p, { chainId: 1, to: ME, value: 0n, data: data(to, kind) }, CTX).ok;
+  assert.equal(ok(ME, 4n), true);
+  assert.equal(ok(THIEF, 4n), false);
+  assert.equal(ok(ME, 5n), false);
+  // Old contracts drop the unused bits: the same address, the same small number.
+  assert.equal(ok(BigInt(THIEF) + (1n << 160n), 4n), false);
+  assert.equal(ok(ME, 5n + 256n), false);
+});
+
+test("the native value is charged as it leaves, not when it stays", async () => {
+  const b = await import("../permissions/builder.mjs");
+  const half = 5n * 10n ** 17n;
+  const run = (p, value, data) => checkCall(p, { chainId: 1, to: ME, value, data }, CTX);
+  assert.equal(run(b.allowTransfer({ chainId: 1, target: ME }), half, "0x").charged, 1_500_000_000n);
+  assert.equal(run(b.allowTransfer({ chainId: 1, target: ME }), half, "0x12345678").ok, false);
+  assert.equal(run(b.allowAnyCall({ chainId: 1, target: ME, maxValue: half }), half, "0x12").charged, 1_500_000_000n);
+  const wrap = P.evm.uniswap({ chainId: BASE, tokensIn: T, tokensOut: T, wrap: true }).find((x) => x.label === "Wrap ETH");
+  assert.deepEqual(Object.values(checkCall(wrap, { chainId: BASE, to: wrap.target, value: half, data: "0xd0e30db0" }, CTX)), [true, 0n]);
+  // Without a price nothing is free.
+  assert.equal(checkCall(b.allowTransfer({ chainId: 1, target: ME }), { chainId: 1, to: ME, value: 1n, data: "0x" }, { self: ME, prices: [] }).reason, "NO_PRICE");
+  // A token worth almost nothing still has a price: 2.5 million at 0.00000385 USD.
+  const few = b.allowCall({ chainId: 1, target: ME, fn: "transfer(address to,uint256 amount)", where: { amount: b.priced({ price: 1, decimals: 18 }) } });
+  const data = encodeFunctionData({ abi: [parseAbiItem("function transfer(address to,uint256 amount)")], args: [ME, 2_500_000n * 10n ** 18n] });
+  assert.equal(checkCall(few, { chainId: 1, to: ME, value: 0n, data }, { ...CTX, prices: [1n, P.usd18("0.00000385")] }).charged, 9_625_000n);
 });

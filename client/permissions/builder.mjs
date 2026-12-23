@@ -6,12 +6,13 @@
 //
 // Conditions (they compose): eq, oneOf, gt, lt, between, self (the role's own wallet), wallets(list)
 // (one of the vault's wallets, e.g. on another chain for a bridge), budget(decimals) (charged to the
-// rolling budget, a stablecoin), priced({ priceMicroUsd, decimals }), bytesEq, maxLength, every,
-// some, bitmask, and, or, none, any. Static tuples are flattened; dynamic tuples become MATCHES
+// rolling budget, a stablecoin), priced({ price, decimals }) (charged at one of the policy's prices),
+// bytesEq, maxLength, every, some, bitmask, and, or, none, any. Native value is always charged,
+// unless `keepsValue`. Static tuples are flattened; dynamic tuples become MATCHES
 // nodes; arrays of static elements take every / some. Unknown names and impossible conditions are
 // refused here, before the role is registered.
 import { keccak256, parseAbiItem, toFunctionSelector, toHex } from "viem";
-import { OP, SOLANA_ACCOUNT, SOLANA_FROM_END } from "../gate.mjs";
+import { OP, SOLANA_ACCOUNT, SOLANA_FROM_END, priced as pricedValue } from "../gate.mjs";
 
 // ------------------------------------------------------------------ conditions (a small tree)
 
@@ -31,7 +32,8 @@ export const self = () => node("self");
 /** One of `addresses` (the vault's wallets: a bridge's recipient on the destination chain). */
 export const wallets = (addresses) => oneOf(addresses);
 export const budget = (decimals) => node("budget", { decimals });
-export const priced = ({ priceMicroUsd, decimals }) => node("priced", { priceMicroUsd, decimals });
+/** `price`: an index in the policy's prices. */
+export const priced = ({ price, decimals }) => node("priced", { price, decimals });
 export const bytesEq = (hex) => node("bytesEq", { hex });
 export const maxLength = (n) => node("maxLength", { n });
 export const every = (cond) => node("every", { cond });
@@ -73,6 +75,23 @@ const scalarKind = (type) => {
   if (/^bytes\d+$/.test(type)) return "bytesN";
   return null;
 };
+/** Bits a value of `type` really uses, when contracts may ignore the others. */
+const narrowBits = (type) => {
+  if (type === "bool") return 1;
+  const m = type.match(/^uint(\d+)$/);
+  return m && Number(m[1]) < 256 ? Number(m[1]) : null;
+};
+const hasNone = (c) => c?.kind === "nor" || (c?.conds ?? []).some(hasNone);
+/** "None of" on a type narrower than a word: a contract that ignores the unused bits would accept
+ *  another way of writing the value refused, so the word itself must be in range. (Addresses are
+ *  compared with EQ_ADDRESS, which refuses such words.) */
+function inRange(cond, type, name) {
+  if (!hasNone(cond) || type === "address") return cond;
+  const bits = narrowBits(type);
+  if (bits) return and(node("lt", { value: 1n << BigInt(bits) }), cond);
+  if (/^(u?int(256)?|bytes32)$/.test(type)) return cond;
+  throw new Error(`${name}: "none" is not available on ${type}`);
+}
 
 /** Compiles `where` (an object keyed by parameter names) over `params` laid out from word 0. */
 function compileFields(params, where, path, out, parent) {
@@ -118,7 +137,7 @@ function compileFields(params, where, path, out, parent) {
       if (cond.kind !== "every" && cond.kind !== "some") throw new Error(`${name} is an array: use every(...), some(...) or maxLength(n)`);
       const a = { op: cond.kind === "every" ? OP.ARRAY_EVERY : OP.ARRAY_SOME, param: at, parentRef: parent, id: Symbol(name) };
       out.push(a);
-      compileScalar(cond.cond, scalarKind(elem.type), 0, name, out, a.id);
+      compileScalar(inRange(cond.cond, elem.type, name), scalarKind(elem.type), 0, name, out, a.id);
       continue;
     }
     if (p.type === "bytes" || p.type === "string") {
@@ -130,37 +149,43 @@ function compileFields(params, where, path, out, parent) {
     }
     const kind = scalarKind(p.type);
     if (!kind) throw new Error(`${name}: type ${p.type} not supported`);
-    compileScalar(cond, kind, at, name, out, parent);
+    compileScalar(inRange(cond, p.type, name), kind, at, name, out, parent);
   }
 }
 
 function compileScalar(cond, kind, param, name, out, parent) {
   const push = (op, value = 0n) => out.push({ op, param, value, parentRef: parent });
+  const EQ = kind === "address" ? OP.EQ_ADDRESS : OP.EQ;
+  const word = (v) => {
+    const x = asWord(v);
+    if (kind === "address" && x >> 160n) throw new Error(`${name}: not an address: ${v}`);
+    return x;
+  };
   switch (cond.kind) {
     case "any":
       return;
     case "eq":
-      return push(OP.EQ, asWord(cond.value));
+      return push(EQ, word(cond.value));
     case "oneOf": {
-      if (cond.values.length === 1) return push(OP.EQ, asWord(cond.values[0]));
+      if (cond.values.length === 1) return push(EQ, word(cond.values[0]));
       const o = { op: OP.OR, param: 0, parentRef: parent, id: Symbol(name) };
       out.push(o);
-      for (const v of cond.values) out.push({ op: OP.EQ, param, value: asWord(v), parentRef: o.id });
+      for (const v of cond.values) out.push({ op: EQ, param, value: word(v), parentRef: o.id });
       return;
     }
     case "gt":
     case "lt":
-      if (kind !== "uint") throw new Error(`${name}: ${cond.kind} needs an unsigned integer (is ${kind})`);
+      if (kind !== "uint" && kind !== "bool") throw new Error(`${name}: ${cond.kind} needs an unsigned integer (is ${kind})`);
       return push(cond.kind === "gt" ? OP.GT : OP.LT, asWord(cond.value));
     case "self":
-      if (kind !== "address" && kind !== "bytesN" && kind !== "uint") throw new Error(`${name}: self() needs an address`);
+      if (!["address", "key", "bytesN", "uint"].includes(kind)) throw new Error(`${name}: self() needs an address`);
       return push(OP.EQ_SELF);
     case "budget":
       if (kind !== "uint") throw new Error(`${name}: budget() needs an amount`);
       return push(OP.ALLOWANCE, BigInt(cond.decimals));
     case "priced":
       if (kind !== "uint") throw new Error(`${name}: priced() needs an amount`);
-      return push(OP.ALLOWANCE_PRICED, (BigInt(cond.priceMicroUsd) << 8n) | BigInt(cond.decimals));
+      return push(OP.ALLOWANCE_PRICED, pricedValue(cond));
     case "bitmask":
       return push(OP.BITMASK, (BigInt(cond.shift) << 240n) | (BigInt(cond.mask) << 120n) | BigInt(cond.expected));
     case "and":
@@ -194,22 +219,24 @@ function flatten(items) {
 const fnItem = (fn) => (typeof fn === "string" ? parseAbiItem(fn.startsWith("function") ? fn : `function ${fn}`) : fn);
 
 /** An EVM call permission. `fn`: a human-readable signature or an ABI item; `where`: conditions by
- *  parameter name; `maxValue`: native value per call (wei); `support`: a step the protocol's other
- *  functions need (the role editor keeps it whatever functions are chosen). */
-export function allowCall({ chainId, target, fn, where = {}, maxValue = 0n, chargeValue, label, support = false }) {
+ *  parameter name; `maxValue`: native value per call (wei), charged to the budget unless
+ *  `keepsValue` (the call gives it back as a token of the wallet: wrapping ETH); `support`: a step
+ *  the protocol's other functions need (the role editor keeps it whatever functions are chosen). */
+export function allowCall({ chainId, target, fn, where = {}, maxValue = 0n, keepsValue = false, label, support = false }) {
   const item = fnItem(fn);
   const items = [];
   compileFields(item.inputs, where, [], items, null);
-  // Native value charged to the budget at `chargeValue` micro-USD per coin.
-  if (chargeValue !== undefined) items.push({ op: OP.VALUE_PRICED, param: 0, value: BigInt(chargeValue), parentRef: null });
-  const permission = { kind: "evm", chainId, target, selector: Number(BigInt(toFunctionSelector(item))), anyFunction: false, maxValue: BigInt(maxValue), conditions: flatten(items), label: label ?? `${item.name} on ${target}` };
+  const permission = { kind: "evm", chainId, target, call: "function", selector: Number(BigInt(toFunctionSelector(item))), maxValue: BigInt(maxValue), keepsValue, conditions: flatten(items), label: label ?? `${item.name} on ${target}` };
   // What it was built from (not serialized): the role editor describes it and adds conditions.
-  Object.defineProperty(permission, "origin", { value: { chainId, target, fn, where, maxValue, chargeValue, label, support, name: item.name, inputs: item.inputs }, enumerable: false });
+  Object.defineProperty(permission, "origin", { value: { chainId, target, fn, where, maxValue, keepsValue, label, support, name: item.name, inputs: item.inputs }, enumerable: false });
   return permission;
 }
 
 /** Any function of a contract (no condition possible): use sparingly. */
-export const allowAnyCall = ({ chainId, target, maxValue = 0n, label }) => ({ kind: "evm", chainId, target, selector: 0, anyFunction: true, maxValue: BigInt(maxValue), conditions: [], label });
+export const allowAnyCall = ({ chainId, target, maxValue = 0n, label }) => ({ kind: "evm", chainId, target, call: "any", selector: 0, maxValue: BigInt(maxValue), keepsValue: false, conditions: [], label });
+
+/** Sends the chain's coin to `target`, nothing else (no calldata); charged to the budget. */
+export const allowTransfer = ({ chainId, target, maxValue = (1n << 128n) - 1n, label }) => ({ kind: "evm", chainId, target, call: "transfer", selector: 0, maxValue: BigInt(maxValue), keepsValue: false, conditions: [], label });
 
 // ------------------------------------------------------------------ EIP-712
 
@@ -260,7 +287,7 @@ export function allowSolana({ cluster, program, prefix, selfKey, accounts = {}, 
   // Solana fields as pseudo-parameters: account i is word SOLANA_ACCOUNT + i, data offsets as u64.
   const items = [];
   const branch = (acc, dat, parent) => {
-    for (const [pos, cond] of Object.entries(acc)) compileScalar(cond, "address", SOLANA_ACCOUNT + Number(pos), `account ${pos}`, items, parent);
+    for (const [pos, cond] of Object.entries(acc)) compileScalar(cond, "key", SOLANA_ACCOUNT + Number(pos), `account ${pos}`, items, parent);
     // `data` keys: a byte offset, or `-n` for the u64 n bytes from the end.
     for (const [offset, cond] of Object.entries(dat)) compileScalar(cond, "uint", Number(offset) < 0 ? SOLANA_FROM_END - Number(offset) : Number(offset), `data@${offset}`, items, parent);
   };
@@ -278,13 +305,13 @@ export function allowSolana({ cluster, program, prefix, selfKey, accounts = {}, 
 }
 
 /** `amountField` charged by token (`tokenField`): `{ $or: [{ token: eq(USDC), amount: budget(6) },
- *  { token: eq(WETH), amount: priced(...) }] }`. `tokens: [{ address, decimals, priceMicroUsd? }]`
- *  (no price: a stablecoin). Also restricts the token to the list. */
+ *  { token: eq(WETH), amount: priced(...) }] }`. `tokens: [{ address, decimals, price? }]` (`price`:
+ *  an index in the policy's prices; none: a stablecoin). Also restricts the token to the list. */
 export function spend(tokenField, amountField, tokens) {
   return {
     $or: tokens.map((t) => ({
       [tokenField]: eq(t.address),
-      [amountField]: t.priceMicroUsd === undefined ? budget(t.decimals) : priced({ priceMicroUsd: t.priceMicroUsd, decimals: t.decimals }),
+      [amountField]: t.price === undefined ? budget(t.decimals) : priced({ price: t.price, decimals: t.decimals }),
     })),
   };
 }

@@ -1,5 +1,5 @@
-// Solana presets: Jupiter swaps whose output lands in the role's own token accounts, the compute
-// budget and associated token accounts they need. Jupiter transactions must be legacy (or v0
+// Solana presets: Jupiter swaps whose output lands in the role's own token accounts, and the
+// associated token accounts they need. Jupiter transactions must be legacy (or v0
 // without lookup tables): ask the Jupiter API for `asLegacyTransaction`.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -47,19 +47,18 @@ const word = (bytes) => BigInt(`0x${bytesToHex(bytes)}`);
 const disc = (name) => bytesToHex(sha256(new TextEncoder().encode(`global:${name}`)).subarray(0, 8));
 
 /** `self`: the role's wallet (base58); `tokensIn` / `tokensOut`: `[{ mint, decimals,
- *  priceMicroUsd? }]` (input amounts charged by mint). */
+ *  price? }]` (input amounts charged by mint; `price`: an index in the policy's prices). The
+ *  compute budget instructions need no permission: their fee counts in the budget. */
 export function jupiter({ cluster = "solana", self: me, tokensIn, tokensOut }) {
   const selfKey = word(keyBytes(me));
   const inAta = (t) => word(ata(me, t.mint));
   const outAtas = tokensOut.map((t) => word(ata(me, t.mint)));
-  const charge = (t) => (t.priceMicroUsd === undefined ? budget(t.decimals) : priced({ priceMicroUsd: t.priceMicroUsd, decimals: t.decimals }));
+  const charge = (t) => (t.price === undefined ? budget(t.decimals) : priced({ price: t.price, decimals: t.decimals }));
   const program = key(PROGRAMS.jupiter);
   // in_amount: 19 bytes from the end (in_amount u64, quoted_out u64, slippage u16, fee u8).
   return [
     allowSolana({ cluster, program, prefix: disc("route"), selfKey, label: "Jupiter route", accounts: { 1: self(), 3: oneOf(outAtas), 4: oneOf([...outAtas, program]) }, $or: tokensIn.map((t) => ({ accounts: { 2: eq(inAta(t)) }, data: { [-19]: charge(t) } })) }),
     allowSolana({ cluster, program, prefix: disc("shared_accounts_route"), selfKey, label: "Jupiter shared accounts route", accounts: { 2: self(), 6: oneOf(outAtas) }, $or: tokensIn.map((t) => ({ accounts: { 3: eq(inAta(t)) }, data: { [-19]: charge(t) } })) }),
-    allowSolana({ cluster, program: key(PROGRAMS.computeBudget), prefix: "02", selfKey, label: "compute unit limit" }),
-    allowSolana({ cluster, program: key(PROGRAMS.computeBudget), prefix: "03", selfKey, label: "compute unit price" }),
     allowSolana({ cluster, program: key(PROGRAMS.ata), prefix: "01", selfKey, label: "create own token account", accounts: { 0: self(), 2: self() } }),
   ];
 }

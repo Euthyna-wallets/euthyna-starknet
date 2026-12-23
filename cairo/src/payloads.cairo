@@ -1,15 +1,25 @@
 //! What a role can ask to sign, besides EVM transactions: EIP-712 typed data, personal messages,
 //! Solana messages and Bitcoin transactions. Each is checked against one or more permissions of
 //! the role's tree (`conditions`) inside the proof, and yields the signature requests it needs
-//! (curve, chain, hash), all from the role's wallets.
+//! (curve, chain, hash), all from the role's wallets. Network fees always count in the budget:
+//! an EVM transaction's (`gate_policy`), a Solana message's (signatures and priority fee, at their
+//! maximum) and a Bitcoin transaction's (exact: the amounts it spends are read from the
+//! transactions that paid them, as hardware wallets do, never claimed).
 use core::sha256::compute_sha256_byte_array;
 use crate::conditions::{
-    AnyPermission, PermissionWitness, Source, check_conditions, errors as cerrors, open_permission,
-    priced,
+    AnyPermission, Context, PermissionWitness, Source, check_conditions, errors as cerrors,
+    open_permission, priced,
 };
 use crate::eth_tx::{Eip1559Tx, keccak_be, signing_hash};
-use crate::gate_policy::{GatePolicy, check_eth_tx_with, errors as perrors};
+use crate::gate_policy::{GatePolicy, check_eth_tx_with, errors as perrors, native_price};
 use crate::vault::{DOMAIN_ED25519, DOMAIN_SECP256K1};
+
+/// ComputeBudget111111111111111111111111111111
+pub const SOLANA_COMPUTE_BUDGET: u256 =
+    0x0306466fe5211732ffecadba72c39be7bc8ce5bbc5f7126b2c439b3a40000000;
+/// Solana's own rules: the fee of one signature, and the most compute units a transaction uses.
+const LAMPORTS_PER_SIGNATURE: u256 = 5_000;
+const MAX_COMPUTE_UNITS: u32 = 1_400_000;
 
 pub mod errors {
     pub const BAD_MESSAGE: felt252 = 'BAD_MESSAGE';
@@ -41,12 +51,23 @@ pub struct SolanaPayload {
     pub message: ByteArray,
 }
 
-#[derive(Serde, Copy, Drop, Debug)]
+/// An input: the output `vout` of `previous`, the whole transaction that created it (serialized
+/// without its witnesses, as its id is computed). Its amount is read there: a signature commits to
+/// the amount of its own input only, so two requests claiming other amounts could otherwise be
+/// joined into one transaction with an enormous fee.
+#[derive(Serde, Clone, Drop, Debug)]
 pub struct BtcInput {
-    /// The previous transaction id as its 32 bytes appear in a serialized transaction.
+    pub previous: ByteArray,
+    pub vout: u32,
+    pub sequence: u32,
+}
+
+/// An input as it is signed (BIP143).
+#[derive(Copy, Drop, Debug, PartialEq)]
+pub struct SpentOutput {
+    /// The previous transaction's id as its 32 bytes appear in a serialized transaction.
     pub txid: u256,
     pub vout: u32,
-    /// Amount of the output spent (committed by each input's signature hash, BIP143).
     pub amount: u64,
     pub sequence: u32,
 }
@@ -202,8 +223,9 @@ pub struct SolanaInstruction {
     pub data: ByteArray,
 }
 
-/// Parses a legacy or v0 message (v0 without address lookup tables).
-pub fn parse_solana_message(message: @ByteArray) -> Array<SolanaInstruction> {
+/// Parses a legacy or v0 message (v0 without address lookup tables): the signatures it needs, and
+/// its instructions.
+pub fn parse_solana_message(message: @ByteArray) -> (u8, Array<SolanaInstruction>) {
     let mut at: u32 = 0;
     let first = byte(message, ref at);
     let versioned = first >= 0x80;
@@ -213,7 +235,9 @@ pub fn parse_solana_message(message: @ByteArray) -> Array<SolanaInstruction> {
     } else {
         at = 0;
     }
-    at += 3; // header
+    let signatures = byte(message, ref at);
+    assert(signatures != 0, errors::BAD_MESSAGE);
+    at += 2; // read-only counts
     let n = compact_u16(message, ref at);
     let mut keys: Array<u256> = array![];
     let mut i = 0;
@@ -257,7 +281,48 @@ pub fn parse_solana_message(message: @ByteArray) -> Array<SolanaInstruction> {
         assert(compact_u16(message, ref at) == 0, errors::BAD_MESSAGE);
     }
     assert(at == message.len(), errors::BAD_MESSAGE);
-    out
+    (signatures, out)
+}
+
+/// Little-endian number of `bytes` bytes at `at`.
+fn le(data: @ByteArray, at: u32, bytes: u32) -> u64 {
+    assert(data.len() >= at + bytes, errors::BAD_MESSAGE);
+    let mut value: u64 = 0;
+    let mut i = bytes;
+    while i != 0 {
+        i -= 1;
+        value = value * 256 + data.at(at + i).unwrap().into();
+    }
+    value
+}
+
+/// The compute budget a message sets: units and price per unit, each at most once.
+#[derive(Copy, Drop)]
+struct ComputeBudget {
+    units: Option<u32>,
+    price: Option<u64>,
+}
+
+/// Reads a ComputeBudget instruction: `SetComputeUnitLimit(u32)` or `SetComputeUnitPrice(u64)`.
+fn read_compute_budget(ref budget: ComputeBudget, data: @ByteArray) {
+    assert(data.len() != 0, errors::BAD_MESSAGE);
+    let kind = data.at(0).unwrap();
+    if kind == 2 {
+        assert(data.len() == 5 && budget.units.is_none(), errors::BAD_MESSAGE);
+        budget.units = Some(le(data, 1, 4).try_into().unwrap());
+    } else if kind == 3 {
+        assert(data.len() == 9 && budget.price.is_none(), errors::BAD_MESSAGE);
+        budget.price = Some(le(data, 1, 8));
+    } else {
+        core::panic_with_felt252(errors::BAD_MESSAGE);
+    }
+}
+
+/// The most a message can cost in fees, in lamports: its signatures and its priority fee.
+fn solana_fee(signatures: u8, budget: ComputeBudget) -> u256 {
+    let units: u256 = budget.units.unwrap_or(MAX_COMPUTE_UNITS).into();
+    let price: u256 = budget.price.unwrap_or(0).into();
+    signatures.into() * LAMPORTS_PER_SIGNATURE + (units * price + 999_999) / 1_000_000
 }
 
 fn starts_with(data: @ByteArray, prefix: @ByteArray) -> bool {
@@ -296,11 +361,76 @@ pub fn p2wpkh_script(pubkey_hash: u256) -> ByteArray {
     s
 }
 
+fn compact_size(data: @ByteArray, ref at: u32) -> u32 {
+    let first = byte(data, ref at);
+    if first < 0xfd {
+        return first.into();
+    }
+    let bytes: u32 = if first == 0xfd {
+        2
+    } else if first == 0xfe {
+        4
+    } else {
+        core::panic_with_felt252(errors::BAD_TX)
+    };
+    let value = le(data, at, bytes);
+    at += bytes;
+    value.try_into().unwrap()
+}
+
+/// The amount of the output `vout` of a serialized transaction (no witnesses), read to its last
+/// byte: the bytes are bound by the transaction's id, so nothing here can be made up.
+pub fn output_amount(transaction: @ByteArray, vout: u32) -> u64 {
+    let mut at: u32 = 4; // version
+    let inputs = compact_size(transaction, ref at);
+    assert(inputs != 0, errors::BAD_TX);
+    let mut i = 0;
+    while i != inputs {
+        at += 36; // outpoint
+        at += compact_size(transaction, ref at);
+        at += 4; // sequence
+        i += 1;
+    }
+    let outputs = compact_size(transaction, ref at);
+    assert(vout < outputs, errors::BAD_TX);
+    let mut amount: u64 = 0;
+    let mut k = 0;
+    while k != outputs {
+        if k == vout {
+            amount = le(transaction, at, 8);
+        }
+        at += 8;
+        at += compact_size(transaction, ref at);
+        k += 1;
+    }
+    assert(at + 4 == transaction.len(), errors::BAD_TX); // locktime
+    amount
+}
+
+/// Each input with the id and amount its previous transaction gives.
+pub fn spent_outputs(inputs: Span<BtcInput>) -> Span<SpentOutput> {
+    let mut out = array![];
+    for input in inputs {
+        out
+            .append(
+                SpentOutput {
+                    txid: sha256d(input.previous),
+                    vout: *input.vout,
+                    amount: output_amount(input.previous, *input.vout),
+                    sequence: *input.sequence,
+                },
+            );
+    }
+    out.span()
+}
+
 /// BIP143 signature hashes (SIGHASH_ALL) of every input, all spending `pubkey_hash`'s P2WPKH.
-pub fn bip143_sighashes(tx: @BitcoinPayload, pubkey_hash: u256) -> Array<u256> {
+pub fn bip143_sighashes(
+    tx: @BitcoinPayload, spent: Span<SpentOutput>, pubkey_hash: u256,
+) -> Array<u256> {
     let mut prevouts: ByteArray = Default::default();
     let mut sequences: ByteArray = Default::default();
-    for input in *tx.inputs {
+    for input in spent {
         append_u256(ref prevouts, *input.txid);
         append_le(ref prevouts, (*input.vout).into(), 4);
         append_le(ref sequences, (*input.sequence).into(), 4);
@@ -316,7 +446,7 @@ pub fn bip143_sighashes(tx: @BitcoinPayload, pubkey_hash: u256) -> Array<u256> {
     let hash_outputs = sha256d(@outputs);
     let h: felt252 = pubkey_hash.try_into().expect(errors::BAD_TX);
     let mut out = array![];
-    for input in *tx.inputs {
+    for input in spent {
         let mut pre: ByteArray = Default::default();
         append_le(ref pre, (*tx.version).into(), 4);
         append_u256(ref pre, hash_prevouts);
@@ -365,14 +495,19 @@ fn contains(list: Span<u256>, value: u256) -> bool {
 
 // ---------------------------------------------------------------- dispatch
 
-/// Checks a payload against the role's policy and the permissions it opens. Returns the
-/// signatures it needs, the digest the role's key signs, and what it charges to the budget.
+/// Checks a payload against the role's policy and the permissions it opens. `prices`: the policy's,
+/// resolved (USD with 18 decimals per whole coin). Returns the signatures it needs, the digest the role's key
+/// signs, and what it charges to the budget.
 pub fn check_payload(
-    policy: @GatePolicy, payload: @RolePayload, permissions: Span<PermissionWitness>, now: u64,
+    policy: @GatePolicy,
+    payload: @RolePayload,
+    permissions: Span<PermissionWitness>,
+    now: u64,
+    prices: Span<u256>,
 ) -> (Array<SignTarget>, u256, u256) {
     match payload {
         RolePayload::Evm(tx) => {
-            let amount = check_eth_tx_with(policy, tx, now, permissions);
+            let amount = check_eth_tx_with(policy, tx, now, permissions, prices);
             let hash = signing_hash(tx);
             (
                 array![SignTarget { domain: DOMAIN_SECP256K1, chain: (*tx.chain_id).into(), hash }],
@@ -400,7 +535,9 @@ pub fn check_payload(
             );
             let own: felt252 = (*policy.self_address).into();
             let charged = check_conditions(
-                *p.conditions, Source::Abi((t.encoded, 32, 0)), own.into(),
+                *p.conditions,
+                Source::Abi((t.encoded, 32, 0)),
+                Context { self_word: own.into(), prices },
             );
             let hash = typed_digest(*t.domain_separator, t.encoded);
             (
@@ -433,14 +570,19 @@ pub fn check_payload(
         },
         RolePayload::Solana(s) => {
             assert(now <= *policy.expires_at, perrors::ROLE_EXPIRED);
-            let instructions = parse_solana_message(s.message);
-            assert(
-                !instructions.is_empty() && permissions.len() == instructions.len(),
-                errors::PERMISSION_COUNT,
-            );
+            let coin = native_price(policy, *s.cluster, prices);
+            let (signatures, instructions) = parse_solana_message(s.message);
+            assert(!instructions.is_empty(), errors::PERMISSION_COUNT);
             let mut charged: u256 = 0;
+            let mut budget = ComputeBudget { units: None, price: None };
             let mut k = 0;
             for ix in instructions.span() {
+                // Compute budget instructions only set the fee, counted below: no permission.
+                if *ix.program == SOLANA_COMPUTE_BUDGET {
+                    read_compute_budget(ref budget, ix.data);
+                    continue;
+                }
+                assert(k < permissions.len(), errors::PERMISSION_COUNT);
                 let opened = open_permission(
                     permissions[k], *policy.permissions_root, *policy.permissions_depth,
                 );
@@ -453,10 +595,14 @@ pub fn check_payload(
                 assert(starts_with(ix.data, p.data_prefix), cerrors::FUNCTION_NOT_ALLOWED);
                 charged +=
                     check_conditions(
-                        *p.conditions, Source::Solana((ix.data, *ix.accounts)), *p.self_key,
+                        *p.conditions,
+                        Source::Solana((ix.data, *ix.accounts)),
+                        Context { self_word: *p.self_key, prices },
                     );
                 k += 1;
             }
+            assert(k == permissions.len(), errors::PERMISSION_COUNT);
+            charged += priced(solana_fee(signatures, budget), coin, 9);
             let hash = keccak_be(s.message);
             (array![SignTarget { domain: DOMAIN_ED25519, chain: *s.cluster, hash }], hash, charged)
         },
@@ -472,9 +618,11 @@ pub fn check_payload(
             };
             assert(*p.network == *b.network, cerrors::FUNCTION_NOT_ALLOWED);
             assert(!(*b.inputs).is_empty() && !(*b.outputs).is_empty(), errors::BAD_TX);
+            let coin = native_price(policy, *b.network, prices);
             let own = p2wpkh_script(*p.self_pubkey_hash);
+            let spent = spent_outputs(*b.inputs);
             let mut total_in: u64 = 0;
-            for input in *b.inputs {
+            for input in spent {
                 total_in += *input.amount;
             }
             let mut total_out: u64 = 0;
@@ -490,18 +638,13 @@ pub fn check_payload(
                 );
                 sent += *output.amount;
             }
-            // Every input is signed in this request, each signature commits its amount: the fee
-            // is exact once the transaction is valid.
+            // The amounts come from the previous transactions themselves: the fee is exact.
             assert(total_in >= total_out, errors::BAD_TX);
             let fee = total_in - total_out;
             assert(sent <= *p.max_amount, errors::AMOUNT_OVER_LIMIT);
             assert(fee <= *p.max_fee, errors::FEE_OVER_LIMIT);
-            let charged = if *p.price == 0 {
-                0
-            } else {
-                priced((sent + fee).into(), (*p.price).into(), 8)
-            };
-            let hashes = bip143_sighashes(b, *p.self_pubkey_hash);
+            let charged = priced((sent + fee).into(), coin, 8);
+            let hashes = bip143_sighashes(b, spent, *p.self_pubkey_hash);
             let mut targets = array![];
             for h in hashes.span() {
                 targets

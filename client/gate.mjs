@@ -6,8 +6,8 @@ import { encodePayload, payloadTargets } from "./role_payloads.mjs";
 import { bytesToBigInt, hexToBytes, randomBytes } from "./bytes.mjs";
 
 const tag = (s) => BigInt(shortString.encodeShortString(s));
-export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V4");
-export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V2");
+export const GATE_POLICY_TAG = tag("EUTHYNA_GATE_POLICY_V5");
+export const PERMISSION_TAG = tag("EUTHYNA_PERMISSION_V3");
 export const AGENT_SIG_TAG = tag("EUTHYNA_GATE_SIG_V1");
 export const BUDGET_NOTE_TAG = tag("EUTHYNA_BUDGET_NOTE_V1");
 export const BUDGET_NULLIFIER_TAG = tag("EUTHYNA_BUDGET_NF_V1");
@@ -39,9 +39,13 @@ export const encodeTx = (tx) => [
   ...byteArray(tx.data ?? "0x"),
 ];
 
+/** `{ expiresAt, chains: [{ id, native }], maxValue, maxGasCost, budget: { period, limit },
+ *  prices: [{ pair, reference }], permissionsRoot, … }`: `native` is the chain's coin, an index in
+ *  `prices`; `pair` its live price on Starknet ("ETH/USD", null: none), `reference` the owners'
+ *  price (micro-USD per whole coin), used when there is no recent live one. */
 export const encodePolicy = (p) => [
   BigInt(p.expiresAt),
-  ...span(p.chainIds),
+  ...span(p.chains, (c) => [chainFelt(c.id), BigInt(c.native)]),
   ...u256(p.maxValue),
   ...u256(p.maxGasCost),
   ...span(p.allowedTargets),
@@ -49,6 +53,7 @@ export const encodePolicy = (p) => [
   ...span(p.erc20Recipients),
   BigInt(p.budget?.period ?? 0),
   ...u256(p.budget?.limit ?? 0),
+  ...span(p.prices ?? [], (x) => [x.pair ? tag(x.pair) : 0n, BigInt(x.reference)]),
   ...span(p.conditions ?? [], (c) => [
     ...u256(c.chainId),
     BigInt(c.account),
@@ -67,27 +72,31 @@ export const encodePolicy = (p) => [
 // ------------------------------------------------------------------ Zodiac-style permissions
 //
 // (`cairo/src/conditions.cairo`) `kind` selects the permission:
-// - "evm" (default): `{ chainId, target, selector, anyFunction, maxValue, conditions }`
+// - "evm" (default): `{ chainId, target, call, selector, maxValue, keepsValue, conditions }`; `call`:
+//   "function" (`selector`, default), "any" (any calldata) or "transfer" (none: the chain's coin);
+//   the native value counts in the budget unless `keepsValue` (it wraps ETH: it stays)
 // - "typed": `{ chainId, domainSeparator, typeHash, conditions }` (EIP-712)
 // - "personal": `{ chainId, messageHash }` (personal_sign; 0: any message)
 // - "solana": `{ cluster, program, dataPrefix (hex), selfKey, conditions }` (one instruction)
-// - "bitcoin": `{ network, selfPubkeyHash, recipients (sha256 of scripts), maxAmount, maxFee, price }`
+// - "bitcoin": `{ network, selfPubkeyHash, recipients (sha256 of scripts), maxAmount, maxFee }`
 // Conditions: `[{ parent, op, param, value }]`. A role's permissions are the leaves of a Merkle
 // tree; its policy keeps the root (`permissionsRoot`, `permissionsDepth`), a request opens only
 // the ones it uses.
 
 export const OP = {
   PASS: 0, AND: 1, OR: 2, NOR: 3, EQ: 10, GT: 11, LT: 12, EQ_SELF: 13, BITMASK: 14, ALLOWANCE: 15, VALUE_LTE: 16,
-  ALLOWANCE_PRICED: 17, EQ_BYTES: 18, LEN_LTE: 19, ARRAY_SOME: 20, ARRAY_EVERY: 21, MATCHES: 22, VALUE_PRICED: 23,
+  ALLOWANCE_PRICED: 17, EQ_BYTES: 18, LEN_LTE: 19, ARRAY_SOME: 20, ARRAY_EVERY: 21, MATCHES: 22, EQ_ADDRESS: 24,
 };
+/** What an EVM permission lets through (`call`). */
+export const CALLS = ["function", "any", "transfer"];
 /** Solana `param` reading the instruction's account `i`: `SOLANA_ACCOUNT + i`. */
 export const SOLANA_ACCOUNT = 0x10000;
 /** Solana `param` reading the u64 `n` bytes from the end of the data: `SOLANA_FROM_END + n`. */
 export const SOLANA_FROM_END = 0x8000;
 /** `BITMASK` value: `(word >> 8 * shift) & mask == expected` (mask and expected: 120 bits). */
 export const bitmask = ({ shift = 0, mask, expected }) => (BigInt(shift) << 240n) | (BigInt(mask) << 120n) | BigInt(expected);
-/** `ALLOWANCE_PRICED` value: a fixed price in micro-USD per whole token. */
-export const priced = ({ priceMicroUsd, decimals }) => (BigInt(priceMicroUsd) << 8n) | BigInt(decimals);
+/** `ALLOWANCE_PRICED` value: an index in the policy's prices. */
+export const priced = ({ price, decimals }) => (BigInt(price) << 8n) | BigInt(decimals);
 
 const encodeConditions = (cs) => span(cs ?? [], (c) => [BigInt(c.parent ?? 0), BigInt(c.op), BigInt(c.param ?? 0), ...u256(c.value ?? 0)]);
 const chainFelt = (c) => (typeof c === "string" && !/^(0x[0-9a-f]+|[0-9]+)$/i.test(c) ? tag(c) : BigInt(c));
@@ -98,7 +107,8 @@ export function encodePermission(p) {
   const k = BigInt(PERMISSION_KINDS.indexOf(kind));
   switch (kind) {
     case "evm":
-      return [k, BigInt(p.chainId), BigInt(p.target), BigInt(p.selector ?? 0), p.anyFunction ? 1n : 0n, ...u256(p.maxValue ?? 0), ...encodeConditions(p.conditions)];
+      if (!CALLS.includes(p.call ?? "function")) throw new Error(`unknown call ${p.call}`);
+      return [k, BigInt(p.chainId), BigInt(p.target), BigInt(CALLS.indexOf(p.call ?? "function")), BigInt(p.selector ?? 0), ...u256(p.maxValue ?? 0), p.keepsValue ? 1n : 0n, ...encodeConditions(p.conditions)];
     case "typed":
       return [k, BigInt(p.chainId), ...u256(p.domainSeparator), ...u256(p.typeHash), ...encodeConditions(p.conditions)];
     case "personal":
@@ -108,7 +118,7 @@ export function encodePermission(p) {
     case "delegation":
       return [k, BigInt(p.chainId), BigInt(p.address)];
     case "bitcoin":
-      return [k, chainFelt(p.network), ...u256(p.selfPubkeyHash), ...span(p.recipients ?? [], (r) => u256(r)), BigInt(p.maxAmount), BigInt(p.maxFee), BigInt(p.price ?? 0)];
+      return [k, chainFelt(p.network), ...u256(p.selfPubkeyHash), ...span(p.recipients ?? [], (r) => u256(r)), BigInt(p.maxAmount), BigInt(p.maxFee)];
     default:
       throw new Error(`unknown permission kind ${kind}`);
   }

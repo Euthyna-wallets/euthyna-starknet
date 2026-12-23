@@ -15,10 +15,13 @@
 //! - `shared_gate`: one gate for every vault's roles, proven and published in batches by a
 //!   bundler (the relayer).
 //! - `fact_registry`: Herodotus Satellite interface (proven Ethereum state on Starknet).
+//! - `clear_signing`: the message an Ethereum owner's wallet displays, rebuilt by the proof.
+//! - `price_board`: live prices for the budgets (Pragma's oracle, copied into one slot each).
 //! - `conditions`: Zodiac-style permissions (target, function, parameter conditions) in a tree.
 //! - `role_tree`: roles as Merkle leaves, and wallet paths that name no vault.
 //! - `shielded_vaults`: multisigs that are only commitments; owners' approvals checked in proofs.
 pub mod bitcoin;
+pub mod clear_signing;
 pub mod conditions;
 pub mod ed25519;
 pub mod email;
@@ -28,6 +31,7 @@ pub mod gate_policy;
 pub mod payloads;
 pub mod policy;
 pub mod pool_types;
+pub mod price_board;
 pub mod private_role_account;
 pub mod role_gate;
 pub mod role_tree;

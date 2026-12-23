@@ -9,7 +9,7 @@
 // nothing about how many owners and guardians the vault has. Its size is fixed.
 // Keys: an owner's box key is X25519; `boxKeyFromSeed` derives it from 32 secret bytes (e.g. an
 // Ethereum signature of `BOX_KEY_MESSAGE`, or a passkey PRF output), so no new secret to keep.
-import { stateCommitment, stateNullifier } from "./shielded.mjs";
+import { firstState, stateCommitment, stateNullifier } from "./shielded.mjs";
 import { base64UrlToBytes, bigIntToBytes, bytesToBigInt, hexToBytes } from "./bytes.mjs";
 
 const subtle = globalThis.crypto.subtle;
@@ -146,24 +146,28 @@ export async function openState({ blob, boxKey, slots = SLOTS }) {
 }
 
 /**
- * The vault's current state from the chain: `events` are `StatePublished { commitment, blob }`
- * (oldest first), `isSpent(nullifier)` reads the contract. Keeps the states this key opens whose
- * commitment matches (a blob cannot pass another state off as the vault's) and returns the
- * unspent one with the highest nonce, with its `extra` data.
+ * The vaults' current states from the chain: `events` are `StatePublished { commitment, blob }`
+ * (oldest first), `isSpent(nullifier)` and `isState(commitment)` read the contract. Anyone can
+ * publish a blob, sealed for anyone: only two kinds of states count, a first state that is the one
+ * its seed and configuration give, and a state out of a proven action (`isState`). Returns, per
+ * vault this key opens, the unspent one, with its `extra` data.
  */
-export async function syncVault({ events, boxKey, isSpent, slots = SLOTS }) {
-  const states = new Map(); // idSeed -> best
+export async function syncVault({ events, boxKey, isSpent, isState, slots = SLOTS }) {
+  const states = new Map(); // vault id -> best
   for (const e of events) {
     const opened = await openState({ blob: e.blob, boxKey, slots });
     if (!opened?.state) continue;
-    if (stateCommitment(opened.state) !== BigInt(e.commitment)) continue;
-    const id = String(opened.state.idSeed);
-    const best = states.get(id);
-    if (!best || BigInt(opened.state.nonce) > BigInt(best.state.nonce)) states.set(id, { ...opened, commitment: BigInt(e.commitment) });
+    const st = opened.state;
+    const commitment = stateCommitment(st);
+    if (commitment !== BigInt(e.commitment)) continue;
+    const real = BigInt(st.nonce) === 0n ? stateCommitment(firstState(st)) === commitment : await isState(commitment);
+    if (!real) continue;
+    const best = states.get(String(st.id));
+    if (!best || BigInt(st.nonce) > BigInt(best.state.nonce)) states.set(String(st.id), { ...opened, commitment });
   }
   const out = [];
   for (const s of states.values()) {
-    if (await isSpent(stateNullifier(s.state.idSeed, s.state.nonce))) continue;
+    if (await isSpent(stateNullifier(s.state))) continue;
     out.push(s);
   }
   return out;

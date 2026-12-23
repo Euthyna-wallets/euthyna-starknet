@@ -2,7 +2,9 @@
 // nothing published names a vault or a role.
 use core::num::traits::Zero;
 use euthyna_starknet::eth_tx::{Eip1559Tx, signing_hash};
-use euthyna_starknet::gate_policy::{BudgetRule, Erc20Limit, GatePolicy, gate_policy_commitment};
+use euthyna_starknet::gate_policy::{
+    BudgetRule, ChainRule, Erc20Limit, GatePolicy, PriceRule, gate_policy_commitment,
+};
 use euthyna_starknet::payloads::RolePayload;
 use euthyna_starknet::role_gate::{BudgetNote, BudgetWitness};
 use euthyna_starknet::role_tree::{ROLE_TREE_DEPTH, hash_pair, role_inner, role_leaf, wallet_path};
@@ -38,6 +40,10 @@ use starknet::{ContractAddress, EthAddress, ResourcesBounds};
 const NOW: u64 = 1_800_000_000;
 const BLOCK: u64 = 1000;
 const VALIDITY: u64 = 450;
+/// Blocks a root stays usable once replaced (how long a revoked role can still be proven).
+const ROOTS: u64 = 120;
+/// What a transaction's network fee counts in these tests: ETH worth next to nothing, rounded up.
+const FEE: u256 = 1;
 const DAY: u64 = 86400;
 const USDC: u256 = 1_000_000;
 const BASE: u64 = 8453;
@@ -78,7 +84,10 @@ fn supplier() -> EthAddress {
 fn policy(salt: felt252) -> GatePolicy {
     GatePolicy {
         expires_at: NOW + 30 * DAY,
-        chain_ids: array![BASE, ARBITRUM].span(),
+        chains: array![
+            ChainRule { id: BASE.into(), native: 0 }, ChainRule { id: ARBITRUM.into(), native: 0 },
+        ]
+            .span(),
         max_value: 0,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
@@ -90,6 +99,7 @@ fn policy(salt: felt252) -> GatePolicy {
             .span(),
         erc20_recipients: array![supplier()].span(),
         budget: BudgetRule { period: DAY, limit: 15 * USDC },
+        prices: array![PriceRule { pair: 0, reference: 1 }].span(),
         conditions: array![].span(),
         permissions_root: 0,
         permissions_depth: 0,
@@ -202,7 +212,7 @@ fn setup() -> Setup {
         .deploy(
             @array![
                 (*vault_class.class_hash).into(), (*gate_class.class_hash).into(), 0,
-                VALIDITY.into(), 0,
+                VALIDITY.into(), ROOTS.into(), 0, 0,
             ],
         )
         .unwrap();
@@ -468,7 +478,7 @@ fn test_a_role_has_one_address_on_every_evm_chain_and_one_budget() {
     let s = setup();
     let base = transfer_on(BASE, 1, supplier(), 5 * USDC);
     let arbitrum = transfer_on(ARBITRUM, 1, supplier(), 5 * USDC);
-    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'n1' };
+    let after = BudgetNote { window_start: NOW, spent: 5 * USDC + FEE, salt: 'n1' };
     let requests = array![
         request(s, s.r1, base.clone(), first_note(s.r1), 'n1'),
         // One budget across chains: the second payment spends the note of the first.
@@ -489,7 +499,7 @@ fn test_a_role_has_one_address_on_every_evm_chain_and_one_budget() {
 #[test]
 fn test_same_role_pays_twice_in_one_batch_with_chained_budget_notes() {
     let s = setup();
-    let first = BudgetNote { window_start: NOW, spent: 6 * USDC, salt: 'n1' };
+    let first = BudgetNote { window_start: NOW, spent: 6 * USDC + FEE, salt: 'n1' };
     let requests = array![
         request(s, s.r1, transfer(1, supplier(), 6 * USDC), first_note(s.r1), 'n1'),
         // Spends the note created just before, in the same batch.
@@ -504,7 +514,7 @@ fn test_same_role_pays_twice_in_one_batch_with_chained_budget_notes() {
 #[test]
 fn test_budget_is_cumulative_inside_a_batch() {
     let s = setup();
-    let first = BudgetNote { window_start: NOW, spent: 9 * USDC, salt: 'n1' };
+    let first = BudgetNote { window_start: NOW, spent: 9 * USDC + FEE, salt: 'n1' };
     let requests = array![
         request(s, s.r1, transfer(1, supplier(), 9 * USDC), first_note(s.r1), 'n1'),
         request(s, s.r1, transfer(2, supplier(), 9 * USDC), first, 'n2'), // 18 > 15 USDC/day
@@ -595,15 +605,15 @@ fn test_a_revoked_role_stops_once_older_roots_expire() {
     gate_call(s, s.r1, selector!("revoke_role"), calldata);
     assert_eq!(gate_d(s).get_node(0, s.r1.index), 0);
     // Until the root before the revocation is too old, the leaf still opens against it: a
-    // revocation takes effect within `proof_validity_blocks`.
+    // revocation takes effect within `root_validity_blocks`.
     assert!(gate_d(s).is_known_root(*entries[0].root));
-    start_cheat_block_number_global(BLOCK + VALIDITY + 1);
+    start_cheat_block_number_global(BLOCK + ROOTS + 1);
     assert!(!gate_d(s).is_known_root(*entries[0].root));
     // Then a fresh proof cannot open the revoked leaf...
     let again = array![request(s, s.r1, transfer(2, supplier(), 5 * USDC), first_note(s.r1), 'n2')];
     assert_eq!(virtual_error(s, again), 'STALE_ROOT');
     // ...and a proof made before the revocation is refused.
-    attach_proof_at(s, msg, BLOCK + VALIDITY);
+    attach_proof_at(s, msg, BLOCK + ROOTS);
     let err = gate_safe(s).publish_batch(entries).unwrap_err();
     assert_eq!(*err.at(0), 'STALE_ROOT');
 }
@@ -724,9 +734,10 @@ fn approve_permission() -> euthyna_starknet::conditions::Permission {
     euthyna_starknet::conditions::Permission {
         chain_id: BASE,
         target: usdc(),
+        call: euthyna_starknet::conditions::CALL_FUNCTION,
         selector: 0x095ea7b3,
-        any_function: false,
         max_value: 0,
+        keeps_value: false,
         conditions: array![
             euthyna_starknet::conditions::Condition {
                 parent: 0, op: euthyna_starknet::conditions::OP_AND, param: 0, value: 0,
@@ -824,7 +835,7 @@ fn test_a_role_calls_a_function_under_conditions_within_its_budget() {
     inner.serialize(ref calldata);
     role_note_commitment(s.gate, role.role_secret, 0, @first_note(role)).serialize(ref calldata);
     gate_call(s, role, selector!("register_role"), calldata);
-    let after = BudgetNote { window_start: NOW, spent: 10 * USDC, salt: 'n1' };
+    let after = BudgetNote { window_start: NOW, spent: 10 * USDC + FEE, salt: 'n1' };
     let (msg, entries) = prove(
         s, array![permission_request(s, role, approve_tx(1, 10 * USDC), first_note(role), 'n1')],
     );
@@ -933,7 +944,7 @@ fn multi_permissions() -> Array<euthyna_starknet::conditions::AnyPermission> {
                         parent: 0,
                         op: euthyna_starknet::conditions::OP_ALLOWANCE_PRICED,
                         param: 4,
-                        value: 150_000_000 * 256 + 9,
+                        value: 256 + 9 // the policy's price 1 (SOL), 9 decimals
                     },
                 ]
                     .span(),
@@ -946,7 +957,6 @@ fn multi_permissions() -> Array<euthyna_starknet::conditions::AnyPermission> {
                 recipients: array![].span(),
                 max_amount: 400_000_000,
                 max_fee: 900_000_000,
-                price: 1_000_000 // 1 USD per bitcoin: keeps the numbers small
             },
         ),
     ]
@@ -963,7 +973,31 @@ fn multi_policy() -> GatePolicy {
             );
     p.permissions_depth = 1;
     p.budget = BudgetRule { period: 86400, limit: 100 * USDC };
+    // SOL at 150 USD; a bitcoin at 1 USD keeps the numbers small.
     p
+        .prices =
+            array![
+                PriceRule { pair: 0, reference: 1 }, PriceRule { pair: 0, reference: 150_000_000_000_000_000_000 },
+                PriceRule { pair: 0, reference: 1_000_000_000_000_000_000 },
+            ]
+        .span();
+    p
+        .chains =
+            array![ChainRule { id: 'solana', native: 1 }, ChainRule { id: 'bitcoin', native: 2 }]
+        .span();
+    p
+}
+
+/// A transaction that paid `amount` satoshis to the role's Bitcoin wallet.
+fn btc_paying(amount: felt252, salt: felt252) -> ByteArray {
+    let mut b: ByteArray = Default::default();
+    b.append_word(0x0200000001, 5);
+    b.append_word(salt, 31);
+    b.append_word(0x000000000000ffffffff01, 11); // end of outpoint, empty script, sequence, 1 output
+    b.append_word(amount, 8);
+    b.append_word(0x1600141d0f172a0ecb48aee1be1f2687d2963ae33f71a1, 23);
+    b.append_word(0, 4);
+    b
 }
 
 fn multi_request(
@@ -1035,41 +1069,42 @@ fn test_one_role_signs_on_solana_and_bitcoin_in_one_batch() {
             cluster: 'solana', message: sol_transfer_msg(),
         },
     );
-    let btc = RolePayload::Bitcoin(
-        euthyna_starknet::payloads::BitcoinPayload {
-            network: 'bitcoin',
-            version: 1,
-            inputs: array![
-                euthyna_starknet::payloads::BtcInput {
-                    txid: 0xfff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f,
-                    vout: 0,
-                    amount: 625000000,
-                    sequence: 0xffffffee,
-                },
-                euthyna_starknet::payloads::BtcInput {
-                    txid: 0xef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a,
-                    vout: 1,
-                    amount: 600000000,
-                    sequence: 0xffffffff,
-                },
-            ]
-                .span(),
-            outputs: array![
-                euthyna_starknet::payloads::BtcOutput {
-                    amount: 112340000,
-                    script: btc_script(0x76a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac),
-                },
-                euthyna_starknet::payloads::BtcOutput {
-                    amount: 223450000,
-                    script: btc_script(0x76a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac),
-                },
-            ]
-                .span(),
-            locktime: 17,
-        },
-    );
+    let btc_tx = euthyna_starknet::payloads::BitcoinPayload {
+        network: 'bitcoin',
+        version: 1,
+        inputs: array![
+            // 6.25 and 6 bitcoins, little-endian.
+            euthyna_starknet::payloads::BtcInput {
+                previous: btc_paying(0x40be402500000000, 'one'), vout: 0, sequence: 0xffffffee,
+            },
+            euthyna_starknet::payloads::BtcInput {
+                previous: btc_paying(0x0046c32300000000, 'two'), vout: 0, sequence: 0xffffffff,
+            },
+        ]
+            .span(),
+        outputs: array![
+            euthyna_starknet::payloads::BtcOutput {
+                amount: 112340000,
+                script: btc_script(0x76a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac),
+            },
+            euthyna_starknet::payloads::BtcOutput {
+                amount: 223450000,
+                script: btc_script(0x76a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac),
+            },
+        ]
+            .span(),
+        locktime: 17,
+    };
+    let btc_hashes = euthyna_starknet::payloads::bip143_sighashes(
+        @btc_tx,
+        euthyna_starknet::payloads::spent_outputs(btc_tx.inputs),
+        0x1d0f172a0ecb48aee1be1f2687d2963ae33f71a1,
+    )
+        .span();
+    let btc_digest = euthyna_starknet::payloads::digest_of(btc_hashes);
+    let btc = RolePayload::Bitcoin(btc_tx);
     // 0.5 SOL at 150 USD = 75 USD; then 12.25 BTC at 1 USD = 12.25 USD. Budget 100 USD a day.
-    let after_sol = BudgetNote { window_start: NOW, spent: 75_000_000, salt: 's1' };
+    let after_sol = BudgetNote { window_start: NOW, spent: 75_000_000 + 750, salt: 's1' };
     let requests = array![
         multi_request(
             s,
@@ -1085,7 +1120,7 @@ fn test_one_role_signs_on_solana_and_bitcoin_in_one_batch() {
             role,
             btc,
             1,
-            0xc94659727f9c6395117d61dd69db66d1ea9edb80d6d8f0397469200f1d5d27b1,
+            btc_digest,
             after_sol,
             's2'
         ),
@@ -1103,10 +1138,8 @@ fn test_one_role_signs_on_solana_and_bitcoin_in_one_batch() {
     assert_eq!(*entries[1], dummy_entry(@dummy));
     assert_eq!(*entries[2].path_id, btc_wallet);
     assert_eq!(*entries[3].path_id, btc_wallet);
-    assert_eq!(
-        *entries[3].payload_hash,
-        0xc37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670,
-    );
+    assert_eq!(*entries[2].payload_hash, *btc_hashes[0]);
+    assert_eq!(*entries[3].payload_hash, *btc_hashes[1]);
     // Every entry has its own nullifier.
     assert!(*entries[2].budget_nullifier != *entries[3].budget_nullifier);
     attach_proof(s, msg);
@@ -1169,7 +1202,7 @@ fn test_large_payments_wait_for_l1_finality() {
     gate_call(s, role, selector!("register_role"), calldata);
     let small = transfer(1, supplier(), 5 * USDC);
     let large = transfer(2, supplier(), 7 * USDC);
-    let after = BudgetNote { window_start: NOW, spent: 5 * USDC, salt: 'f1' };
+    let after = BudgetNote { window_start: NOW, spent: 5 * USDC + FEE, salt: 'f1' };
     let (msg, entries) = prove(
         s,
         array![

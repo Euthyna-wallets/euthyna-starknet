@@ -45,7 +45,7 @@ export function precheck(request, rootKnown, now) {
     for (const w of ws) if (!inTree(w, policy)) return "permission not in the role";
     return null;
   }
-  if (!policy.chainIds.map(Number).includes(Number(tx.chainId))) return "chain not allowed";
+  if (!policy.chains.some((c) => String(c.id) === String(tx.chainId))) return "chain not allowed";
   if (BigInt(tx.value) > BigInt(policy.maxValue)) return "value over limit";
   if (BigInt(tx.gas) * BigInt(tx.maxFeePerGas) > BigInt(policy.maxGasCost)) return "gas over limit";
   const to = BigInt(tx.to);
@@ -56,7 +56,9 @@ export function precheck(request, rootKnown, now) {
     if (!inTree(request.permission, policy)) return "permission not in the role";
     if (Number(permission.chainId) !== Number(tx.chainId) || BigInt(permission.target) !== to) return "function not allowed";
     if (BigInt(tx.value) > BigInt(permission.maxValue ?? 0)) return "value over limit";
-    if (!permission.anyFunction && !String(tx.data ?? "0x").replace(/^0x/, "").startsWith(Number(permission.selector).toString(16).padStart(8, "0"))) return "function not allowed";
+    const data = String(tx.data ?? "0x").replace(/^0x/, "");
+    if (permission.call === "transfer" && data) return "function not allowed";
+    if ((permission.call ?? "function") === "function" && !data.startsWith(Number(permission.selector).toString(16).padStart(8, "0"))) return "function not allowed";
     return null;
   }
   if (policy.allowedTargets.some((t) => BigInt(t) === to)) return null;
@@ -120,15 +122,16 @@ export class Bundler {
   }
 
   async submit(request) {
-    const { entries, provedAt, transactionHash } = await this.submitMany(() => [request]);
+    const { entries, provedAt, transactionHash } = await this.submitMany(async () => [request]);
     return { ...entries[0], provedAt, transactionHash };
   }
 
   /** Requests proved together or not at all, in order (one member's steps: each opens the budget
-   *  note the one before creates). `build(provedAt)` makes them for the timestamp the proof runs at
-   *  (budget windows roll on it). -> { entries: one per request, provedAt, transactionHash } */
+   *  note the one before creates). `build({ now, block })` makes them for the block the proof runs on
+   *  (its time, its prices, the role tree by then); called first without a block, for a first check.
+   *  -> { entries: one per request, provedAt, transactionHash } */
   async submitMany(build) {
-    const sample = build(BigInt(this.now()));
+    const sample = await build({ now: BigInt(this.now()) });
     const known = new Map();
     for (const root of new Set(sample.map((r) => String(r.root)))) known.set(root, await this.starknet.isKnownRoot(BigInt(root)));
     for (const request of sample) {
@@ -161,7 +164,12 @@ export class Bundler {
       const block = await this.starknet.provingBlock();
       // The gate rolls budget windows at this block's timestamp: roles need it to rebuild their note.
       const provedAt = await this.starknet.blockTimestamp(block);
-      const groups = items.map((i) => i.build(BigInt(provedAt)));
+      const groups = await Promise.all(items.map((i) => i.build({ now: BigInt(provedAt), block })
+        // One that no longer holds (its budget, a price) leaves the batch: the others go on.
+        .catch((e) => { i.reject(e); return null; })));
+      items = items.filter((_, k) => groups[k]);
+      groups.splice(0, groups.length, ...groups.filter(Boolean));
+      if (!items.length && !(this.publishIdle && this.batchSize)) return;
       const requests = groups.flat();
       const padding = this.batchSize ? Math.max(this.batchSize - requests.length, 0) : 0;
       if (!requests.length && !padding) return;

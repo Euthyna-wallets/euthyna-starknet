@@ -6,27 +6,16 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { keccak256, toHex } from "viem";
-import * as g from "../gate.mjs";
-import * as sh from "../shielded.mjs";
-import { precheck } from "../relayer/bundler.mjs";
-import { ShieldedService } from "../relayer/shielded_service.mjs";
 import { randomBoxKey } from "../state_box.mjs";
-import { createApp } from "../api/app.mjs";
-import { Auth, verifyStark } from "../api/auth.mjs";
-import { chainsFrom } from "../api/chains.mjs";
-import { Events, verifyWebhook } from "../api/events.mjs";
-import { Intents } from "../api/intents.mjs";
+import { verifyWebhook } from "../api/events.mjs";
 import { Store } from "../api/store.mjs";
-import { VaultApi, diffSpecs } from "../api/vault_api.mjs";
+import { diffSpecs } from "../api/vault_api.mjs";
 import { EuthynaClient, generateMemberKey } from "../api/client.mjs";
 import { signatureOf } from "../api/abi.mjs";
-import { Noah, VaultBank } from "../api/bank.mjs";
-import { EmailGuardians } from "../api/email_guardians.mjs";
-import { signedEmail, modulus as testModulus } from "../scripts/email_vector.mjs";
+import { signedEmail } from "../scripts/email_vector.mjs";
 import { bitcoinAddresses, signBitcoinMessage, bitcoinMessage } from "../bitcoin_owner.mjs";
 import { signSolanaMessage, solanaAddress, solanaMessage, starknetApprovalHash, textDigest } from "../wallet_owners.mjs";
 import { ec as starkEc } from "starknet";
-const STARK_ACCOUNTS = new Map();
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -34,126 +23,7 @@ import path from "node:path";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { UNISWAP } from "../protocols/evm.mjs";
-
-const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"; // Base Sepolia
-const NOW = 1_800_000_000;
-const wait = async (fn, ms = 3000) => {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error("timeout");
-    await new Promise((r) => setTimeout(r, 10));
-  }
-};
-
-async function setup({ evm = {} } = {}) {
-  const store = Store.memory();
-  const published = [];
-  const starknet = {
-    chainId: async () => 0x534e5f5345504f4c4941n,
-    provingBlock: async () => 100,
-    blockTimestamp: async () => BigInt(NOW),
-    async publish(calldata) {
-      published.push(calldata);
-      return { transactionHash: `0xabc${published.length}`, blockNumber: 101 };
-    },
-    create: async () => ({ transactionHash: "0xc0ffee", blockNumber: 99 }),
-  };
-  let current;
-  const prover = {
-    async prove() {
-      const next = sh.nextState(current.state, current.action, { newSalt: current.newSalt ?? 7n, now: BigInt(NOW) });
-      return { proof: "p", proofFacts: [], messages: [{ payload: [1n, sh.BATCH_TAG, 1n, 7n, sh.stateCommitment(next), 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n] }] };
-    },
-  };
-  const relayer = { done: new Map(), expected: [], expect(x) { this.expected.push(x); return { key: `k${this.expected.length}` }; } };
-  const shielded = new ShieldedService({ starknet, prover, relayer, contract: 0x5e1e1dn, store: store.kv("shielded"), background: true, salt: () => 7n });
-  const exec = shielded.execute.bind(shielded);
-  shielded.execute = (id) => {
-    current = shielded.proposals.get(String(id));
-    return exec(id);
-  };
-  // The gate: leaves as the vault's proposals insert them; requests checked as the bundler would.
-  const tree = new g.RoleTree();
-  let nextIndex = 0;
-  const submitted = [];
-  const gate = {
-    address: 0x9a7en,
-    chainId: async () => 0x534e5f5345504f4c4941n,
-    async leafIndex(_tx, leaf) {
-      tree.set(nextIndex, leaf);
-      return BigInt(nextIndex++);
-    },
-    roleTree: async () => tree,
-    async submit(q) {
-      const refused = precheck(q, true, NOW);
-      if (refused) throw new Error(`refused: ${refused}`);
-      const ok = verifyStark(q.opening.publicKey, g.roleRequestHash({ chainId: 0x534e5f5345504f4c4941n, gate: 0x9a7en, leaf: q.leaf, payloadHash: q.digest }), { r: q.r, s: q.s });
-      if (!ok) throw new Error("bad member signature");
-      submitted.push(q);
-      return { provedAt: BigInt(NOW), transactionHash: `0xgate${submitted.length}` };
-    },
-    /** One proof: every request passes, each on the note the one before leaves, or none does. */
-    async submitMany(build) {
-      build(BigInt(NOW) - 30n);
-      const list = build(BigInt(NOW));
-      gate.proofs.push(list.length);
-      if (list.length > gate.fits) throw Object.assign(new Error("prover: the small prover panicked"), { fromProver: true });
-      for (const [k, q] of list.entries()) if (k) assert.ok(BigInt(q.note.spent) >= BigInt(list[k - 1].note.spent) && q.note.salt === list[k - 1].newSalt);
-      let last;
-      for (const q of list) last = await gate.submit(q);
-      return last;
-    },
-    proofs: [],
-    fits: 20,
-  };
-  const chains = chainsFrom({ EVM_RPC_84532: "http://base-sepolia" });
-  const chainNonce = { value: 3 };
-  const client = () => ({
-    getTransactionCount: async () => chainNonce.value,
-    getBlock: async () => ({ baseFeePerGas: 1_000_000n }),
-    request: async () => "0x10",
-    estimateGas: async () => 50_000n,
-    getBalance: async () => 10n ** 17n,
-    readContract: async () => 5_000_000n,
-    ...evm,
-  });
-  const events = new Events({ store, now: () => NOW * 1000 });
-  // Starknet wallets, mocked: an account answers for its one stark key (as an OpenZeppelin account does).
-  const starknetWallets = { chainId: "SN_SEPOLIA", verify: async (account, digest, sig) => { const pub = STARK_ACCOUNTS.get(BigInt(account)); try { return Boolean(pub) && starkEc.starkCurve.verify(new starkEc.starkCurve.Signature(BigInt(sig[0]), BigInt(sig[1])), starknetApprovalHash(account, digest, "SN_SEPOLIA"), pub); } catch { return false; } } };
-  const auth = new Auth({ store, secret: "s", starknet: starknetWallets, now: () => NOW * 1000 });
-  let api;
-  const intents = new Intents({ chains, client, payees: (vaultId, id) => api.usablePayee(vaultId, id), payeeAt: (vaultId, a) => api.payeeAt(vaultId, a) });
-  // Noah's sandbox, mocked: the holder is approved at once, the IBAN settles where asked.
-  const noahCalls = [];
-  const noahFetch = async (url, init) => {
-    const path = new URL(url).pathname.replace(/^\/v1/, "");
-    const body = init.body ? JSON.parse(init.body) : null;
-    noahCalls.push({ method: init.method, path, body });
-    const json = (x) => new Response(JSON.stringify(x), { status: 200 });
-    if (path.startsWith("/customers/") && init.method === "GET") return json({ Verifications: { Status: "Approved" } });
-    if (path.startsWith("/customers/")) return json({});
-    if (path === "/workflows/bank-deposit-to-onchain-address") return json({ AccountNumber: "MT30CFTE19870000000090010389733", BankCode: "CFTEMTM1", BankName: "Noah test bank", AccountHolderName: "Sandbox Test Company", PaymentMethodID: "pm_1", VirtualAccountID: "va_1", CryptoCurrency: "EURC_TEST", Network: "BaseTestSepolia", DestinationAddress: { Address: body.DestinationAddress.Address } });
-    if (path.startsWith("/channels/sell")) return json({ Items: [{ ID: "ch_sepa", PaymentMethodType: "BankSepa", Limits: { MinLimit: "1" }, ProcessingSeconds: 3600, Rate: "0.95", Calculated: { TotalFee: "0.1" } }] });
-    if (path === "/transactions/sell/prepare") return json({ FormSessionID: "fs_1", FiatAmount: "4.72" });
-    if (path === "/workflows/onchain-deposit-to-payment-method") return json({ RuleID: "rule_1", Conditions: [{ DestinationAddress: { Address: "0x610D2cf1f1112eD72eA522E68CF5E7d812cA6BAE" } }] });
-    if (path.startsWith("/transactions")) return json({ Items: [] });
-    return new Response("{}", { status: 404 });
-  };
-  const bank = new VaultBank({ noah: new Noah({ apiUrl: "https://api.sandbox.noah.com/v1", apiKey: "k", fetch: noahFetch }), store, events, verification: "reliance" });
-  api = new VaultApi({
-    store, events, intents, chains, shielded, relayer, gate, bank, starknet: starknetWallets, boxKey: await randomBoxKey(), now: () => NOW * 1000,
-    wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
-  });
-  const guardians = new EmailGuardians({ store, events, api, fetchModulus: async () => testModulus() });
-  const server = http.createServer(createApp({ api, auth, events, guardians, inboundSecret: "inbound-secret" })).listen(0);
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { store, api, server, baseUrl, relayer, submitted, published, shielded, noahCalls, chainNonce, gate };
-}
-
-const owners = () => [privateKeyToAccount(generatePrivateKey()), privateKeyToAccount(generatePrivateKey())];
-const idle = (api) => api.shielded.queue;
+import { NOW, STARK_ACCOUNTS, USDC, about, idle, owners, setup, wait } from "./helpers/api.mjs";
 
 test("owners, API keys, proposals, roles, members and an agent, over HTTP", async () => {
   const { baseUrl, server, api, relayer, submitted, store, chainNonce } = await setup();
@@ -164,7 +34,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     const box = await randomBoxKey();
 
     // A vault: two owners, two signatures; hidden (only a commitment on chain).
-    const vault = await A.vaults.create({ name: "Treasury", owners: [{ address: a.address, name: "Alex" }, { address: b.address, name: "Maya" }], threshold: 2, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    const vault = await A.vaults.create({ name: "Treasury", owners: [{ address: a.address, name: "Alex" }, { address: b.address, name: "Maya" }], threshold: 2, boxKey: Buffer.from(box.publicKey).toString("hex") });
     assert.equal(vault.threshold, 2);
     assert.equal(vault.owners[1].name, "Maya");
     assert.match(vault.wallets[0].address, /^0x[0-9a-f]{40}$/);
@@ -222,13 +92,28 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(role.wallet, vault.wallets[0].address);
     const sim = await A.roles(vault.id).simulate(role.id, { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "50", to: payee.id } });
     assert.equal(sim.allowed, true);
-    assert.equal(sim.chargedUsd, "50");
+    assert.equal(about(sim.chargedUsd), "50"); // and the network fee
+    assert.deepEqual(role.prices.map((x) => [x.symbol, x.usd, x.source, x.live]), [["ETH", "3000", "oracle", true]]);
+    assert.equal(role.limits.maxValuePerTx, "0");
     const over = await A.roles(vault.id).simulate(role.id, { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "150", to: payee.id } });
     assert.equal(over.allowed, false);
     assert.equal(over.checks.find((c) => !c.ok).label, "Within the budget");
     const elsewhere = await A.roles(vault.id).simulate(role.id, { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "5", to: "0xdead000000000000000000000000000000000000" } });
     assert.equal(elsewhere.allowed, false);
-    await assert.rejects(A.roles(vault.id).create({ name: "bad", permissions: [{ protocol: "uniswap", chain: 84532, params: { tokensIn: ["WETH"], tokensOut: ["USDC"] } }] }), (e) => e.status === 400 && /WETH/.test(e.message));
+    // A token nobody knows the price of: the owners give one, or it cannot be spent.
+    const euro = { name: "Euro", permissions: [{ protocol: "uniswap", chain: 84532, params: { tokensIn: ["EURC"], tokensOut: ["USDC"] } }], limits: { budget: { amountUsd: "10" } } };
+    await assert.rejects(A.roles(vault.id).create(euro), (e) => e.status === 400 && /no price found for EURC/.test(e.message));
+    const priced = await A.roles(vault.id).create({ ...euro, limits: { ...euro.limits, prices: { EURC: "1.07" } } });
+    assert.deepEqual(priced.prices.map((x) => [x.symbol, x.usd, x.source, x.live]), [["EURC", "1.07", "owners", false], ["ETH", "3000", "oracle", true]]);
+    await A.roles(vault.id).delete(priced.id);
+    // What the service found is never taken from outside.
+    const forged = await A.roles(vault.id).create({ ...euro, permissions: [{ type: "transfer", chain: 84532, tokens: ["ETH"], recipients: [payee.id] }], limits: { ...euro.limits, reference: { "ETH/USD": { usd: "1" } } } });
+    assert.equal(forged.prices[0].usd, "3000");
+    // The chain's own coin, by plain transfers.
+    const eth = await A.roles(vault.id).simulate(forged.id, { intent: { type: "transfer", chain: 84532, asset: "ETH", amount: "0.002", to: payee.id } });
+    assert.deepEqual([eth.allowed, about(eth.chargedUsd)], [true, "6"]);
+    assert.equal((await A.roles(vault.id).simulate(forged.id, { intent: { type: "transfer", chain: 84532, asset: "ETH", amount: "0.004", to: payee.id } })).checks.find((c) => !c.ok).label, "Within the budget");
+    await A.roles(vault.id).delete(forged.id);
 
     const added = await A.members(vault.id).add(role.id, { name: "Treasury agent", apiKey: { expiresInDays: 30 } });
     assert.ok(added.privateKey && added.apiKeySecret);
@@ -277,7 +162,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
       const r = await agent.member.get(sent.id);
       return r.status === "published" && r;
     });
-    assert.equal(req.chargedUsd, "40");
+    assert.equal(about(req.chargedUsd), "40");
     // The transaction takes the nonce after the open owner payment (same wallet).
     assert.equal(req.transaction.nonce, 4); // the escalated one, still waiting, reserves nothing
     relayer.done.set(`k${relayer.expected.length}`, { broadcast: "0xfeed" });
@@ -285,7 +170,7 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     const executed = await agent.member.get(sent.id);
     assert.equal(executed.status, "executed");
     assert.equal(executed.transactionHash, "0xfeed");
-    assert.equal((await A.members(vault.id).get(added.member.id)).budget.spentUsd, "40");
+    assert.equal(about((await A.members(vault.id).get(added.member.id)).budget.spentUsd), "40");
     // A wrong signature is refused.
     const pendingReq = await agent.post("/v1/member/requests", { intent: { type: "transfer", chain: 84532, asset: "USDC", amount: "1", to: payee.id } });
     await assert.rejects(agent.post(`/v1/member/requests/${pendingReq.id}/signature`, { r: "0x1", s: "0x2" }), (e) => e.status === 422);
@@ -308,6 +193,8 @@ test("owners, API keys, proposals, roles, members and an agent, over HTTP", asyn
     assert.equal(updated.status, "active");
     assert.equal(updated.limits.budgetUsd, "500");
     assert.equal(store.get("members", added.member.id).leaf.epoch, 1n);
+    // New rules do not give back what is already spent.
+    assert.equal(about((await A.members(vault.id).get(added.member.id)).budget.spentUsd), "40");
 
     // Its nonce was used meanwhile (the agent's transaction): at approval it is rebuilt, to approve again.
     chainNonce.value = 4;
@@ -364,7 +251,7 @@ test("webhooks are signed; idempotent POSTs; OpenAPI; encrypted store; role diff
     const [a] = owners();
     const A = await EuthynaClient.signIn({ baseUrl, account: a });
     const box = await randomBoxKey();
-    const vault = await A.vaults.create({ name: "Ops", owners: [{ address: a.address }], threshold: 1, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    const vault = await A.vaults.create({ name: "Ops", owners: [{ address: a.address }], threshold: 1, boxKey: Buffer.from(box.publicKey).toString("hex") });
     const { secret, webhook } = await A.webhooks(vault.id).create({ url: `http://127.0.0.1:${sink.address().port}/hook`, events: ["payee.created"] });
     assert.match(secret, /^whsec_/);
     assert.equal(webhook.secret, undefined);
@@ -411,7 +298,7 @@ test("a bank account at Noah: IBAN into the vault's wallet, payouts approved by 
     const [a] = owners();
     const A = await EuthynaClient.signIn({ baseUrl, account: a });
     const box = await randomBoxKey();
-    const vault = await A.vaults.create({ name: "Ops", owners: [{ address: a.address }], threshold: 1, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    const vault = await A.vaults.create({ name: "Ops", owners: [{ address: a.address }], threshold: 1, boxKey: Buffer.from(box.publicKey).toString("hex") });
     assert.equal((await A.get(`/v1/vaults/${vault.id}/bank`)).verification, "approved"); // mocked partner answers approved
     await A.post(`/v1/vaults/${vault.id}/bank/onboarding`, { holder: "business" });
     const opened = await A.post(`/v1/vaults/${vault.id}/bank/iban`);
@@ -455,7 +342,7 @@ test("Bitcoin owners sign in and approve; mailbox guardians enroll and recover t
     const [a] = owners();
     const A = await EuthynaClient.signIn({ baseUrl, account: a });
     const box = await randomBoxKey();
-    const vault = await A.vaults.create({ name: "Mixed", owners: [{ address: a.address, name: "Alex" }, { name: "Satoshi", bitcoin: { address: btcAddress, signature: signBitcoinMessage(sk, `Euthyna owner: ${btcAddress}`) } }], threshold: 2, boxKeys: [Buffer.from(box.publicKey).toString("hex")] });
+    const vault = await A.vaults.create({ name: "Mixed", owners: [{ address: a.address, name: "Alex" }, { name: "Satoshi", bitcoin: { address: btcAddress, signature: signBitcoinMessage(sk, `Euthyna owner: ${btcAddress}`) } }], threshold: 2, boxKey: Buffer.from(box.publicKey).toString("hex") });
     assert.deepEqual(vault.owners.map((o) => o.kind), ["ethereum", "bitcoin"]);
     assert.equal(vault.owners[1].address, btcAddress);
     // It signs in with its wallet (BIP-137) and sees the vault.
@@ -491,9 +378,15 @@ test("Bitcoin owners sign in and approve; mailbox guardians enroll and recover t
     const fresh = privateKeyToAccount(generatePrivateKey());
     const rec = await anon.post("/v1/recoveries", { vault: vault.id, owners: [{ address: fresh.address }], threshold: 1 });
     assert.equal(rec.emailGuardians.subject, `euthyna approve ${rec.digest}`);
-    await assert.rejects(anon.post("/v1/recoveries", { vault: vault.id, owners: [{ address: fresh.address }], threshold: 1 }), (e) => e.status === 409);
+    assert.equal(rec.approvers, undefined); // says nothing of who the guardians are
+    // Someone else asks too: neither blocks the other.
+    const other = await anon.post("/v1/recoveries", { vault: vault.id, owners: [{ address: privateKeyToAccount(generatePrivateKey()).address }], threshold: 1 });
+    assert.notEqual(other.proposal, rec.proposal);
     const mallory = await inbound(await signedEmail(BigInt(rec.digest), "Mallory <mallory@example.com>", rec.emailGuardians.subject));
     assert.match(mallory.error.message, /not a guardian/);
+    // A reply is a question, not an approval.
+    const reply = await inbound(await signedEmail(BigInt(rec.digest), "Alice <alice@example.com>", `Re: ${rec.emailGuardians.subject} - what is this?`));
+    assert.equal(reply.ignored, true);
     const approved = await inbound(await signedEmail(BigInt(rec.digest), "Alice <alice@example.com>", rec.emailGuardians.subject));
     assert.equal(approved.status, "approved");
     await idle(api);
@@ -622,9 +515,9 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     assert.ok(!(await admin.tools()).includes("euthyna_swap"));
     assert.equal((await admin.call("euthyna_vault")).id, vault.id);
     assert.ok((await admin.call("euthyna_protocols", { chain: 84532 })).protocols.some((p) => p.id === "uniswap"));
-    const limits = { budget: { amountUsd: "250", periodDays: 1 }, prices: { WETH: "2500" }, maxValuePerTx: "0.1", maxNetworkFee: "0.01" };
+    const limits = { budget: { amountUsd: "251", periodDays: 1 }, prices: { WETH: "2500" } };
     const permissions = [{ protocol: "uniswap", chain: 84532, params: { tokensIn: ["USDC", "ETH"], tokensOut: ["USDC", "ETH"] } }];
-    await assert.rejects(admin.call("euthyna_role_create", { name: "Trader", permissions, limits: { ...limits, maxValuePerTx: "0" } }), /maxValuePerTx/);
+    await assert.rejects(admin.call("euthyna_role_create", { name: "Trader", permissions, limits: { prices: limits.prices } }), /budget/);
     const role = await admin.call("euthyna_role_create", { name: "Trader", permissions, limits });
     assert.ok(role.permissions.some((p) => p.label === "Wrap ETH") && role.permissions.some((p) => p.label === "Unwrap ETH"));
     const added = await admin.call("euthyna_member_add", { role: role.id, name: "Trading agent" });
@@ -684,7 +577,7 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     assert.deepEqual(gate.proofs, [3, 2, 1]);
     assert.equal(state.WETH, 62_499_999_999_999n); // only this swap's own surplus
 
-    // Outside its budget ($100 + $125 + $25 of $250 used): nothing is sent, not even an approval.
+    // Outside its budget ($100 + $125 + $25 of $251 used, and fees): nothing is sent, not even an approval.
     const before = store.list("requests").length;
     const over = await user.call("euthyna_swap", { chain: 84532, sell: "USDC", buy: "ETH", amount: "200" });
     assert.equal(over.status, "outside_rules");
@@ -700,7 +593,7 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     assert.deepEqual(firstSwap.steps.map((x) => [x.label, x.status]), [["Token approval", "done"], ["Swap", "done"], ["Unwrap to ETH", "done"]]);
     assert.equal(firstSwap.by.name, "Trading agent");
     assert.match(firstSwap.explorer, /^https:\/\/sepolia\.basescan\.org\/tx\/0x/);
-    assert.equal(firstSwap.chargedUsd, "100");
+    assert.equal(about(firstSwap.chargedUsd), "100");
     assert.equal((await admin.call("euthyna_transactions", { limit: 2 })).data.length, 2);
     await assert.rejects(agent.transactions(vault.id), (e) => e.status === 404); // members do not see the account
 
@@ -712,7 +605,7 @@ test("an agent swaps in one call; an admin agent runs the account through MCP an
     // Wider rules: a proposal, live only once approved.
     const wider = await admin.call("euthyna_role_update", { id: role.id, limits: { ...limits, budget: { amountUsd: "1000", periodDays: 1 } } });
     assert.equal(wider.proposals.length, 1);
-    assert.equal((await A.members(vault.id).get(added.member.id)).budget.limitUsd, "250");
+    assert.equal((await A.members(vault.id).get(added.member.id)).budget.limitUsd, "251");
   } finally {
     clearInterval(loop);
     await Promise.all(opened.map((c) => c.close()));

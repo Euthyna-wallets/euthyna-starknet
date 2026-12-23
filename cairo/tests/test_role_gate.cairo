@@ -4,7 +4,8 @@ use euthyna_starknet::fact_registry::{
     IMockEvmFactRegistryDispatcher, IMockEvmFactRegistryDispatcherTrait,
 };
 use euthyna_starknet::gate_policy::{
-    BudgetRule, Erc20Limit, EthStateCondition, GatePolicy, gate_policy_commitment,
+    BudgetRule, ChainRule, Erc20Limit, EthStateCondition, GatePolicy, PriceRule,
+    gate_policy_commitment,
 };
 use euthyna_starknet::role_gate::{
     BudgetNote, BudgetWitness, IRoleGateDispatcher, IRoleGateDispatcherTrait,
@@ -37,6 +38,8 @@ const BLOCK: u64 = 1000;
 const DAY: u64 = 86400;
 const USDC: u256 = 1_000_000;
 const INITIAL_SALT: felt252 = 'budget-salt-0';
+/// A transaction's network fee in these tests (ETH worth next to nothing, rounded up).
+const FEE: u256 = 1;
 // Ethereum state condition: e.g. "the company's reserve on Ethereum still holds >= 50k USDC".
 const ETH_CHAIN: u256 = 1;
 const RESERVE_SLOT: u256 = 0x1234;
@@ -93,7 +96,7 @@ fn usdc_transfer(recipient: EthAddress, amount: u256) -> Eip1559Tx {
 fn policy() -> GatePolicy {
     GatePolicy {
         expires_at: NOW + 30 * DAY,
-        chain_ids: array![11155111].span(),
+        chains: array![ChainRule { id: 11155111, native: 0 }].span(),
         max_value: 0,
         max_gas_cost: 10_000_000_000_000_000,
         allowed_targets: array![].span(),
@@ -105,6 +108,7 @@ fn policy() -> GatePolicy {
             .span(),
         erc20_recipients: array![supplier()].span(),
         budget: BudgetRule { period: 0, limit: 0 },
+        prices: array![PriceRule { pair: 0, reference: 1 }].span(),
         conditions: array![].span(),
         permissions_root: 0,
         permissions_depth: 0,
@@ -117,7 +121,10 @@ fn policy() -> GatePolicy {
 /// Same, on two chains (Sepolia, Base Sepolia), with a shared 15 USDC/day budget.
 fn budget_policy() -> GatePolicy {
     let mut p = policy();
-    p.chain_ids = array![11155111, 84532].span();
+    p
+        .chains =
+            array![ChainRule { id: 11155111, native: 0 }, ChainRule { id: 84532, native: 0 }]
+        .span();
     p.budget = BudgetRule { period: DAY, limit: 15 * USDC };
     p
 }
@@ -499,7 +506,7 @@ fn test_budget_is_shared_across_chains_and_rolls() {
         s, s.key, @tx1, @p, witness(initial_note(), 's1'), array![].span(),
     );
     let note1 = prove_and_publish(s, calls, @tx1);
-    let after1 = BudgetNote { window_start: NOW, spent: 6 * USDC, salt: 's1' };
+    let after1 = BudgetNote { window_start: NOW, spent: 6 * USDC + FEE, salt: 's1' };
     assert_eq!(note1, budget_note_commitment(s.gate, AGENT_ID, 0, @after1));
     let gate = IRoleGateDispatcher { contract_address: s.gate };
     assert!(gate.is_budget_note(note1));
@@ -509,7 +516,7 @@ fn test_budget_is_shared_across_chains_and_rolls() {
     let tx2 = usdc_transfer_on(84532, 1, supplier(), 6 * USDC);
     let calls = request_calls_full(s, s.key, @tx2, @p, witness(after1, 's2'), array![].span());
     prove_and_publish(s, calls, @tx2);
-    let after2 = BudgetNote { window_start: NOW, spent: 12 * USDC, salt: 's2' };
+    let after2 = BudgetNote { window_start: NOW, spent: 12 * USDC + 2 * FEE, salt: 's2' };
 
     // Day 1, Sepolia: 6 more would make 18 > 15.
     let tx3 = usdc_transfer_on(11155111, 2, supplier(), 6 * USDC);
@@ -520,7 +527,7 @@ fn test_budget_is_shared_across_chains_and_rolls() {
     start_cheat_block_timestamp_global(NOW + DAY);
     let calls = request_calls_full(s, s.key, @tx3, @p, witness(after2, 's3'), array![].span());
     let note3 = prove_and_publish(s, calls, @tx3);
-    let after3 = BudgetNote { window_start: NOW + DAY, spent: 6 * USDC, salt: 's3' };
+    let after3 = BudgetNote { window_start: NOW + DAY, spent: 6 * USDC + FEE, salt: 's3' };
     assert_eq!(note3, budget_note_commitment(s.gate, AGENT_ID, 0, @after3));
 }
 

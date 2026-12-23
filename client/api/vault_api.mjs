@@ -4,12 +4,13 @@
 //
 // Trust: the service holds the vaults' states and the roles' hidden policies (its prover sees them
 // anyway). It cannot move funds: every action needs the owners' signatures, every member request
-// the member's own key, and the proofs check both.
-import { formatUnits, keccak256, serializeTransaction } from "viem";
+// the member's own key, and the proofs check both. Knowing a vault's secret does not help: its id
+// commits to its first owners, and later states only come out of proven actions.
+import { erc20Abi, formatUnits, keccak256, serializeTransaction } from "viem";
 import * as g from "../gate.mjs";
 import * as sh from "../shielded.mjs";
 import * as v from "../vault.mjs";
-import { checkCall } from "../permissions/evaluate.mjs";
+import { checkCall, feeCharge } from "../permissions/evaluate.mjs";
 import { payloadTargets } from "../role_payloads.mjs";
 import { verifyStark, ownerIdentity } from "./auth.mjs";
 import * as btc from "../bitcoin_owner.mjs";
@@ -19,7 +20,7 @@ import { transactionsOf } from "./transactions.mjs";
 import { allowedBy, budgetOf, explainTransaction, whyAsked } from "./explain.mjs";
 import { contractAbi } from "./abi.mjs";
 import { ApiError, bad, conflict, notFound } from "./http.mjs";
-import { compileRole, describe, makeContext } from "./roles.mjs";
+import { NO_CAP, compileRole, describe, foreignTokens, makeContext, priceNeeds } from "./roles.mjs";
 import { newId } from "./store.mjs";
 
 const hex = (x) => `0x${BigInt(x).toString(16)}`;
@@ -30,15 +31,16 @@ const OPEN = new Set(["pending", "approved", "queued", "proving"]);
 const IN_FLIGHT = new Set(["approved", "queued", "proving"]);
 const unprocessable = (code, message, details) => new ApiError(422, code, message, details);
 
-/** 65-byte EIP-191 signature (hex) -> the five felts the vault checks. Felts pass through. */
-export function ethSignatureFelts(signature) {
+/** 65-byte signature (hex) -> the five felts the vault checks; `typed`: made on the action itself
+ *  (EIP-712), not on its digest (EIP-191). Felts pass through. */
+export function ethSignatureFelts(signature, { typed = false } = {}) {
   if (Array.isArray(signature)) return signature.map(BigInt);
   const h = String(signature ?? "").replace(/^0x/, "");
   if (h.length !== 130) throw bad("signature: 65 bytes hex (personal_sign of the digest)");
   const r = BigInt(`0x${h.slice(0, 64)}`);
   const s = BigInt(`0x${h.slice(64, 128)}`);
   const y = parseInt(h.slice(128, 130), 16);
-  return [r & MASK, r >> 128n, s & MASK, s >> 128n, BigInt(y >= 27 ? y - 27 : y)];
+  return [r & MASK, r >> 128n, s & MASK, s >> 128n, BigInt(y >= 27 ? y - 27 : y), ...(typed ? [1n] : [])];
 }
 
 /** A Bitcoin owner from its public key, or from its address and a signed message (BIP-137) of
@@ -89,18 +91,27 @@ const ethOwner = (o, what) => {
   return { owner: v.owner(v.OWNER_ETHEREUM, address), name: typeof o === "object" ? o.name ?? null : null, identity: `eth:${address.toLowerCase()}`, display: address };
 };
 
+const boxKeyHex = (key) => {
+  const k = Buffer.from(String(key ?? "").replace(/^0x/, ""), "hex").toString("hex");
+  if (k.length !== 64) throw bad("boxKey: a public box key (32 bytes, hex)");
+  return k;
+};
+
 export class VaultApi {
   /**
    * `shielded`: ShieldedService; `wallets.address(path, domain)`: NEAR-derived address;
-   * `gate`: { address, chainId(), leafIndex(txHash, leaf), roleTree(), submit(request) -> entry };
+   * `gate`: { address, chainId(), leafIndex(txHash, leaf), roleTree(), submitMany(build), prices(rules,
+   *  block?) -> what the policy's prices count for, refreshPrices(pairs)? };
+   * `prices`: Prices (prices.mjs), what tokens are worth when a role is made;
    * `relayer`: { expect, done }; `boxKey`: the service's own box key (always a recipient, so the
    * service can rebuild a vault from the chain); `solana`: cluster name of the vaults' Solana wallet.
    */
-  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank = null, solana = "solana-devnet", starknet = null, fetchAbi = (chain, address) => contractAbi(chain, address, { raw: true }), now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, bank, solana, starknet, fetchAbi, now, log });
+  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, prices = null, bank = null, solana = "solana-devnet", starknet = null, fetchAbi = (chain, address) => contractAbi(chain, address, { raw: true }), now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, prices, bank, solana, starknet, fetchAbi, now, log });
     shielded.onPublished = (p, next) => this.published(p, next);
     shielded.onFailed = (p) => this.failed(p);
     shielded.beforeExecute = (p) => this.nonceCheck(p);
+    shielded.recipientsFor = (p, next) => this.readers(this.vault(p.state.id), next.config);
     shielded.onStale = (p) => this.rebuild(p).catch((e) => this.log(`rebuild of proposal ${p.id}: ${e.message}`));
     this.memberQueues = new Map();
   }
@@ -148,7 +159,7 @@ export class VaultApi {
   }
 
   vaultIdOf(p) {
-    return hex(sh.vaultId(p.state.idSeed));
+    return hex(p.state.id);
   }
 
   async createVault(body, identity) {
@@ -163,77 +174,86 @@ export class VaultApi {
     const guardianThreshold = Number(body.guardianThreshold ?? (guardians.length ? guardians.length : 0));
     if (guardians.length && (guardianThreshold < 1 || guardianThreshold > guardians.length)) throw bad(`guardianThreshold: 1 to ${guardians.length}`);
     const config = { owners: owners.map((o) => o.owner), threshold, guardians: guardians.map((o) => o.owner), guardianThreshold, adminDelay: BigInt(Math.round(Number(body.adminDelayHours ?? 0) * 3600)), recoveryDelay: BigInt(Math.round(Number(body.recoveryDelayDays ?? (guardians.length ? 7 : 0)) * 86400)) };
-    const state = { idSeed: v.randomSecret(), config, nonce: 0n, pendingKind: 0n, pendingHash: 0n, pendingAfter: 0n, salt: v.randomSecret() };
-    const recipients = this.recipientsFrom(body.boxKeys ?? []);
-    const { transactionHash } = await this.shielded.create({ state, recipients });
-    const id = hex(sh.vaultId(state.idSeed));
-    const names = Object.fromEntries([...owners, ...guardians].filter((o) => o.name).map((o) => [o.identity, o.name]));
-    const displays = Object.fromEntries([...owners, ...guardians].map((o) => [o.identity, o.display]));
-    const via = Object.fromEntries([...owners, ...guardians].filter((o) => o.via).map((o) => [o.identity, o.via]));
-    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), recipients: recipients.map((r) => Buffer.from(r).toString("hex")), names, displays, via, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), creationTx: transactionHash, walletIndex: 0 };
+    const state = sh.firstState({ seed: v.randomSecret(), config });
+    const id = hex(state.id);
+    const labels = this.labelsOf([...owners, ...guardians]);
+    const doc = { id, name: body.name ?? "Vault", state, commitment: sh.stateCommitment(state), boxKeys: {}, ...labels, createdBy: identity ?? null, createdAt: new Date(this.now()).toISOString(), walletIndex: 0 };
+    // Whoever creates it reads its state from the chain with their own key.
+    const mine = body.boxKey ?? body.boxKeys?.[0];
+    if (mine) doc.boxKeys[identity ?? owners[0].identity] = boxKeyHex(mine);
+    doc.creationTx = (await this.shielded.create({ state, recipients: this.readers(doc, config) })).transactionHash;
     doc.wallets = await this.deriveWallets(state);
     this.store.put("vaults", doc);
-    this.events.emit(id, "vault.created", { transactionHash });
+    this.events.emit(id, "vault.created", { transactionHash: doc.creationTx });
     return this.vaultView(doc);
   }
 
-  recipientsFrom(keys) {
-    const list = keys.map((k, i) => {
-      const b = Buffer.from(String(k).replace(/^0x/, ""), "hex");
-      if (b.length !== 65 && b.length !== 32) throw bad(`boxKeys[${i}]: a public box key (hex)`);
-      return Uint8Array.from(b);
-    });
-    if (this.boxKey) list.push(this.boxKey.publicKey);
-    if (!list.length) throw bad("boxKeys: at least one owner's box key");
-    return list;
+  /** What the console shows of people: `{ names, displays, via }` by identity. Labels only. */
+  labelsOf(people) {
+    const pick = (k) => Object.fromEntries(people.filter((o) => o[k]).map((o) => [o.identity, o[k]]));
+    return { names: pick("name"), displays: pick("display"), via: pick("via") };
+  }
+
+  /** Box keys a state is sealed for: those the owners and guardians of its configuration gave for
+   *  themselves, and the service's. Nobody can add a key for someone else. */
+  readers(doc, config) {
+    const keys = [...config.owners, ...(config.guardians ?? [])].map((o) => doc.boxKeys?.[ownerIdentity(o)]).filter(Boolean).map((k) => Uint8Array.from(Buffer.from(k, "hex")));
+    return this.boxKey ? [...keys, this.boxKey.publicKey] : keys;
   }
 
   walletSecretOf(state, index = 0) {
-    return v.walletSecret({ seed: state.idSeed, chain: 1, index });
+    return v.walletSecret({ seed: state.seed, chain: 1, index });
   }
 
   async deriveWallets(state, index = 0) {
-    const vaultId = sh.vaultId(state.idSeed);
+    const vaultId = state.id;
     const secret = this.walletSecretOf(state, index);
     const evm = await this.wallets.address(v.walletPath({ vault: vaultId, walletSecret: secret, domain: 0n, chain: 1 }), 0n);
     const sol = await this.wallets
-      .address(v.walletPath({ vault: vaultId, walletSecret: v.walletSecret({ seed: state.idSeed, chain: this.solana, index }), domain: 1n, chain: this.solana }), 1n)
+      .address(v.walletPath({ vault: vaultId, walletSecret: v.walletSecret({ seed: state.seed, chain: this.solana, index }), domain: 1n, chain: this.solana }), 1n)
       .catch(() => null);
     return { evm: evm.address ?? evm, ...(sol ? { solana: sol.address ?? sol, solanaCluster: this.solana } : {}) };
   }
 
-  /** An owner or guardian, as people read them. */
-  personOf(doc, o) {
+  /** An owner or guardian, as people read them. `asked`: labels of a proposal not approved yet, for
+   *  people the account does not know (a name it already has is never changed by a proposal). */
+  personOf(doc, o, asked = {}) {
     const identity = ownerIdentity(o);
-    const via = doc.via?.[identity];
-    return { address: BigInt(o.kind) === 1n && !via ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[identity] ?? null, kind: via ?? ["starknet_account", "ethereum", "passkey", "email", "bitcoin", "starknet", "solana"][Number(o.kind)] ?? String(o.kind), identity, name: doc.names?.[identity] ?? null, ...(via ? { key: `0x${BigInt(o.id).toString(16).padStart(40, "0")}` } : {}) };
+    const via = doc.via?.[identity] ?? asked.via?.[identity];
+    return { address: BigInt(o.kind) === 1n && !via ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : doc.displays?.[identity] ?? asked.displays?.[identity] ?? null, kind: via ?? ["starknet_account", "ethereum", "passkey", "email", "bitcoin", "starknet", "solana"][Number(o.kind)] ?? String(o.kind), identity, name: doc.names?.[identity] ?? asked.names?.[identity] ?? null, ...(via ? { key: `0x${BigInt(o.id).toString(16).padStart(40, "0")}` } : {}) };
   }
 
   vaultView(doc) {
     const c = doc.state.config;
     const person = (o) => this.personOf(doc, o);
-    const pending = BigInt(doc.state.pendingKind) === 0n ? null : { kind: BigInt(doc.state.pendingKind) === sh.PENDING.config ? "owners_change" : "recovery", appliesAt: iso(doc.state.pendingAfter), change: doc.pendingChange ?? null };
+    const waiting = (hash, after, more) => (BigInt(hash ?? 0) === 0n ? null : { appliesAt: iso(after), ...more });
+    const asked = doc.pendingChange?.config;
+    const recovery = doc.pendingRecovery;
     return {
       id: doc.id, name: doc.name, owners: c.owners.map(person), threshold: Number(c.threshold), guardians: (c.guardians ?? []).map(person), guardianThreshold: Number(c.guardianThreshold ?? 0),
-      adminDelayHours: Number(c.adminDelay ?? 0) / 3600, recoveryDelayDays: Number(c.recoveryDelay ?? 0) / 86400, pending,
+      adminDelayHours: Number(c.adminDelay ?? 0) / 3600, recoveryDelayDays: Number(c.recoveryDelay ?? 0) / 86400,
+      // What waits for its delay: the owners' change, and the guardians' recovery (the owners can cancel each).
+      pending: waiting(doc.state.change, doc.state.changeAfter, asked ? { owners: asked.owners.map((o) => this.personOf(doc, o, doc.pendingChange.labels)), threshold: Number(asked.threshold) } : {}),
+      recovery: waiting(doc.state.recovery, doc.state.recoveryAfter, recovery ? { owners: recovery.owners.map((o) => this.personOf(doc, o, recovery.labels)), threshold: Number(recovery.threshold) } : {}),
       wallets: [{ chain: "evm", address: doc.wallets?.evm ?? null, chains: Object.keys(this.chains).map(Number) }, ...(doc.wallets?.solana ? [{ chain: doc.wallets.solanaCluster, address: doc.wallets.solana }] : [])],
       createdAt: doc.createdAt, nonce: Number(doc.state.nonce),
     };
   }
 
-  rename(id, { name, names }) {
+  /** Labels. `owner`: an API key may rename the account, not the people (a name on the wrong address
+   *  is how an approval gets stolen). */
+  rename(id, { name, names }, { owner = true } = {}) {
     const doc = this.vault(id);
+    if (names && !owner) throw new ApiError(403, "forbidden", "only an owner names the owners");
     this.store.update("vaults", doc.id, (d) => ({ name: name ?? d.name, names: { ...d.names, ...(names ?? {}) } }));
     return this.vaultView(doc);
   }
 
-  /** An owner adds their box key: the next sealed states open with it too. */
-  addBoxKey(id, key) {
+  /** An owner (or guardian) gives their own box key: the next sealed states open with it. */
+  addBoxKey(id, identity, key) {
     const doc = this.vault(id);
-    const k = Buffer.from(String(key ?? "").replace(/^0x/, ""), "hex").toString("hex");
-    if (k.length !== 130 && k.length !== 64) throw bad("boxKey: a public box key (hex)");
-    if (!doc.recipients.includes(k)) this.store.update("vaults", doc.id, (d) => ({ recipients: [...d.recipients, k] }));
-    return { recipients: doc.recipients.length };
+    this.store.update("vaults", doc.id, (d) => ({ boxKeys: { ...d.boxKeys, [identity]: boxKeyHex(key) } }));
+    return { identity, saved: true };
   }
 
   async balances(id, { chain } = {}) {
@@ -258,12 +278,12 @@ export class VaultApi {
 
   rawProposal(vaultId, id) {
     const p = this.shielded.proposals.get(String(id));
-    if (!p || hex(sh.vaultId(p.state.idSeed)) !== hex(vaultId)) throw notFound("proposal");
+    if (!p || hex(p.state.id) !== hex(vaultId)) throw notFound("proposal");
     return p;
   }
 
   proposalView(p) {
-    const doc = this.store.get("vaults", hex(sh.vaultId(p.state.idSeed)));
+    const doc = this.store.get("vaults", hex(p.state.id));
     const name = (o) => doc?.names?.[ownerIdentity(o)] ?? null;
     const addr = (o) => (BigInt(o.kind) === 1n ? `0x${BigInt(o.id).toString(16).padStart(40, "0")}` : hex(o.id));
     const result = p.result ?? (p.requestKey ? this.relayer?.done.get(p.requestKey) : null);
@@ -278,7 +298,7 @@ export class VaultApi {
       waitingFor: p.approvers.filter((o) => !p.approvals.some((a) => BigInt(a.signer.kind) === BigInt(o.kind) && BigInt(a.signer.id) === BigInt(o.id))).map((o) => ({ address: addr(o), name: name(o) })),
       createdBy: p.meta?.createdBy ?? null, createdAt: p.createdAt ?? null, publishedAt: p.publishedAt ?? null, after: p.after ?? null, replacedBy: p.replacedBy ?? null,
       starknetTransaction: p.transactionHash ?? null, error: p.error ?? p.reason ?? null, progress: this.progressOf(p, result),
-      result: p.action.SignForeign ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
+      result: sh.signatureOf(p.action) ? { status: broadcast ? "broadcast" : result?.broadcast?.error ? "broadcast_failed" : p.status === "published" ? "signing" : null, transactionHash: broadcast, explorer: broadcast && chain?.explorer ? `${chain.explorer}/tx/${broadcast}` : null, error: result?.broadcast?.error ?? null } : null,
     };
   }
 
@@ -287,7 +307,7 @@ export class VaultApi {
   progressOf(p, result) {
     const s = p.stages ?? {};
     const at = { queued: s.approved, proof: s.proving, publish: s.publishing, sign: p.publishedAt, done: s.signed };
-    const sign = Boolean(p.action.SignForeign);
+    const sign = Boolean(sh.signatureOf(p.action));
     const reached = p.status === "failed" ? "failed" : ["cancelled", "stale"].includes(p.status) ? p.status : p.status === "pending" ? "approvals" : ["approved", "queued"].includes(p.status) ? "queued" : p.status === "proving" ? (s.publishing ? "publish" : "proof") : !sign || typeof result?.broadcast === "string" ? "done" : result?.broadcast?.error ? "failed" : "sign";
     const gap = (a, b) => (a && b ? Math.max(0, Math.round((Date.parse(b) - Date.parse(a)) / 1000)) : null);
     const took = { proof: gap(s.proving, s.publishing), publish: gap(s.publishing, p.publishedAt), sign: sign ? gap(p.publishedAt, s.signed) : null };
@@ -301,7 +321,7 @@ export class VaultApi {
     const m = p.meta ?? {};
     const view = m.view ?? {};
     const about = { chains: this.chains, payeeName: (r) => this.store.get("payees", r)?.name ?? null };
-    const said = (o) => { const x = this.personOf(doc, o); return `${x.name ? `${x.name} · ` : ""}${x.address ?? x.kind}`; };
+    const said = (o) => { const x = this.personOf(doc, o, m.labels); return `${x.name ? `${x.name} · ` : ""}${x.address ?? x.kind}`; };
     const role = (r) => { const x = this.store.get("roles", r); return x && x.vaultId === doc.id ? x : null; };
     const plain = (type, headline, rows = [], more = {}) => ({ type, headline, about: null, rows, warnings: [], contract: null, function: null, why: null, ...more });
     const rules = (spec) => [...allowedBy(spec, about).map((value, k) => ({ label: k ? "" : "On its own, it may", value })), ...(budgetOf(spec) ? [{ label: "Up to", value: budgetOf(spec) }] : []), { label: "Beyond that", value: spec?.outsideRules === "refuse" ? "Refused" : "It asks the owners" }];
@@ -339,9 +359,10 @@ export class VaultApi {
       change("Delay before a recovery", `${Number(before.recoveryDelay ?? 0) / 86400} days`, `${Number(c.recoveryDelay ?? 0) / 86400} days`);
       return plain("owners", "Changes who controls this account", rows, { about: "Owners approve everything: payments, roles, members. Check every line.", warnings: before.owners.every((o) => !has(c.owners, o)) ? ["None of the current owners stays."] : [] });
     }
-    if (p.action.ProposeRecovery) return plain("owners", "Recovers the account: the guardians replace its owners", p.action.ProposeRecovery.owners.map((o) => ({ label: "New owner", value: said(o) })), { about: "It applies after the recovery delay, unless a current owner cancels it." });
-    if (m.kind === "owners.apply") return plain("owners", "Puts the approved change of owners into effect", [], { about: "Already approved: nothing to sign." });
-    if (m.kind === "owners.cancel") return plain("owners", "Cancels the change of owners that is waiting", []);
+    if (p.action.ProposeRecovery) return plain("owners", "Recovers the account: the guardians replace its owners", [...p.action.ProposeRecovery.owners.map((o) => ({ label: "New owner", value: said(o) })), { label: "Signatures needed", value: `${p.action.ProposeRecovery.threshold} of ${p.action.ProposeRecovery.owners.length}` }], { about: "It applies after the recovery delay, unless a current owner cancels it.", warnings: ["Make sure it is really them: call the person who asks."] });
+    if (m.kind === "owners.apply") return plain("owners", p.action.ApplyRecovery ? "Puts the recovery into effect" : "Puts the approved change of owners into effect", [], { about: "Already approved: nothing to sign." });
+    if (p.action.CancelChange) return plain("owners", "Cancels the change of owners that is waiting", []);
+    if (p.action.CancelRecovery) return plain("owners", "Cancels the recovery the guardians asked for", []);
     if (m.kind === "member.add") return plain("member", `Lets ${view.name} act alone, as “${role(view.role)?.name ?? "a role"}”`, rules(m.spec), { about: view.kind === "agent" ? "An AI agent. It never holds the account's keys." : "A person. They never hold the account's keys." });
     if (m.kind === "member.remove") return plain("member", `Takes ${view.name}'s role away`, [], { about: "It can no longer do anything on this account." });
     if (m.kind === "role.update") return plain("role", `Changes what “${m.spec?.name ?? "the role"}” may do alone`, rules(m.spec), { about: "The new rules, once approved:" });
@@ -360,7 +381,7 @@ export class VaultApi {
 
   listProposals(vaultId, { status } = {}) {
     const id = hex(vaultId);
-    return [...this.shielded.proposals.values()].filter((p) => hex(sh.vaultId(p.state.idSeed)) === id && (!status || status.split(",").includes(p.status))).map((p) => this.proposalView(p));
+    return [...this.shielded.proposals.values()].filter((p) => hex(p.state.id) === id && (!status || status.split(",").includes(p.status))).map((p) => this.proposalView(p));
   }
 
   /** EVM nonces already promised (open proposals and requests) on a wallet and chain. */
@@ -395,12 +416,12 @@ export class VaultApi {
   }
 
   async rebuild(p) {
-    const vaultId = hex(sh.vaultId(p.state.idSeed));
+    const vaultId = hex(p.state.id);
     const doc = this.vault(vaultId);
     const role = p.meta.roleId ? this.store.get("roles", p.meta.roleId) : null;
     const index = role ? role.wallet.index : 0;
     const built = await this.intents.build(doc.id, p.meta.intent, { from: p.meta.from, minNonce: this.nextNonce(p.meta.from, p.foreign.evmTx.chainId) });
-    const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state, index), domain: 0n, chain: built.tx.chainId, payload: built.signingHash.slice(2) } };
+    const action = { SignEvm: { walletSecret: this.walletSecretOf(doc.state, index), tx: built.tx } };
     const again = await this.propose(doc.id, { action, foreign: { evmTx: built.tx }, meta: { ...p.meta, signingHash: built.signingHash, view: { ...p.meta.view, ...built.view, maxNetworkFee: built.maxNetworkFee } } });
     p.replacedBy = again.id;
     this.shielded.persist();
@@ -408,11 +429,10 @@ export class VaultApi {
     return again;
   }
 
-  async propose(vaultId, { action, foreign, meta, after, newSalt }) {
+  async propose(vaultId, { action, foreign, meta, after }) {
     const doc = this.vault(vaultId);
-    if (BigInt(doc.state.pendingKind) !== 0n && (action.ProposeConfig || action.ProposeRecovery)) throw conflict("a change of owners is already pending");
     const state = after ? meta.predictedState : doc.state;
-    const out = await this.shielded.propose({ state, action, recipients: doc.recipients.map((k) => Uint8Array.from(Buffer.from(k, "hex"))), foreign, newSalt, after, meta: { ...meta, predictedState: undefined } });
+    const out = await this.shielded.propose({ state, action, foreign, after, meta: { ...meta, predictedState: undefined } });
     const p = this.shielded.proposals.get(out.id);
     this.events.emit(doc.id, "proposal.created", { proposal: p.id, kind: meta.kind, title: meta.title });
     return this.proposalView(p);
@@ -438,12 +458,27 @@ export class VaultApi {
     const chainId = Number(body.chain);
     const built = await this.intents.build(doc.id, body, { from, minNonce: this.nextNonce(from, chainId) });
     const { tx, view, signingHash } = built;
-    const action = { SignForeign: { walletSecret: this.walletSecretOf(doc.state), domain: 0n, chain: tx.chainId, payload: signingHash.slice(2) } };
+    const action = { SignEvm: { walletSecret: this.walletSecretOf(doc.state), tx } };
     const title = bank ? `Pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `Send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `Call ${view.function?.name ?? view.data?.slice(0, 10) ?? "contract"} on ${short(view.to)}`;
     return this.propose(doc.id, { action, foreign: { evmTx: tx }, meta: { intent: body, kind: bank ? "bank.payout" : view.type === "transfer" ? "payment" : "contract_call", title, view: { ...view, maxNetworkFee: built.maxNetworkFee, ...(bank ? { bank } : {}) }, note: body.note ?? null, createdBy: by, from, signingHash } });
   }
 
-  async approve(vaultId, id, { address, signature, signer, bitcoin, starknet, solana }) {
+  /** What an owner signs, whole: their device recomputes the digest from it (verify.mjs) instead of
+   *  trusting this service. Guardians get the action and the state's hash only. */
+  signing(vaultId, id, identity) {
+    const p = this.rawProposal(vaultId, id);
+    const doc = this.vault(vaultId);
+    const owner = doc.state.config.owners.some((o) => ownerIdentity(o) === identity);
+    const m = p.meta ?? {};
+    return {
+      owner, contract: this.shielded.contract, state: owner ? p.state : null, commitment: p.commitment, action: p.action, digest: p.digest,
+      // What a role's hash stands for: its rules and the member's key.
+      ...(owner && m.leaf ? { leaf: { publicKey: m.leaf.publicKey, policy: m.leaf.policy, walletSecret: m.leaf.walletSecret, roleSecret: m.leaf.roleSecret, epoch: m.leaf.epoch }, spec: m.spec ?? null } : {}),
+    };
+  }
+
+  /** `typed`: the Ethereum signature is of the action itself (EIP-712, clear_signing.mjs). */
+  async approve(vaultId, id, { address, signature, typed, signer, bitcoin, starknet, solana }) {
     const p = this.rawProposal(vaultId, id);
     let who = signer ?? { kind: 1, id: address };
     let felts;
@@ -469,7 +504,7 @@ export class VaultApi {
       }
     } else {
       if (!who.id) throw bad("address: the approving owner's address (or bitcoin: { signature })");
-      felts = ethSignatureFelts(signature);
+      felts = ethSignatureFelts(signature, { typed: Boolean(typed) });
     }
     try {
       await this.shielded.approve(p.id, { signer: who, signature: felts });
@@ -503,13 +538,18 @@ export class VaultApi {
 
   /** Hook: a proposal is on chain. The vault moves to the next state; effects apply. */
   async published(p, next) {
-    const vaultId = hex(sh.vaultId(p.state.idSeed));
+    const vaultId = hex(p.state.id);
     const doc = this.store.get("vaults", vaultId);
     if (!doc) return;
     const old = doc.commitment;
     const patch = { state: next, commitment: sh.stateCommitment(next) };
-    if (p.action.ProposeConfig || p.action.ProposeRecovery) patch.pendingChange = p.meta?.change ?? null;
-    if (p.action.CancelPending || p.action.ApplyPending) patch.pendingChange = null;
+    if (p.action.ProposeConfig) patch.pendingChange = { config: p.action.ProposeConfig, labels: p.meta?.labels ?? {} };
+    if (p.action.ProposeRecovery) patch.pendingRecovery = { ...p.action.ProposeRecovery, labels: p.meta?.labels ?? {} };
+    // Their names become the account's when they come in, not when someone asks.
+    const applied = p.action.ApplyConfig ? doc.pendingChange : p.action.ApplyRecovery ? doc.pendingRecovery : null;
+    if (applied) for (const k of ["names", "displays", "via"]) patch[k] = { ...applied.labels?.[k], ...doc[k] };
+    if (BigInt(next.change) === 0n) patch.pendingChange = null;
+    if (BigInt(next.recovery) === 0n) patch.pendingRecovery = null;
     this.store.update("vaults", vaultId, patch);
     try {
       await this.applyEffects(p, doc);
@@ -517,13 +557,14 @@ export class VaultApi {
       this.log(`effects of proposal ${p.id}: ${e.message}`);
     }
     this.events.emit(vaultId, "proposal.executed", { proposal: p.id, kind: p.meta?.kind, starknetTransaction: p.transactionHash });
-    if (p.action.ApplyPending) this.events.emit(vaultId, "owners.changed", { proposal: p.id });
+    if (applied) this.events.emit(vaultId, "owners.changed", { proposal: p.id, ...(p.action.ApplyRecovery ? { recovery: true } : {}) });
+    if (p.action.ProposeRecovery) this.events.emit(vaultId, "recovery.started", { proposal: p.id, appliesAt: iso(next.recoveryAfter) });
     // Other proposals on the old state can no longer run: they come back on the new one, to approve again.
     for (const q of [...this.shielded.proposals.values()]) {
       if (q.id === p.id || q.commitment !== old || !["pending", "approved", "failed"].includes(q.status)) continue;
       const chained = q.after !== undefined;
       this.shielded.drop(q.id, "stale", { reason: "the vault changed since: approve the new proposal" });
-      if (chained || q.action.ApplyPending) continue;
+      if (chained || q.action.ApplyConfig || q.action.ApplyRecovery || !this.stillMakesSense(q.action, next)) continue;
       try {
         const again = await this.propose(vaultId, { action: q.action, foreign: q.foreign, meta: q.meta ?? { kind: Object.keys(q.action)[0], title: Object.keys(q.action)[0] } });
         q.replacedBy = again.id;
@@ -535,8 +576,16 @@ export class VaultApi {
     }
   }
 
+  /** Cancelling what no longer waits, or a recovery without guardians: not asked again. */
+  stillMakesSense(action, state) {
+    if (action.CancelChange) return BigInt(state.change) !== 0n;
+    if (action.CancelRecovery) return BigInt(state.recovery) !== 0n;
+    if (action.ProposeRecovery) return Number(state.config.guardianThreshold ?? 0) > 0;
+    return true;
+  }
+
   failed(p) {
-    const vaultId = hex(sh.vaultId(p.state.idSeed));
+    const vaultId = hex(p.state.id);
     this.events.emit(vaultId, "proposal.failed", { proposal: p.id, error: p.error });
   }
 
@@ -576,42 +625,55 @@ export class VaultApi {
     };
     if (!config.owners.length || config.threshold < 1 || config.threshold > config.owners.length) throw bad(`threshold: 1 to ${config.owners.length}`);
     if (config.guardians.length && (config.guardianThreshold < 1 || config.guardianThreshold > config.guardians.length)) throw bad("guardianThreshold out of range");
-    const names = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].filter((o) => o.name).map((o) => [o.identity, o.name]));
-    const displays = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].map((o) => [o.identity, o.display]));
-    const via = Object.fromEntries([...(owners ?? []), ...(guardians ?? [])].filter((o) => o.via).map((o) => [o.identity, o.via]));
-    this.store.update("vaults", doc.id, (d) => ({ names: { ...d.names, ...names }, displays: { ...d.displays, ...displays }, via: { ...d.via, ...via } }));
-    for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
-    return this.propose(doc.id, { action: { ProposeConfig: config }, meta: { kind: "owners.change", title: "Change owners and signatures", view: { owners: config.owners.map((o) => hex(o.id)), threshold: config.threshold, guardians: config.guardians.map((o) => hex(o.id)), guardianThreshold: config.guardianThreshold, adminDelayHours: Number(config.adminDelay) / 3600 }, change: { config }, createdBy: by } });
+    const hours = Number(config.adminDelay) / 3600;
+    const days = Number(config.recoveryDelay) / 86400;
+    if (!(hours >= 0 && hours <= 8760) || !(days >= 0 && days <= 365)) throw bad("delays: a year at most");
+    // Names travel with the proposal: they become the account's only when it applies.
+    const labels = this.labelsOf([...(owners ?? []), ...(guardians ?? [])]);
+    return this.propose(doc.id, { action: { ProposeConfig: config }, meta: { kind: "owners.change", title: "Change owners and signatures", view: { owners: config.owners.map((o) => hex(o.id)), threshold: config.threshold, guardians: config.guardians.map((o) => hex(o.id)), guardianThreshold: config.guardianThreshold, adminDelayHours: hours }, labels, createdBy: by } });
   }
 
-  async proposeRecovery(vaultId, body, by) {
+  /** Someone who lost their keys asks the guardians for new owners. Open to anyone who knows the
+   *  account's id, so it changes nothing by itself: no name, no key, no other request is touched,
+   *  until the guardians approve and the delay has passed. */
+  async proposeRecovery(vaultId, body, by, { open = false } = {}) {
     const doc = this.vault(vaultId);
+    if (!(doc.state.config.guardians ?? []).length || !Number(doc.state.config.guardianThreshold)) throw conflict("this account has no guardians");
     await this.preverify(body.owners ?? []);
-    const owners = (body.owners ?? []).map((o, i) => this.signer(o, `owners[${i}]`, doc.id));
+    const owners = (body.owners ?? []).map((o, i) => (open ? ethOwner(o, `owners[${i}]`) : this.signer(o, `owners[${i}]`, doc.id)));
     const threshold = Number(body.threshold ?? 1);
-    if (!owners.length || threshold < 1 || threshold > owners.length) throw bad("owners and threshold required");
-    this.store.update("vaults", doc.id, (d) => ({ via: { ...d.via, ...Object.fromEntries(owners.filter((o) => o.via).map((o) => [o.identity, o.via])) }, displays: { ...d.displays, ...Object.fromEntries(owners.map((o) => [o.identity, o.display])) }, names: { ...d.names, ...Object.fromEntries(owners.filter((o) => o.name).map((o) => [o.identity, o.name])) } }));
-    if ([...this.shielded.proposals.values()].some((p) => this.vaultIdOf(p) === doc.id && p.action.ProposeRecovery && p.status === "pending")) throw conflict("a recovery is already waiting for the guardians");
-    if (!(doc.state.config.guardians ?? []).length) throw conflict("this vault has no guardians");
-    for (const k of body.boxKeys ?? []) this.addBoxKey(doc.id, k);
-    return this.propose(doc.id, { action: { ProposeRecovery: { owners: owners.map((o) => o.owner), threshold } }, meta: { kind: "recovery", title: "Recover the vault", view: { owners: owners.map((o) => o.identity), threshold }, change: { recovery: { owners: owners.map((o) => o.owner), threshold } }, createdBy: by } });
+    if (!owners.length || owners.length > 20 || !Number.isInteger(threshold) || threshold < 1 || threshold > owners.length) throw bad("owners and threshold required");
+    if (new Set(owners.map((o) => o.identity)).size !== owners.length) throw bad("owners: duplicates");
+    // Several may wait side by side; of those nobody approved, only the latest few are kept.
+    if (open) {
+      const waiting = [...this.shielded.proposals.values()].filter((p) => p.meta?.open && p.status === "pending" && !p.approvals.length && this.vaultIdOf(p) === doc.id);
+      for (const p of waiting.slice(0, Math.max(0, waiting.length - 9))) this.shielded.drop(p.id, "cancelled", { reason: "replaced by newer requests" });
+    }
+    const recovery = { owners: owners.map((o) => o.owner), threshold };
+    return this.propose(doc.id, { action: { ProposeRecovery: recovery }, meta: { kind: "recovery", title: "Recover the account", view: { owners: owners.map((o) => o.identity), threshold }, labels: this.labelsOf(owners), createdBy: by, ...(open ? { open: true } : {}) } });
   }
 
-  async cancelPending(vaultId, by) {
+  /** `what`: "change" (the owners') or "recovery" (the guardians'); by default the one that waits. */
+  async cancelPending(vaultId, by, what) {
     const doc = this.vault(vaultId);
-    if (BigInt(doc.state.pendingKind) === 0n) throw conflict("nothing pending");
-    return this.propose(doc.id, { action: { CancelPending: true }, meta: { kind: "owners.cancel", title: "Cancel the pending change", createdBy: by } });
+    const waits = { change: BigInt(doc.state.change) !== 0n, recovery: BigInt(doc.state.recovery) !== 0n };
+    const which = what ?? (waits.recovery ? "recovery" : "change");
+    if (!["change", "recovery"].includes(which)) throw bad("what: change or recovery");
+    if (!waits[which]) throw conflict("nothing pending");
+    return this.propose(doc.id, { action: which === "change" ? { CancelChange: true } : { CancelRecovery: true }, meta: { kind: "owners.cancel", title: which === "change" ? "Cancel the change of owners" : "Cancel the recovery", createdBy: by } });
   }
 
   /** Applies due changes (anyone may: no approval needed); called by the service loop. */
   async applyDue() {
     const nowS = BigInt(Math.floor(this.now() / 1000));
-    for (const doc of this.store.list("vaults", (d) => BigInt(d.state.pendingKind) !== 0n && d.pendingChange && BigInt(d.state.pendingAfter) <= nowS)) {
-      const busy = [...this.shielded.proposals.values()].some((p) => p.commitment === doc.commitment && p.action.ApplyPending && ["pending", "queued", "proving"].includes(p.status));
+    const due = (hash, after) => BigInt(hash) !== 0n && BigInt(after) <= nowS;
+    for (const doc of this.store.list("vaults", (d) => (due(d.state.change, d.state.changeAfter) && d.pendingChange) || (due(d.state.recovery, d.state.recoveryAfter) && d.pendingRecovery))) {
+      const busy = [...this.shielded.proposals.values()].some((p) => p.commitment === doc.commitment && (p.action.ApplyConfig || p.action.ApplyRecovery) && ["pending", "queued", "proving"].includes(p.status));
       if (busy) continue;
-      const change = doc.pendingChange;
-      const config = change.config ?? { ...doc.state.config, owners: change.recovery.owners, threshold: change.recovery.threshold };
-      await this.propose(doc.id, { action: { ApplyPending: change.config ?? change.recovery }, meta: { kind: "owners.apply", title: "Apply the change of owners", view: { threshold: Number(config.threshold) } } }).catch((e) => this.log(`apply ${doc.id}: ${e.message}`));
+      // Both due: in the order their delays ended.
+      const change = due(doc.state.change, doc.state.changeAfter) && !(due(doc.state.recovery, doc.state.recoveryAfter) && BigInt(doc.state.recoveryAfter) < BigInt(doc.state.changeAfter));
+      const { owners, threshold } = doc.pendingRecovery ?? {};
+      await this.propose(doc.id, { action: change ? { ApplyConfig: doc.pendingChange.config } : { ApplyRecovery: { owners, threshold } }, meta: { kind: "owners.apply", title: change ? "Apply the change of owners" : "Apply the recovery" } }).catch((e) => this.log(`apply ${doc.id}: ${e.message}`));
     }
   }
 
@@ -623,12 +685,42 @@ export class VaultApi {
     return r;
   }
 
-  contextFor(doc, role, spec) {
-    return makeContext({ self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, payee: (id) => this.usablePayee(doc.id, id).address });
+  contextOf(doc, role, spec) {
+    return { self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, reference: spec.limits?.reference ?? {}, tokens: spec.tokens ?? {}, payee: (id) => this.usablePayee(doc.id, id).address };
   }
 
   compile(doc, role, spec) {
-    return compileRole(spec, this.contextFor(doc, role, spec), { now: this.now() });
+    return compileRole(spec, makeContext(this.contextOf(doc, role, spec)), { now: this.now() });
+  }
+
+  /** The spec with what the service finds for it, on the day the owners read it: tokens named by
+   *  their address (symbol, decimals), and the price of each token and coin its budget counts. A
+   *  price the owners set stays theirs; none found is said when the role is compiled. */
+  async priced(doc, role, spec) {
+    const tokens = structuredClone(spec.tokens ?? {});
+    await Promise.all(foreignTokens(spec, this.chains).map(async ({ chainId, address }) => {
+      (tokens[chainId] ??= {})[address.toLowerCase()] = await this.intents.tokenInfo(chainId, address);
+    }));
+    const out = { ...spec, tokens, limits: { ...spec.limits, reference: { ...spec.limits?.reference } } };
+    if (!this.prices) return out;
+    await Promise.all(priceNeeds(out, this.contextOf(doc, role, out)).filter((n) => !n.given).map(async (n) => {
+      const found = await this.prices.of(n);
+      if (found) out.limits.reference[n.key] = { symbol: n.symbol, ...found };
+    }));
+    return out;
+  }
+
+  /** What each token of a role counts for: `[{ symbol, usd, source, at, live }]` (`live`: follows
+   *  the market when there is a recent price on Starknet). */
+  priceList(doc, role, spec) {
+    try {
+      return priceNeeds(spec, this.contextOf(doc, role, spec)).map((n) => {
+        const found = spec.limits?.reference?.[n.key];
+        return n.given ? { symbol: n.symbol, usd: String(spec.limits.prices[n.symbol]), source: "owners", at: null, live: false } : { symbol: n.symbol, usd: found?.usd ?? null, source: found?.source ?? null, at: found?.at ?? null, live: Boolean(n.feed) };
+      });
+    } catch {
+      return [];
+    }
   }
 
   async createRole(vaultId, spec, by) {
@@ -640,16 +732,17 @@ export class VaultApi {
       this.store.update("vaults", doc.id, { walletIndex: index });
       wallet = { index, address: w.evm };
     } else wallet = { index: 0, address: doc.wallets.evm };
-    const role = { id: newId("rol"), vaultId: doc.id, name: spec.name, description: spec.description ?? null, wallet, draft: clean(spec), live: null, version: 1, liveVersion: 0, status: "draft", createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    const role = { id: newId("rol"), vaultId: doc.id, name: spec.name, description: spec.description ?? null, wallet, draft: null, live: null, version: 1, liveVersion: 0, status: "draft", createdBy: by, createdAt: new Date(this.now()).toISOString() };
+    role.draft = await this.priced(doc, role, clean(spec));
     this.compile(doc, role, role.draft);
     this.store.put("roles", role);
     return this.roleView(role);
   }
 
-  updateRole(vaultId, roleId, spec) {
+  async updateRole(vaultId, roleId, spec) {
     const doc = this.vault(vaultId);
     const role = this.role(doc.id, roleId);
-    const draft = clean({ ...role.draft, ...spec, wallet: undefined });
+    const draft = await this.priced(doc, role, clean({ ...role.draft, ...spec, wallet: undefined }));
     this.compile(doc, role, draft);
     this.store.update("roles", role.id, (r) => ({ draft, name: draft.name, description: draft.description ?? r.description, version: r.version + 1, status: rolesStatus(draft, r.live) }));
     return this.roleView(this.role(doc.id, roleId));
@@ -677,7 +770,9 @@ export class VaultApi {
       wallet: role.wallet.address, separateWallet: role.wallet.index !== 0,
       draft: role.draft, live: role.live, changes: diffSpecs(role.live, role.draft),
       permissions: compiled ? describe(compiled.permissions) : [], compileError: error,
-      limits: compiled ? { budgetUsd: usd(compiled.policy.budget.limit), periodDays: Number(compiled.policy.budget.period) / 86400, expiresAt: iso(compiled.policy.expiresAt), chains: compiled.policy.chainIds, maxValuePerTx: formatUnits(compiled.policy.maxValue, 18), maxNetworkFee: formatUnits(compiled.policy.maxGasCost, 18) } : null,
+      // null: no cap of its own, the budget is the limit (it counts network fees and coins sent too).
+      limits: compiled ? { budgetUsd: usd(compiled.policy.budget.limit), periodDays: Number(compiled.policy.budget.period) / 86400, expiresAt: iso(compiled.policy.expiresAt), chains: compiled.policy.chains.map((c) => c.id), maxValuePerTx: capped(compiled.policy.maxValue), maxNetworkFee: capped(compiled.policy.maxGasCost) } : null,
+      prices: this.priceList(doc, role, role.draft),
       members: members.map((m) => this.memberView(m)), createdAt: role.createdAt, updatedAt: role.updatedAt ?? null,
     };
   }
@@ -686,13 +781,14 @@ export class VaultApi {
     return this.store.list("roles", (r) => r.vaultId === hex(vaultId) && r.status !== "deleted").map((r) => this.roleView(r));
   }
 
-  /** The leaf of one member under a role spec (fresh secrets; `epoch` bumps on updates). */
+  /** The leaf of one member under a role spec (fresh secrets; `epoch` bumps on updates). New rules
+   *  do not give the budget back: what is spent in the current period stays spent. */
   leafFor(doc, role, spec, publicKey, prev) {
     const { permissions, policy: base } = this.compile(doc, role, spec);
     const tree = g.permissionTree(permissions);
     const policy = { ...base, permissionsRoot: tree.root, permissionsDepth: tree.depth, salt: g.randomSalt() };
     const walletSecret = this.walletSecretOf(doc.state, role.wallet.index);
-    const r = g.newRole({ gate: this.gate.address, vault: sh.vaultId(doc.state.idSeed), publicKey, policy, walletSecret, roleSecret: prev?.roleSecret ?? g.randomSalt(), epoch: prev ? BigInt(prev.epoch) + 1n : 0n });
+    const r = g.newRole({ gate: this.gate.address, vault: doc.state.id, publicKey, policy, walletSecret, roleSecret: prev?.roleSecret ?? g.randomSalt(), epoch: prev ? BigInt(prev.epoch) + 1n : 0n, ...(prev?.note ? { firstNote: { windowStart: BigInt(prev.note.windowStart), spent: BigInt(prev.note.spent), salt: g.randomSalt() } } : {}) });
     return { publicKey: BigInt(publicKey), policy, permissions, walletSecret, roleSecret: r.roleSecret, epoch: r.epoch, inner: r.inner, leaf: r.leaf, note: r.note, firstNoteCommitment: r.firstNoteCommitment, ownerSalt: prev?.ownerSalt ?? v.randomSecret(), index: prev?.index };
   }
 
@@ -710,14 +806,15 @@ export class VaultApi {
     const proposals = [];
     let state = doc.state;
     let prev = null;
+    const spec = await this.priced(doc, role, role.draft);
+    this.store.update("roles", role.id, { draft: spec });
     for (const m of members) {
-      const leaf = this.leafFor(doc, role, role.draft, m.publicKey, m.leaf);
+      const leaf = this.leafFor(doc, role, spec, m.publicKey, m.leaf);
       const action = { SetRole: { index: BigInt(m.leaf.index), ownerSalt: leaf.ownerSalt, inner: leaf.inner, budgetNote: leaf.firstNoteCommitment } };
-      const newSalt = v.randomSecret();
-      const meta = { kind: "role.update", title: `Update role ${role.name}${members.length > 1 ? ` (${m.name})` : ""}`, memberId: m.id, leaf, spec: role.draft, version: role.version, createdBy: by, view: { role: role.id, member: m.id, changes: diffSpecs(role.live, role.draft) }, predictedState: state };
-      const p = await this.propose(doc.id, { action, meta, newSalt, after: prev ?? undefined });
+      const meta = { kind: "role.update", title: `Update role ${role.name}${members.length > 1 ? ` (${m.name})` : ""}`, memberId: m.id, leaf, spec, version: role.version, createdBy: by, view: { role: role.id, member: m.id, changes: diffSpecs(role.live, spec) }, predictedState: state };
+      const p = await this.propose(doc.id, { action, meta, after: prev ?? undefined });
       proposals.push(p);
-      state = sh.nextState(state, action, { newSalt, now: 0n });
+      state = sh.nextState(state, action);
       prev = p.id;
     }
     this.store.update("roles", role.id, { status: "pending" });
@@ -763,7 +860,7 @@ export class VaultApi {
       throw bad("publicKey: the member's Stark public key (0x…)");
     }
     if (this.members(doc.id).some((m) => m.status !== "removed" && BigInt(m.publicKey) === pub)) throw conflict("this key is already a member");
-    const spec = role.live ?? role.draft;
+    const spec = await this.priced(doc, role, role.live ?? role.draft);
     const leaf = this.leafFor(doc, role, spec, pub, null);
     const member = { id: newId("mem"), vaultId: doc.id, roleId: role.id, name: body.name, kind: body.kind ?? "agent", publicKey: pub, status: "pending", leaf: null, createdBy: by, createdAt: new Date(this.now()).toISOString() };
     this.store.put("members", member);
@@ -796,37 +893,51 @@ export class VaultApi {
 
   // ------------------------------------------------------------------ checks (simulate) and requests
 
-  /** Every check the proof makes, on a transaction, for a member (or the role's draft). */
-  check(doc, role, { tx, leaf, spec }) {
+  /** What a policy's prices count for now (`block`: on that block, as a proof made on it): live
+   *  prices where the gate has recent ones, else those the owners approved. */
+  async pricesOf(policy, block) {
+    const approved = policy.prices.map((p) => BigInt(p.reference));
+    if (!this.gate.prices || !policy.prices.some((p) => p.pair)) return approved;
+    return this.gate.prices(policy.prices, block);
+  }
+
+  /** Every check the proof makes, on a transaction, for a member (or the role's draft). `prices`:
+   *  from `pricesOf` (default: those the owners approved); `now`: seconds. */
+  check(doc, role, { tx, leaf, spec, prices, now }) {
     const compiled = leaf ? { permissions: leaf.permissions, policy: leaf.policy } : this.compile(doc, role, spec);
     const { permissions, policy } = compiled;
     const checks = [];
     const add = (ok, label, detail) => checks.push({ ok, label, detail: detail ?? null });
-    const nowS = BigInt(Math.floor(this.now() / 1000));
+    const nowS = BigInt(now ?? Math.floor(this.now() / 1000));
+    const worth = prices ?? policy.prices.map((p) => BigInt(p.reference));
+    const rule = policy.chains.find((c) => String(c.id) === String(tx.chainId));
+    const coin = rule ? worth[Number(rule.native)] : 0n;
+    const symbol = this.chains[Number(tx.chainId)]?.symbol ?? "ETH";
     add(nowS <= BigInt(policy.expiresAt), "Role valid", `until ${iso(policy.expiresAt)}`);
-    add(policy.chainIds.map(Number).includes(Number(tx.chainId)), "Chain allowed", String(tx.chainId));
-    add(BigInt(tx.value) <= BigInt(policy.maxValue), "ETH sent within the limit", `${formatUnits(BigInt(tx.value), 18)} ≤ ${formatUnits(BigInt(policy.maxValue), 18)}`);
+    add(Boolean(rule), "Chain allowed", String(tx.chainId));
+    if (BigInt(policy.maxValue) < NO_CAP) add(BigInt(tx.value) <= BigInt(policy.maxValue), "ETH sent within the limit", `${formatUnits(BigInt(tx.value), 18)} ≤ ${formatUnits(BigInt(policy.maxValue), 18)}`);
     const fee = BigInt(tx.gas) * BigInt(tx.maxFeePerGas);
-    add(fee <= BigInt(policy.maxGasCost), "Network fee within the limit", `${formatUnits(fee, 18)} ≤ ${formatUnits(BigInt(policy.maxGasCost), 18)} ETH`);
+    if (BigInt(policy.maxGasCost) < NO_CAP) add(fee <= BigInt(policy.maxGasCost), "Network fee within the limit", `${formatUnits(fee, 18)} ≤ ${formatUnits(BigInt(policy.maxGasCost), 18)} ${symbol}`);
     let match = null;
     let best = null;
     permissions.forEach((p, i) => {
       if (match || p.kind !== "evm") return;
-      const r = checkCall(p, tx, policy.selfAddress);
+      const r = checkCall(p, tx, { self: policy.selfAddress, prices: worth, coin });
       if (r.ok) match = { index: i, permission: p, charged: r.charged };
       else if (r.reason !== "FUNCTION_NOT_ALLOWED" && !best) best = { permission: p, reason: r.reason };
     });
     if (match) add(true, "Allowed by", match.permission.label);
     else if (best) add(false, `Parameters allowed by ${best.permission.label}`, best.reason);
     else add(false, "Function allowed", `${tx.to} ${String(tx.data).slice(0, 10)}`);
-    let charged = match?.charged ?? 0n;
-    if (match && leaf?.note) {
-      const note = leaf.note;
-      const rolled = nowS >= BigInt(note.windowStart) + BigInt(policy.budget.period);
-      const spent = (rolled ? 0n : BigInt(note.spent)) + charged;
-      add(spent <= BigInt(policy.budget.limit), "Within the budget", `$${usd(rolled ? 0n : note.spent)} + $${usd(charged)} ≤ $${usd(policy.budget.limit)}`);
-    } else if (match) add(charged <= BigInt(policy.budget.limit), "Within the budget", `$${usd(charged)} ≤ $${usd(policy.budget.limit)}`);
-    return { allowed: checks.every((c) => c.ok), checks, permission: match ? { index: match.index, label: match.permission.label } : null, chargedUsd: usd(charged), charged, finality: BigInt(policy.finalAbove ?? 0) > 0n && charged > BigInt(policy.finalAbove) };
+    // The budget counts what is spent and the network fee, at its maximum.
+    const charged = (match?.charged ?? 0n) + (coin ? feeCharge(tx, coin) : 0n);
+    if (match) {
+      const note = leaf?.note;
+      const rolled = !note || nowS >= BigInt(note.windowStart) + BigInt(policy.budget.period);
+      const spent = rolled ? 0n : BigInt(note.spent);
+      add(spent + charged <= BigInt(policy.budget.limit), "Within the budget", `${note ? `$${usd(spent)} + ` : ""}$${usd(charged)} ≤ $${usd(policy.budget.limit)}`);
+    }
+    return { allowed: checks.every((c) => c.ok), checks, permission: match ? { index: match.index, label: match.permission.label } : null, chargedUsd: usd(charged), charged, finality: BigInt(policy.finalAbove ?? 0) > 0n && charged >= BigInt(policy.finalAbove) };
   }
 
   async simulate(vaultId, roleId, body) {
@@ -835,7 +946,8 @@ export class VaultApi {
     const member = body.member ? this.member(doc.id, body.member) : null;
     const spec = body.use === "live" && role.live ? role.live : role.draft;
     const { tx, view } = await this.intents.build(doc.id, body.intent ?? body, { from: role.wallet.address, minNonce: 0 });
-    const r = this.check(doc, role, { tx, leaf: member?.leaf && body.use !== "draft" ? member.leaf : null, spec });
+    const leaf = member?.leaf && body.use !== "draft" ? member.leaf : null;
+    const r = this.check(doc, role, { tx, leaf, spec, prices: await this.pricesOf((leaf ?? this.compile(doc, role, spec)).policy) });
     return { allowed: r.allowed, checks: r.checks, permission: r.permission, chargedUsd: r.chargedUsd, transaction: txJson(tx), details: view };
   }
 
@@ -849,7 +961,8 @@ export class VaultApi {
     const { intent, bank } = await this.bankIntent(doc, body.intent ?? body);
     const from = role.wallet.address;
     const { tx, view } = await this.intents.build(doc.id, intent, { from, minNonce: this.nextNonce(from, Number(intent.chain ?? intent.transaction?.chainId)) });
-    const r = this.check(doc, role, { tx, leaf: m.leaf });
+    this.gate.refreshPrices?.(m.leaf.policy.prices)?.catch?.((e) => this.log(`prices: ${e.message}`));
+    const r = this.check(doc, role, { tx, leaf: m.leaf, prices: await this.pricesOf(m.leaf.policy) });
     const payload = { evm: tx };
     const { digest } = payloadTargets(payload);
     const signingHash = g.roleRequestHash({ chainId: await this.gate.chainId(), gate: this.gate.address, leaf: m.leaf.leaf, payloadHash: digest });
@@ -869,7 +982,7 @@ export class VaultApi {
       const signing = keccak256(serializeTransaction({ type: "eip1559", ...tx }));
       const title = bank ? `${m.name} asks: pay ${bank.fiatAmount ?? bank.amount} EUR to ${bank.name} (${bank.ibanHint})` : view.type === "transfer" ? `${m.name} asks: send ${view.amount} ${view.asset} to ${view.payee?.name ?? short(view.to)}` : `${m.name} asks: ${view.function?.name ?? "call"} on ${short(view.to)}`;
       const proposal = await this.propose(doc.id, {
-        action: { SignForeign: { walletSecret: this.walletSecretOf(doc.state, role.wallet.index), domain: 0n, chain: tx.chainId, payload: signing.slice(2) } },
+        action: { SignEvm: { walletSecret: this.walletSecretOf(doc.state, role.wallet.index), tx } },
         foreign: { evmTx: tx },
         meta: { intent, roleId: role.id, kind: bank ? "bank.payout" : "member.request", title, view: { ...view, ...(bank ? { bank } : {}), request: req.id, member: { id: m.id, name: m.name, kind: m.kind }, role: { id: role.id, name: role.name }, outsideRules: r.checks.filter((c) => !c.ok) }, note: body.note ?? null, createdBy: `member:${m.id}`, from, signingHash: signing },
       });
@@ -917,50 +1030,63 @@ export class VaultApi {
     const reqs = ids.map((id) => this.request(id));
     const m = this.store.get("members", reqs[0].memberId);
     const set = (id, patch) => this.store.update("requests", id, patch);
+    const txs = reqs.map((r) => txFromJson(r.transaction));
     const keys = [];
+    let ran = null; // what the last proof was built from: { steps, note }
+    const refuse = (steps) => {
+      const at = steps.findIndex((s) => !s.allowed);
+      for (const [k, r] of reqs.entries()) {
+        set(r.id, { status: "refused", reason: k === at ? whyNot(steps[at].checks) ?? "refused" : "another step of the same batch is refused", ...(steps[k] ? { checks: steps[k].checks } : {}) });
+        this.events.emit(m.vaultId, "request.refused", { request: r.id, member: m.id });
+      }
+      return false;
+    };
+    const published = async (transactionHash) => {
+      this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, note: ran.note, next: null } }));
+      const starknetBlock = transactionHash ? (await this.gate.blockOf?.(transactionHash).catch(() => null)) ?? null : null;
+      for (const [k, r] of reqs.entries()) set(r.id, { status: "published", starknetTransaction: transactionHash, starknetBlock, requestKey: keys[k], chargedUsd: ran.steps[k].chargedUsd, ...(k ? { after: keys[k - 1] } : {}) });
+      this.relayer.poll?.({ background: true })?.catch?.(() => {});
+      return true;
+    };
     try {
       if (m.status !== "active") throw new Error(`member ${m.status}`);
-      const leaf = m.leaf;
+      const leaf = await this.settledLeaf(m);
       const doc = this.vault(m.vaultId);
       const role = this.store.get("roles", m.roleId);
       // Checked again on the latest note (an earlier request may have used the budget).
-      const steps = this.checkChain(doc, role, leaf, reqs.map((r) => txFromJson(r.transaction)));
-      const bad = steps.findIndex((s) => !s.allowed);
-      if (bad >= 0) {
-        for (const [k, r] of reqs.entries()) {
-          const reason = k === bad || bad >= steps.length ? whyNot(steps[bad].checks) ?? "refused" : "another step of the same batch is refused";
-          set(r.id, { status: "refused", reason, ...(steps[k] ? { checks: steps[k].checks } : {}) });
-          this.events.emit(m.vaultId, "request.refused", { request: r.id, member: m.id });
-        }
-        return false;
-      }
-      const first = steps[0].tx;
+      const now = this.checkChain(doc, role, leaf, txs, { prices: await this.pricesOf(leaf.policy) });
+      if (now.some((s) => !s.allowed)) return refuse(now);
+      const first = txs[0];
       const onChain = await this.chainNonce(reqs[0].from, first.chainId).catch(() => null);
       if (onChain !== null && Number(first.nonce) < onChain) throw new Error(`nonce ${first.nonce} was used meanwhile: send the request again`);
       for (const r of reqs) set(r.id, { status: "proving" });
       const tree = g.permissionTree(leaf.permissions);
-      const vaultId = sh.vaultId(doc.state.idSeed);
-      const [chainId, roles] = await Promise.all([this.gate.chainId(), this.gate.roleTree()]);
-      const salts = steps.map(() => g.randomSalt());
+      const chainId = await this.gate.chainId();
+      const salts = txs.map(() => g.randomSalt());
       // Watched before it is published: the relayer must not pass its block before knowing it.
-      for (const { tx } of steps) keys.push(this.relayer.expect({ path: v.walletPath({ vault: vaultId, walletSecret: leaf.walletSecret, domain: 0n, chain: tx.chainId }), domain: 0n, foreign: { evmTx: tx }, after: keys.at(-1) }).key);
-      const notesAt = (now) => {
+      for (const tx of txs) keys.push(this.relayer.expect({ path: v.walletPath({ vault: doc.state.id, walletSecret: leaf.walletSecret, domain: 0n, chain: tx.chainId }), domain: 0n, foreign: { evmTx: tx }, after: keys.at(-1) }).key);
+      // Built for the block the proof runs on: its time (the budget's window), its prices, and the
+      // role tree as it is then (another vault's change in between makes older ones useless).
+      const build = async ({ now: at, block }) => {
+        const [roles, prices] = await Promise.all([this.gate.roleTree(), this.pricesOf(leaf.policy, block)]);
+        const steps = this.checkChain(doc, role, leaf, txs, { prices, now: at });
+        if (steps.some((s) => !s.allowed)) throw Object.assign(new Error("refused"), { steps });
         const notes = [leaf.note];
-        for (const [k, s] of steps.entries()) notes.push(g.nextBudgetNote({ note: notes[k], period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: s.charged, now, newSalt: salts[k] }));
-        return notes;
+        for (const [k, s] of steps.entries()) notes.push(g.nextBudgetNote({ note: notes[k], period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: s.charged, now: at, newSalt: salts[k] }));
+        ran = { steps, note: notes.at(-1) };
+        // Kept before it is published: if the answer is lost, the chain says which note is the last.
+        this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, next: ran.note } }));
+        return steps.map((s, k) => g.roleRequest({ chainId, gate: this.gate.address, role: { vault: doc.state.id, publicKey: leaf.publicKey, policy: leaf.policy, walletSecret: leaf.walletSecret, roleSecret: leaf.roleSecret, epoch: leaf.epoch }, index: leaf.index, tree: roles, tx: s.tx, note: notes[k], newSalt: salts[k], permission: tree.witness(s.permission.index), signature: reqs[k].signature }));
       };
-      const build = (now) => {
-        const notes = notesAt(now);
-        return steps.map((s, k) => g.roleRequest({ chainId, gate: this.gate.address, role: { vault: vaultId, publicKey: leaf.publicKey, policy: leaf.policy, walletSecret: leaf.walletSecret, roleSecret: leaf.roleSecret, epoch: leaf.epoch }, index: leaf.index, tree: roles, tx: s.tx, note: notes[k], newSalt: salts[k], permission: tree.witness(s.permission.index), signature: reqs[k].signature }));
-      };
-      const out = await this.gate.submitMany(build);
-      const note = notesAt(out.provedAt).at(-1);
-      this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, note } }));
-      const starknetBlock = (await this.gate.blockOf?.(out.transactionHash).catch(() => null)) ?? null;
-      for (const [k, r] of reqs.entries()) set(r.id, { status: "published", starknetTransaction: out.transactionHash, starknetBlock, requestKey: keys[k], chargedUsd: steps[k].chargedUsd, ...(k ? { after: keys[k - 1] } : {}) });
-      this.relayer.poll?.({ background: true })?.catch?.(() => {});
-      return true;
+      const { transactionHash } = await this.gate.submitMany(build);
+      return await published(transactionHash);
     } catch (e) {
+      if (e.steps) {
+        for (const key of keys) this.relayer.pending?.delete(key);
+        return refuse(e.steps);
+      }
+      // It may have gone through all the same (a node that stopped answering).
+      if (ran && !e.fromProver && (await this.noteOnChain(m.leaf, ran.note))) return published(null);
       for (const key of keys) this.relayer.pending?.delete(key);
       if (ids.length > 1 && e.fromProver && !/unreachable/.test(e.message)) {
         this.groupMax = ids.length - 1;
@@ -975,6 +1101,22 @@ export class VaultApi {
     }
   }
 
+  /** Whether the gate knows a member's budget note. */
+  async noteOnChain(leaf, note) {
+    if (!this.gate.isBudgetNote || !note) return false;
+    return this.gate.isBudgetNote(g.roleNoteCommitment({ gate: this.gate.address, roleSecret: leaf.roleSecret, epoch: leaf.epoch, note })).catch(() => false);
+  }
+
+  /** The member's leaf with its last budget note: one published just before a crash is found on
+   *  chain (the note before it cannot be used again, the member would be stuck). */
+  async settledLeaf(m) {
+    const { next, ...leaf } = m.leaf;
+    if (!next || BigInt(next.salt) === BigInt(leaf.note.salt)) return leaf;
+    const note = (await this.noteOnChain(leaf, next)) ? next : leaf.note;
+    this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, note, next: null } }));
+    return { ...leaf, note };
+  }
+
   async runHalves(ids) {
     const half = Math.ceil(ids.length / 2);
     if (await this.runGroup(ids.slice(0, half))) return this.runGroup(ids.slice(half));
@@ -983,15 +1125,15 @@ export class VaultApi {
   }
 
   /** `check` of transactions one after another: each counts on the budget the previous ones leave. */
-  checkChain(doc, role, leaf, txs) {
-    const now = BigInt(Math.floor(this.now() / 1000));
+  checkChain(doc, role, leaf, txs, { prices, now } = {}) {
+    const at = BigInt(now ?? Math.floor(this.now() / 1000));
     let note = leaf.note;
     const out = [];
     for (const tx of txs) {
-      const r = this.check(doc, role, { tx, leaf: { ...leaf, note } });
+      const r = this.check(doc, role, { tx, leaf: { ...leaf, note }, prices, now: at });
       out.push({ ...r, tx });
       if (!r.allowed) break;
-      note = g.nextBudgetNote({ note, period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: r.charged, now, newSalt: 0n });
+      note = g.nextBudgetNote({ note, period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: r.charged, now: at, newSalt: 0n });
     }
     return out;
   }
@@ -1011,7 +1153,8 @@ export class VaultApi {
     const first = await this.intents.build(doc.id, intents[0], { from, minNonce: this.nextNonce(from, Number(intents[0].chain)) });
     const built = [first, ...(await Promise.all(intents.slice(1).map((x, k) => this.intents.build(doc.id, x, { from, minNonce: Number(first.tx.nonce) + k + 1 }))))];
     built.forEach((b, k) => { b.tx.nonce = Number(first.tx.nonce) + k; });
-    const steps = this.checkChain(doc, role, m.leaf, built.map((b) => b.tx));
+    this.gate.refreshPrices?.(m.leaf.policy.prices)?.catch?.((e) => this.log(`prices: ${e.message}`));
+    const steps = this.checkChain(doc, role, m.leaf, built.map((b) => b.tx), { prices: await this.pricesOf(m.leaf.policy) });
     const chainId = await this.gate.chainId();
     const allowed = steps.length === built.length && steps.every((s) => s.allowed);
     const id = newId("bat");
@@ -1186,7 +1329,7 @@ export class VaultApi {
       const doc = this.store.get("vaults", r.vaultId);
       if (!m?.leaf || !doc) continue;
       const tx = txFromJson(r.transaction);
-      const path = v.walletPath({ vault: sh.vaultId(doc.state.idSeed), walletSecret: m.leaf.walletSecret, domain: 0n, chain: tx.chainId });
+      const path = v.walletPath({ vault: doc.state.id, walletSecret: m.leaf.walletSecret, domain: 0n, chain: tx.chainId });
       this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx }, after: r.after });
       // The relayer looks again from the request's block.
       const block = r.starknetBlock ?? (await this.gate.blockOf?.(r.starknetTransaction).catch(() => null));
@@ -1197,10 +1340,10 @@ export class VaultApi {
   /** Signed and broadcast results (proposals and requests), due changes, webhooks. */
   async tick() {
     for (const p of this.shielded.proposals.values()) {
-      if (p.action.SignForeign && p.result && !p.resultSeen) {
+      if (sh.signatureOf(p.action) && p.result && !p.resultSeen) {
         p.resultSeen = true;
         this.shielded.persist();
-        const vaultId = hex(sh.vaultId(p.state.idSeed));
+        const vaultId = hex(p.state.id);
         const hash = typeof p.result.broadcast === "string" ? p.result.broadcast : null;
         this.events.emit(vaultId, hash ? "transaction.broadcast" : "transaction.signed", { proposal: p.id, transactionHash: hash, error: p.result.broadcast?.error ?? null });
       }
@@ -1239,8 +1382,16 @@ const whyNot = (checks) => {
   return c ? WHY[c.label] ?? (c.label.startsWith("Parameters allowed by ") ? `a value is outside the rule "${c.label.slice(22)}"` : c.label) : undefined;
 };
 const short = (a) => (a ? `${String(a).slice(0, 6)}…${String(a).slice(-4)}` : "?");
-const clean = (spec) => JSON.parse(JSON.stringify(spec ?? {}));
-const rolesStatus = (draft, live) => (!live ? "draft" : JSON.stringify(draft) === JSON.stringify(live) ? "active" : "changed");
+const capped = (x) => (BigInt(x) >= NO_CAP ? null : formatUnits(BigInt(x), 18));
+/** A spec as people write it: what the service adds to it (`priced`) is never taken from outside. */
+const clean = (spec) => {
+  const { tokens: _t, limits, ...rest } = JSON.parse(JSON.stringify(spec ?? {}));
+  if (!limits) return rest;
+  const { reference: _r, ...written } = limits;
+  return { ...rest, limits: written };
+};
+const sameSpec = (a, b) => JSON.stringify(clean(a)) === JSON.stringify(clean(b));
+const rolesStatus = (draft, live) => (!live ? "draft" : sameSpec(draft, live) ? "active" : "changed");
 const txJson = (tx) => ({ chainId: Number(tx.chainId), nonce: Number(tx.nonce), to: tx.to, value: String(tx.value), data: tx.data, gas: String(tx.gas), maxFeePerGas: String(tx.maxFeePerGas), maxPriorityFeePerGas: String(tx.maxPriorityFeePerGas) });
 const txFromJson = (t) => ({ chainId: t.chainId, nonce: t.nonce, to: t.to, value: BigInt(t.value), data: t.data, gas: BigInt(t.gas), maxFeePerGas: BigInt(t.maxFeePerGas), maxPriorityFeePerGas: BigInt(t.maxPriorityFeePerGas) });
 
@@ -1262,7 +1413,8 @@ export function diffSpecs(live, draft) {
   for (const [k, p] of b) if (!a.has(k)) out.push({ change: "added", what: "permission", detail: label(p) });
   for (const [k, p] of a) if (!b.has(k)) out.push({ change: "removed", what: "permission", detail: label(p) });
   for (const [k, p] of b) if (a.has(k) && JSON.stringify(a.get(k)) !== JSON.stringify(p)) out.push({ change: "modified", what: "permission", detail: label(p), before: a.get(k), after: p });
-  if (JSON.stringify(live.limits ?? {}) !== JSON.stringify(draft.limits ?? {})) out.push({ change: "modified", what: "limits", before: live.limits ?? {}, after: draft.limits ?? {} });
+  const limits = (s) => clean(s).limits ?? {};
+  if (JSON.stringify(limits(live)) !== JSON.stringify(limits(draft))) out.push({ change: "modified", what: "limits", before: limits(live), after: limits(draft) });
   if (live.name !== draft.name) out.push({ change: "modified", what: "name", before: live.name, after: draft.name });
   return out;
 }

@@ -7,8 +7,10 @@
 //   { personal: { chainId, message (hex) } }
 //   { solana: { cluster, message (hex serialized message) } }
 //   { delegation: { chainId, address, nonce } }   (EIP-7702 authorization: a trading session)
-//   { bitcoin: { network, version, inputs: [{ txid (hex, serialized order), vout, amount, sequence }],
+//   { bitcoin: { network, version, inputs: [{ previous (hex), vout, sequence }],
 //                outputs: [{ amount, script (hex) }], locktime, pubkeyHash (hex, 20 bytes) } }
+//     `previous`: the whole transaction that created the output spent, without its witnesses
+//     (`withoutWitness`): the proof reads the amount there, nobody claims it.
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import { ripemd160 } from "@noble/hashes/legacy.js";
 import { bech32 } from "@scure/base";
@@ -34,7 +36,7 @@ export function encodePayload(p) {
     const b = p.bitcoin;
     return [
       4n, chainFelt(b.network), BigInt(b.version ?? 2),
-      ...span(b.inputs, (i) => [...u256(BigInt(hex(i.txid))), BigInt(i.vout), BigInt(i.amount), BigInt(i.sequence ?? 0xfffffffd)]),
+      ...span(b.inputs, (i) => [...byteArray(i.previous), BigInt(i.vout), BigInt(i.sequence ?? 0xfffffffd)]),
       ...span(b.outputs, (o) => [BigInt(o.amount), ...byteArray(o.script)]),
       BigInt(b.locktime ?? 0),
     ];
@@ -60,8 +62,57 @@ const varint = (n) => (n < 0xfd ? Uint8Array.of(n) : concatBytes(Uint8Array.of(0
 const bytes = (h) => (h instanceof Uint8Array ? h : hexToBytes(h));
 const cat = (parts) => concatBytes(...parts);
 
+/** Reads a serialized Bitcoin transaction: `{ version, inputs: [{ txid, vout, sequence }], outputs:
+ *  [{ amount, script }], locktime, stripped }`; `stripped`: the bytes without witnesses, the ones
+ *  its id is the hash of. Every byte is read, or it throws. */
+export function parseBitcoinTx(raw) {
+  const b = bytes(raw);
+  let at = 0;
+  const take = (n) => {
+    if (at + n > b.length) throw new Error("bitcoin transaction: too short");
+    const out = b.subarray(at, at + n);
+    at += n;
+    return out;
+  };
+  const num = (n) => [...take(n)].reduceRight((v, x) => v * 256n + BigInt(x), 0n);
+  const size = () => {
+    const first = Number(num(1));
+    return first < 0xfd ? first : Number(num(first === 0xfd ? 2 : first === 0xfe ? 4 : 8));
+  };
+  const version = Number(num(4));
+  const witness = b[4] === 0 && b[5] === 1;
+  if (witness) take(2);
+  const start = at;
+  const inputs = Array.from({ length: size() }, () => {
+    const txid = bytesToHex(take(32));
+    const vout = Number(num(4));
+    take(size());
+    return { txid, vout, sequence: Number(num(4)) };
+  });
+  const outputs = Array.from({ length: size() }, () => ({ amount: num(8), script: bytesToHex(take(size())) }));
+  const end = at;
+  if (witness) for (let i = 0; i < inputs.length; i++) for (let n = size(); n > 0; n--) take(size());
+  const lock = take(4);
+  if (at !== b.length || !inputs.length) throw new Error("bitcoin transaction: malformed");
+  return { version, inputs, outputs, locktime: Number(lock.reduceRight((v, x) => v * 256 + x, 0)), stripped: bytesToHex(cat([b.subarray(0, 4), b.subarray(start, end), lock])) };
+}
+
+/** A raw transaction as nodes and explorers give it -> the form a payload's input carries. */
+export const withoutWitness = (raw) => parseBitcoinTx(raw).stripped;
+
+/** Each input with the id and amount its previous transaction gives (as the proof reads them). */
+export const spentOutputs = (inputs) =>
+  inputs.map((i) => {
+    if (i.previous === undefined) return i; // already read
+    const { outputs, stripped } = parseBitcoinTx(i.previous);
+    if (stripped !== bytesToHex(bytes(i.previous))) throw new Error("bitcoin input: the previous transaction without its witnesses");
+    if (!outputs[i.vout]) throw new Error(`bitcoin input: no output ${i.vout}`);
+    return { ...i, txid: bytesToHex(sha256d(bytes(i.previous))), amount: outputs[i.vout].amount };
+  });
+
 /** BIP143 signature hashes (SIGHASH_ALL) of every input, all spending P2WPKH `pubkeyHash`. */
-export function bip143Sighashes({ version = 2, inputs, outputs, locktime = 0 }, pubkeyHash) {
+export function bip143Sighashes({ version = 2, inputs: given, outputs, locktime = 0 }, pubkeyHash) {
+  const inputs = spentOutputs(given);
   const prevouts = sha256d(cat(inputs.flatMap((i) => [bytes(i.txid), le(i.vout, 4)])));
   const sequences = sha256d(cat(inputs.map((i) => le(i.sequence ?? 0xfffffffd, 4))));
   const outs = sha256d(cat(outputs.flatMap((o) => [le(o.amount, 8), varint(bytes(o.script).length), bytes(o.script)])));
@@ -172,7 +223,8 @@ export function derSignature({ r, s }) {
 
 /** The signed segwit transaction (hex): every input spends `publicKey`'s P2WPKH, `signatures[i]`
  *  `{ r, s }` signs input i's BIP143 hash. */
-export function assembleBitcoinTx({ version = 2, inputs, outputs, locktime = 0 }, signatures, publicKey) {
+export function assembleBitcoinTx({ version = 2, inputs: given, outputs, locktime = 0 }, signatures, publicKey) {
+  const inputs = spentOutputs(given);
   const pub = compressPubkey(publicKey);
   const parts = [le(version, 4), Uint8Array.of(0, 1), varint(inputs.length)];
   for (const i of inputs) parts.push(bytes(i.txid), le(i.vout, 4), Uint8Array.of(0), le(i.sequence ?? 0xfffffffd, 4));
@@ -187,7 +239,8 @@ export function assembleBitcoinTx({ version = 2, inputs, outputs, locktime = 0 }
 }
 
 /** Transaction id (hex, as explorers show it) of an unsigned or signed segwit transaction. */
-export function bitcoinTxid({ version = 2, inputs, outputs, locktime = 0 }) {
+export function bitcoinTxid({ version = 2, inputs: given, outputs, locktime = 0 }) {
+  const inputs = spentOutputs(given);
   const parts = [le(version, 4), varint(inputs.length)];
   for (const i of inputs) parts.push(bytes(i.txid), le(i.vout, 4), Uint8Array.of(0), le(i.sequence ?? 0xfffffffd, 4));
   parts.push(varint(outputs.length));

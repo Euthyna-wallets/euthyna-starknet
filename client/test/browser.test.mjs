@@ -25,13 +25,13 @@ test("runs without Buffer: role request, sealed state, Bitcoin and Solana target
     }
     const sdk = await import(${JSON.stringify(new URL("../browser.mjs", import.meta.url).href)});
     const { gate, shielded, stateBox, payloads, vault } = sdk;
-    const role = gate.newRole({ gate: 1n, vault: 2n, roleKey: "0x1234", policy: { expiresAt: 2e9, chainIds: [8453], maxValue: 0, maxGasCost: 10n ** 16n, allowedTargets: [], erc20Limits: [], erc20Recipients: [], salt: 1n }, walletSecret: 5n, roleSecret: 7n });
+    const role = gate.newRole({ gate: 1n, vault: 2n, roleKey: "0x1234", policy: { expiresAt: 2e9, chains: [{ id: 8453, native: 0 }], prices: [{ pair: "ETH/USD", reference: 3000n * 10n ** 18n }], maxValue: 0, maxGasCost: 10n ** 16n, allowedTargets: [], erc20Limits: [], erc20Recipients: [], salt: 1n }, walletSecret: 5n, roleSecret: 7n });
     const tree = new gate.RoleTree(); tree.set(0, role.leaf);
     const tx = { chainId: 8453, nonce: 0, to: "0x2222222222222222222222222222222222222222", value: 0n, data: "0x", gas: 21000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n };
     const q = gate.roleRequest({ chainId: 1n, gate: 1n, role, index: 0, tree, tx, note: { windowStart: 0n, spent: 0n, salt: 1n }, newSalt: 2n });
     gate.authorizeBatchExecuteCalldata(1n, [q]);
     const key = await stateBox.randomBoxKey();
-    const st = { idSeed: 1n, config: { owners: [vault.owner(0, 1n)], threshold: 1, guardians: [], guardianThreshold: 0, adminDelay: 0, recoveryDelay: 0 }, nonce: 0n, pendingKind: 0n, pendingHash: 0n, pendingAfter: 0n, salt: 3n };
+    const st = shielded.firstState({ seed: 1n, config: { owners: [vault.owner(0, 1n)], threshold: 1, guardians: [], guardianThreshold: 0, adminDelay: 0, recoveryDelay: 0 } });
     const blob = await stateBox.sealState({ state: st, recipients: [key.publicKey] });
     const opened = await stateBox.openState({ blob, boxKey: key });
     if (shielded.stateCommitment(opened.state) !== shielded.stateCommitment(st)) throw new Error("state");

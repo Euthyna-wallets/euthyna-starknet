@@ -193,6 +193,39 @@ pub fn eth_personal_sign_hash(message: u256) -> u256 {
     crate::eth_tx::keccak_be(@data)
 }
 
+/// `[r_low, r_high, s_low, s_high, y_parity]` over `hash`, by the Ethereum address `id`.
+pub fn is_eth_signature(id: felt252, hash: u256, signature: Span<felt252>) -> bool {
+    if signature.len() != 5 {
+        return false;
+    }
+    let (Some(r_low), Some(r_high), Some(s_low), Some(s_high)) = (
+        (*signature[0]).try_into(),
+        (*signature[1]).try_into(),
+        (*signature[2]).try_into(),
+        (*signature[3]).try_into(),
+    ) else {
+        return false;
+    };
+    let y_parity = *signature[4];
+    if y_parity != 0 && y_parity != 1 {
+        return false;
+    }
+    let eth_address: starknet::EthAddress = match id.try_into() {
+        Some(a) => a,
+        None => { return false; },
+    };
+    let sig = starknet::secp256_trait::signature_from_vrs(
+        if y_parity == 1 {
+            28
+        } else {
+            27
+        },
+        u256 { low: r_low, high: r_high },
+        u256 { low: s_low, high: s_high },
+    );
+    starknet::eth_signature::is_eth_signature_valid(hash, sig, eth_address).is_ok()
+}
+
 /// Signature of `signer` over `digest`:
 /// - Starknet: SNIP-6 `is_valid_signature` of the account;
 /// - Ethereum: `[r_low, r_high, s_low, s_high, y_parity]`, `personal_sign`;
@@ -211,38 +244,7 @@ pub fn is_valid_signer_signature(signer: Owner, digest: felt252, signature: Span
             .is_valid_signature(digest, sig) == starknet::VALIDATED;
     }
     if signer.kind == SIGNER_ETHEREUM {
-        if signature.len() != 5 {
-            return false;
-        }
-        let (Some(r_low), Some(r_high), Some(s_low), Some(s_high)) = (
-            (*signature[0]).try_into(),
-            (*signature[1]).try_into(),
-            (*signature[2]).try_into(),
-            (*signature[3]).try_into(),
-        ) else {
-            return false;
-        };
-        let y_parity = *signature[4];
-        if y_parity != 0 && y_parity != 1 {
-            return false;
-        }
-        let eth_address: starknet::EthAddress = match signer.id.try_into() {
-            Some(a) => a,
-            None => { return false; },
-        };
-        let sig = starknet::secp256_trait::signature_from_vrs(
-            if y_parity == 1 {
-                28
-            } else {
-                27
-            },
-            u256 { low: r_low, high: r_high },
-            u256 { low: s_low, high: s_high },
-        );
-        return starknet::eth_signature::is_eth_signature_valid(
-            eth_personal_sign_hash(digest.into()), sig, eth_address,
-        )
-            .is_ok();
+        return is_eth_signature(signer.id, eth_personal_sign_hash(digest.into()), signature);
     }
     if signer.kind == SIGNER_PASSKEY {
         let mut data = signature;

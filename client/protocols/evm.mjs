@@ -8,7 +8,8 @@ import { allowCall, budget, eq, maxLength, oneOf, priced, self, spend, wallets }
 import { bytes32 } from "./tokens.mjs";
 
 const addrs = (tokens) => tokens.map((t) => t.address);
-const charge = (t) => (t.priceMicroUsd === undefined ? budget(t.decimals) : priced({ priceMicroUsd: t.priceMicroUsd, decimals: t.decimals }));
+/** `t.price`: an index in the policy's prices; none: a stablecoin. */
+const charge = (t) => (t.price === undefined ? budget(t.decimals) : priced({ price: t.price, decimals: t.decimals }));
 
 // ------------------------------------------------------------------ ERC-20
 
@@ -48,7 +49,7 @@ export function uniswap({ chainId, tokensIn, tokensOut, wrap = false, unwrap = f
       fn: "exactOutputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountOut,uint256 amountInMaximum,uint160 sqrtPriceLimitX96) params)",
       where: { params: { ...spend("tokenIn", "amountInMaximum", tokensIn), tokenOut: oneOf(addrs(tokensOut)), recipient: self() } },
     }),
-    ...(wrap ? [allowCall({ chainId, target: weth, label: "Wrap ETH", fn: "deposit()", maxValue: (1n << 128n) - 1n, support: true })] : []),
+    ...(wrap ? [allowCall({ chainId, target: weth, label: "Wrap ETH", fn: "deposit()", maxValue: (1n << 128n) - 1n, keepsValue: true, support: true })] : []),
     ...(unwrap ? [allowCall({ chainId, target: weth, label: "Unwrap ETH", fn: "withdraw(uint256 wad)", support: true })] : []),
     ...erc20Approve({ chainId, tokens: tokensIn, spenders: [target] }),
   ];
@@ -91,7 +92,7 @@ export function morpho({ chainId, tokens, markets }) {
 
 // ------------------------------------------------------------------ ERC-4626 vaults (MetaMorpho, sUSDe, sUSDS, Spark...)
 
-/** `vaults: [{ address, asset: { address, decimals, priceMicroUsd? } }]`. */
+/** `vaults: [{ address, asset: { address, decimals, price? } }]`. */
 export function erc4626({ chainId, vaults }) {
   return vaults.flatMap((v) => [
     allowCall({ chainId, target: v.address, label: "deposit", fn: "deposit(uint256 assets,address receiver)", where: { assets: charge(v.asset), receiver: self() } }),
@@ -105,10 +106,10 @@ export function erc4626({ chainId, vaults }) {
 
 export const LIDO = { stETH: "0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84", wstETH: "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0", queue: "0x889edC2eDab5f40e902b864aD4d7AdE8E412F9B1" };
 
-/** Stake ETH (charged at `ethPriceMicroUsd`), wrap / unwrap, request withdrawals to the wallet. */
-export function lido({ maxEth, ethPriceMicroUsd }) {
+/** Stake ETH (charged to the budget as it leaves), wrap / unwrap, request withdrawals to the wallet. */
+export function lido({ maxEth }) {
   return [
-    allowCall({ chainId: 1, target: LIDO.stETH, label: "Lido stake", fn: "submit(address _referral)", maxValue: maxEth, chargeValue: ethPriceMicroUsd }),
+    allowCall({ chainId: 1, target: LIDO.stETH, label: "Lido stake", fn: "submit(address _referral)", maxValue: maxEth }),
     allowCall({ chainId: 1, target: LIDO.wstETH, label: "wrap stETH", fn: "wrap(uint256 _stETHAmount)" }),
     allowCall({ chainId: 1, target: LIDO.wstETH, label: "unwrap wstETH", fn: "unwrap(uint256 _wstETHAmount)" }),
     allowCall({ chainId: 1, target: LIDO.stETH, label: "approve stETH", fn: "approve(address spender,uint256 amount)", where: { spender: oneOf([LIDO.wstETH, LIDO.queue]) } }),
@@ -144,7 +145,7 @@ export function compound({ chainId, tokens }) {
 
 // ------------------------------------------------------------------ Curve (pools: output to the caller)
 
-/** `pools: [{ address, coins: [{ address, decimals, priceMicroUsd? }] }]` (index = position). */
+/** `pools: [{ address, coins: [{ address, decimals, price? }] }]` (index = position). */
 export function curve({ chainId, pools }) {
   return pools.flatMap((pool) => [
     allowCall({
