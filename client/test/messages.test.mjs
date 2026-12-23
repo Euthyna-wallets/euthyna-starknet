@@ -82,3 +82,20 @@ test("the owners approve a message; the account's wallet signs it; the device ch
     t.server.close();
   }
 });
+
+test("a dApp's transaction that only sends the chain's coin is named as a payment, with the dApp", async () => {
+  const t = await setup();
+  try {
+    const [a] = owners();
+    const A = await EuthynaClient.signIn({ baseUrl: t.baseUrl, account: a });
+    const box = await randomBoxKey();
+    const vault = await A.vaults.create({ name: "dApps", owners: [{ address: a.address, name: "Alex" }], threshold: 1, boxKey: Buffer.from(box.publicKey).toString("hex") });
+    const p = await A.proposals(vault.id).create({ type: "transaction", chain: 84532, transaction: { to: a.address, value: "100000000000", data: "0x" }, app: { name: "Example", url: "https://example.org" } });
+    assert.equal(p.title, "Send 0.0000001 ETH to Alex · Example");
+    assert.equal(p.kind, "payment");
+    assert.deepEqual(p.details.app, { name: "Example", url: "https://example.org" });
+  } finally {
+    t.server.close();
+  }
+});
+
