@@ -194,6 +194,32 @@ POST /v1/member/requests/:id/signature { r, s }      (the member's Stark signatu
   picks one. The MCP server serves them all: without `role`, a request goes under the role whose
   rules allow it.
 
+## Roles on Solana
+
+A role can act on Solana (`"chain": "solana"` or `"solana-devnet"`), with its own wallet there (an
+MPC ed25519 key of the role's path; the role's `solanaWallets`). What it may do:
+
+```json
+{ "type": "transfer", "chain": "solana-devnet", "tokens": ["SOL", "USDC"], "recipients": ["<base58 wallet>"] }
+{ "protocol": "jupiter", "chain": "solana", "params": { "tokensIn": ["USDC", "SOL"], "tokensOut": ["USDC", "SOL"] } }
+```
+
+- The proof reads each instruction: its program, its data, its accounts by position. SOL goes by
+  system transfers to the listed wallets; tokens by `TransferChecked` from the role's own token
+  account to theirs (created by the role when missing). A Jupiter route's output lands in the role's
+  own token accounts, its user is the role's wallet, and no platform fee account takes a share; SOL
+  is wrapped and unwrapped in the role's own account.
+- Every transaction advances the wallet's durable nonce first (a proof takes longer than a blockhash
+  lives). The first request of a wallet is the nonce's setup (`setup: true`): sign it, then ask
+  again; the client and the MCP server do it by themselves.
+- What leaves counts in the budget, the fees too (each signature and the priority fee, at most).
+- Requests: the same intents, `{ "type": "transfer", "chain": "solana-devnet", "asset": "SOL",
+  "amount": "0.01", "to": "<base58>" }` or `{ "type": "swap", "chain": "solana", "sell": "USDC",
+  "buy": "SOL", "amount": "5", "slippagePercent": 0.5 }` (Jupiter, mainnet). The agent's client reads
+  the message the service built before signing it (`solanaRequestHash`).
+- Not yet: Solana requests outside the rules are refused (no owners' approval), Token-2022 tokens,
+  other Solana protocols.
+
 ## Outside the rules: the owners decide
 
 A member's request that its role does not allow is not lost: by default (`"outsideRules":

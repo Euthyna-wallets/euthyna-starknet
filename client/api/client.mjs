@@ -13,10 +13,13 @@
 //   const r = await agent.member.send({ type: "transfer", chain: 8453, asset: "USDC", amount: "50", to: "pay_…" });
 //   await agent.member.wait(r.id);                                // executed | refused | failed
 import { ec, hash } from "starknet";
-import { decodeFunctionData, encodeFunctionData, erc20Abi, parseAbiItem, parseUnits } from "viem";
+import { decodeFunctionData, encodeFunctionData, erc20Abi, keccak256, parseAbiItem, parseUnits } from "viem";
 import { roleRequestHash } from "../gate.mjs";
 import { payloadTargets } from "../role_payloads.mjs";
 import { checkApproval } from "../verify.mjs";
+import { decodeMessage } from "./solana.mjs";
+import { MINTS, PROGRAMS, SOLANA_TOKENS, ataAddress, nonceAddress } from "../protocols/solana.mjs";
+import { hexToBytes } from "../bytes.mjs";
 
 export class EuthynaError extends Error {
   constructor(status, body) {
@@ -78,6 +81,60 @@ export function requestHash(intent, r, about) {
   const digest = roleRequestHash({ chainId: about.chainId, gate: about.gate, leaf: about.leaf, payloadHash: payloadTargets({ evm: tx }).digest });
   if (BigInt(r.signingHash) !== digest) wrong("hash");
   return `0x${digest.toString(16)}`;
+}
+
+/** The same, for a Solana request: the message the service built is read here, its instructions
+ *  compared with the intent (the role's wallet pays and signs alone, its durable nonce comes first,
+ *  the amount, the recipient's or its own token account), and the hash computed over it.
+ *  `about.solanaWallets`: the role's wallets, { cluster: base58 }. */
+export function solanaRequestHash(intent, r, about) {
+  const wrong = (what) => { throw new Error(`the service built another transaction than asked (${what}): not signed`); };
+  const cluster = r.solana.cluster;
+  const me = about.solanaWallets?.[cluster];
+  if (!me) wrong("this role has no wallet there");
+  const m = decodeMessage(hexToBytes(r.solana.message));
+  if (m.keys[0] !== me || m.signatures !== 1) wrong("who pays and signs");
+  const list = m.instructions.filter((i) => i.program !== PROGRAMS.computeBudget);
+  const system = (i, kind) => i?.program === PROGRAMS.system && i.data[0] === kind && i.data[1] === 0 && i.data[2] === 0 && i.data[3] === 0;
+  const le = (d, at) => { let v = 0n; for (let j = 7; j >= 0; j--) v = v * 256n + BigInt(d[at + j]); return v; };
+  const units = (text, decimals) => parseUnits(String(text), decimals);
+  const mintOf = (asset) => SOLANA_TOKENS[cluster]?.[asset]?.address ?? asset;
+  if (r.solana.setup) {
+    const [create, init] = list;
+    if (list.length !== 2 || !system(create, 3) || !system(init, 6) || create.accounts[0] !== me || create.accounts[1] !== nonceAddress(me) || init.accounts[0] !== nonceAddress(me)) wrong("the durable nonce");
+  } else {
+    const [advance, ...rest] = list;
+    if (!system(advance, 4) || advance.accounts[0] !== nonceAddress(me) || advance.accounts[2] !== me) wrong("the durable nonce");
+    if (intent.type === "transfer") {
+      const asset = intent.asset ?? "SOL";
+      const last = rest.at(-1);
+      const before = rest.slice(0, -1);
+      if (asset === "SOL") {
+        if (before.length || !system(last, 2) || last.accounts[0] !== me || last.accounts[1] !== intent.to || le(last.data, 4) !== units(intent.amount, 9)) wrong("the transfer");
+      } else {
+        const t = SOLANA_TOKENS[cluster]?.[asset];
+        const mint = mintOf(asset);
+        if (last?.program !== PROGRAMS.token || last.data[0] !== 12 || last.accounts[0] !== ataAddress(me, mint) || last.accounts[1] !== mint || last.accounts[2] !== ataAddress(intent.to, mint) || last.accounts[3] !== me) wrong("the transfer");
+        if (t && le(last.data, 1) !== units(intent.amount, t.decimals)) wrong("the amount");
+        if (before.some((i) => i.program !== PROGRAMS.ata || i.accounts[0] !== me || i.accounts[2] !== intent.to)) wrong("an extra instruction");
+      }
+    } else if (intent.type === "swap") {
+      const route = rest.find((i) => i.program === PROGRAMS.jupiter);
+      if (!route) wrong("the swap");
+      const shared = route.accounts.length > 12;
+      const [authority, source, dest] = shared ? [route.accounts[2], route.accounts[3], route.accounts[6]] : [route.accounts[1], route.accounts[2], route.accounts[3]];
+      const sell = mintOf(intent.sell);
+      const buy = mintOf(intent.buy);
+      if (authority !== me || source !== ataAddress(me, sell) || dest !== ataAddress(me, buy)) wrong("the swap's accounts");
+      const t = SOLANA_TOKENS[cluster]?.[intent.sell];
+      if (t && le(route.data, route.data.length - 19) !== units(intent.amount, t.decimals)) wrong("the amount sold");
+      if (route.data[route.data.length - 1] !== 0) wrong("a platform fee");
+      if (sell !== MINTS.SOL && buy !== MINTS.SOL && rest.some((i) => i.program === PROGRAMS.system)) wrong("SOL moved");
+    } else wrong(intent.type);
+  }
+  const hash = roleRequestHash({ chainId: about.chainId, gate: about.gate, leaf: about.leaf, payloadHash: BigInt(keccak256(r.solana.message)) });
+  if (BigInt(r.signingHash) !== hash) wrong("hash");
+  return `0x${hash.toString(16)}`;
 }
 
 export class EuthynaClient {
@@ -293,11 +350,15 @@ export class EuthynaClient {
 }
 
 function memberApi(c) {
-  /** What the member's requests are bound to (its role's leaf; it changes when the owners change the role). */
-  const about = async () => (await c.get("/v1/member")).signing;
+  /** What the member's requests are bound to (its role's leaf; it changes when the owners change the
+   *  role), and its role's Solana wallets. */
+  const about = async () => {
+    const me = await c.get("/v1/member");
+    return { ...me.signing, solanaWallets: me.member?.solanaWallets ?? {} };
+  };
   const signed = async (intents, reqs) => {
     const it = await about();
-    return reqs.map((r, i) => signStark(c.memberKey, requestHash(intents[i], r, it)));
+    return reqs.map((r, i) => signStark(c.memberKey, r.solana ? solanaRequestHash(intents[i], r, it) : requestHash(intents[i], r, it)));
   };
   const api = {
     me: () => c.get("/v1/member"),
@@ -309,7 +370,22 @@ function memberApi(c) {
     /** Asks and signs (needs `memberKey`): checked, proved, signed by NEAR, broadcast. */
     send: async (intent, { note, idempotencyKey } = {}) => {
       if (!c.memberKey) throw new Error("memberKey required to sign requests");
-      const r = await c.post("/v1/member/requests", { intent, note }, { idempotencyKey });
+      let r = await c.post("/v1/member/requests", { intent, note }, { idempotencyKey });
+      // Solana, once per wallet: its durable nonce is created first, then the request asked again.
+      if (r.setup && r.status === "awaiting_signature") {
+        const s = await c.post(`/v1/member/requests/${r.id}/signature`, (await signed([intent], [r]))[0]);
+        const done = await api.wait(s.id, { everyMs: 2000 });
+        if (done.status !== "executed") return { ...done, reason: `this wallet's durable nonce: ${done.reason ?? done.status}` };
+        for (let i = 0; ; i++) {
+          try {
+            r = await c.post("/v1/member/requests", { intent, note });
+            break;
+          } catch (e) {
+            if (e.status !== 409 || i > 30) throw e;
+            await sleep(2000);
+          }
+        }
+      }
       if (r.status !== "awaiting_signature") return r;
       return c.post(`/v1/member/requests/${r.id}/signature`, (await signed([intent], [r]))[0]);
     },

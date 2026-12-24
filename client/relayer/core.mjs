@@ -65,8 +65,9 @@ export class Relayer {
    */
   /** `broadcastDelayMs()`: wait before each broadcast (phase 3: a random delay, so the time a
    *  transaction appears does not point at the Starknet publication that authorized it). */
-  constructor({ starknet, near, evm, bitcoin, hub, buildPayload = buildSignPayload, log = () => {}, broadcastDelayMs = () => 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), requireUniform = false }) {
-    Object.assign(this, { starknet, near, evm, bitcoin, hub: BigInt(hub), buildPayload, log, broadcastDelayMs, sleep, requireUniform });
+  /** `solana`: { send(cluster, signatures, messageHex) -> signature } (api/solana.mjs). */
+  constructor({ starknet, near, evm, bitcoin, solana = null, hub, buildPayload = buildSignPayload, log = () => {}, broadcastDelayMs = () => 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), requireUniform = false }) {
+    Object.assign(this, { starknet, near, evm, bitcoin, solana, hub: BigInt(hub), buildPayload, log, broadcastDelayMs, sleep, requireUniform });
     this.pending = new Map(); // requestKey -> { foreign, resolve }
     this.done = new Map(); // requestKey -> result
     this.cursor = null;
@@ -295,6 +296,13 @@ export class Relayer {
       result = { chain: `eip155:${tx.chainId}`, wallet, signedTransaction: raw, broadcast };
     } else {
       result = { chain: "solana", wallet, signature: Buffer.from(sig.signature).toString("hex") };
+      // A role's Solana transaction (its wallet the only signer): sent here, like an EVM one.
+      if (request.foreign?.cluster && this.solana) {
+        const delay = this.broadcastDelayMs();
+        if (delay > 0) await this.sleep(delay);
+        const broadcast = await this.solana.send(request.foreign.cluster, [result.signature], `0x${message}`).catch((e) => ({ error: String(e.message).slice(0, 200) }));
+        Object.assign(result, { chain: request.foreign.cluster, broadcast });
+      }
     }
     this.done.set(key, result);
     this.pending.delete(key);

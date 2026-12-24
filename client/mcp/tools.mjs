@@ -24,8 +24,8 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
 
   const intent = {
     type: z.enum(["transfer", "call", "transaction"]).describe("transfer: send a token; call: a contract function; transaction: raw to/data/value"),
-    chain: z.number().int().describe("EVM chain id, e.g. 8453 (Base)"),
-    asset: z.string().optional().describe("transfer: ETH, a token symbol (USDC) or its address"),
+    chain: z.union([z.number().int(), z.enum(["solana", "solana-devnet"])]).describe("EVM chain id, e.g. 8453 (Base), or a Solana cluster: solana, solana-devnet"),
+    asset: z.string().optional().describe("transfer: ETH or SOL, a token symbol (USDC) or its address (a mint on Solana)"),
     amount: z.string().optional().describe('transfer: decimal amount, e.g. "12.5"'),
     to: z.string().optional().describe("recipient or contract address, or a payee id (pay_…)"),
     function: z.string().optional().describe('call: signature with names, e.g. "deposit(address token,uint256 amount)"'),
@@ -79,7 +79,12 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
       const d = await r.client.member.check(intentArgs);
       return { allowed: d.status === "awaiting_signature", reason: d.reason };
     };
+    const isSol = (chain) => typeof chain === "string" && chain.startsWith("solana");
     const swapAllows = (swap) => async (r) => {
+      if (isSol(swap.chain)) {
+        const d = await r.client.member.check({ type: "swap", ...swap });
+        return { allowed: d.status === "awaiting_signature", reason: d.reason };
+      }
       const q = await r.client.member.quoteSwap(swap);
       const b = await r.client.post("/v1/member/batches", { intents: q.steps.map((s) => s.intent), dryRun: true });
       return { allowed: b.status !== "refused", reason: b.reason };
@@ -110,9 +115,9 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
     };
     server.tool(
       "euthyna_swap",
-      'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: finds the price (Uniswap v3), then does the approval, the swap, and wraps or unwraps ETH. It must fit one of my roles. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
+      'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: on EVM chains, Uniswap v3 (the approval, the swap, ETH wrapped or unwrapped); on Solana, Jupiter (one transaction). It must fit one of my roles. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
       {
-        chain: z.number().int().describe("EVM chain id, e.g. 8453 (Base)"),
+        chain: z.union([z.number().int(), z.enum(["solana", "solana-devnet"])]).describe("EVM chain id, e.g. 8453 (Base), or solana (Jupiter)"),
         sell: z.string().describe("token sold: ETH, USDC, or an address"),
         buy: z.string().describe("token bought"),
         amount: z.string().describe('how much is sold, decimal, e.g. "100"'),
@@ -124,6 +129,14 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
       },
       safe(async ({ quoteOnly, askOwners, note, role, ...swap }) => {
         const r = await choose(role, quoteOnly || askOwners ? null : swapAllows(defined(swap)));
+        if (isSol(swap.chain)) {
+          // Solana: Jupiter's route in one transaction, checked, signed here, proved and sent.
+          const intentSol = { type: "swap", ...defined(swap) };
+          if (quoteOnly) return r.client.member.check(intentSol);
+          const sent = await r.client.member.send(intentSol, { note });
+          if (["refused", "failed"].includes(sent.status)) return { role: nameOf(r), ...sent };
+          return r.client.member.wait(sent.id, { timeoutMs: 45_000 }).then((x) => ({ role: nameOf(r), ...x })).catch(async () => ({ role: nameOf(r), ...(await r.client.member.get(sent.id)), hint: "still running: call euthyna_request with this id" }));
+        }
         if (quoteOnly) return r.client.member.quoteSwap(defined(swap));
         const id = `swap_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
         const job = { state: null, error: null, role: nameOf(r) };
@@ -195,7 +208,7 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
       name: z.string().optional(),
       description: z.string().optional(),
       permissions: z.array(z.record(z.string(), z.any())).optional().describe(
-        'What the role may do. A protocol: { "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC","ETH"], "tokensOut": ["USDC","ETH"] } } (see euthyna_protocols for ids and params). Transfers: { "type": "transfer", "chain": 8453, "tokens": ["USDC"], "recipients": ["pay_…" or "0x…"] }. Any contract: { "type": "call", "chain": 8453, "to": "0x…", "function": "deposit(address token,uint256 amount)", "where": { "token": { "oneOf": ["USDC"] }, "amount": { "lte": "100", "token": "USDC" } } }.',
+        'What the role may do. A protocol: { "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC","ETH"], "tokensOut": ["USDC","ETH"] } } (see euthyna_protocols for ids and params); on Solana { "protocol": "jupiter", "chain": "solana", "params": { "tokensIn": ["USDC","SOL"], "tokensOut": ["USDC","SOL"] } }. Transfers: { "type": "transfer", "chain": 8453, "tokens": ["USDC"], "recipients": ["pay_…" or "0x…"] }, or on Solana { "type": "transfer", "chain": "solana-devnet", "tokens": ["SOL","USDC"], "recipients": ["<base58 wallet>"] }. Any contract: { "type": "call", "chain": 8453, "to": "0x…", "function": "deposit(address token,uint256 amount)", "where": { "token": { "oneOf": ["USDC"] }, "amount": { "lte": "100", "token": "USDC" } } }.',
       ),
       limits: z.record(z.string(), z.any()).optional().describe('{ "budget": { "amountUsd": "500", "periodDays": 1 }, "prices": { "WETH": "3000" }, "maxValuePerTx": "0.1", "maxNetworkFee": "0.01", "expiresAt": "2027-03-18T00:00:00Z" }. prices: USD per token that is not a stablecoin (ETH uses WETH\'s). maxValuePerTx: ETH sent per transaction, needed to sell ETH.'),
       outsideRules: z.enum(["ask_owners", "refuse"]).optional().describe("what happens outside the rules (default: the owners are asked)"),

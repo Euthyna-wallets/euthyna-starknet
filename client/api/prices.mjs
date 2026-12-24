@@ -8,17 +8,19 @@
 // hidden policy (`reference`), they see it, and the proof uses it unless a live price exists.
 import { RpcProvider, shortString } from "starknet";
 import { TOKENS } from "../protocols/tokens.mjs";
+import { SOLANA_TOKENS } from "../protocols/solana.mjs";
 
 const PRAGMA_MAINNET = "0x2a85bd616f912537c50a49a4076db02c00b29b2cdc8a197ce92ed1837fa875b";
 /** DefiLlama's names for chain ids. */
-const LLAMA = { 1: "ethereum", 10: "optimism", 56: "bsc", 100: "xdai", 130: "unichain", 137: "polygon", 146: "sonic", 324: "era", 480: "wc", 999: "hyperliquid", 8453: "base", 42161: "arbitrum", 43114: "avax", 57073: "ink", 59144: "linea", 80094: "berachain", 81457: "blast", 534352: "scroll" };
+const LLAMA = { solana: "solana", 1: "ethereum", 10: "optimism", 56: "bsc", 100: "xdai", 130: "unichain", 137: "polygon", 146: "sonic", 324: "era", 480: "wc", 999: "hyperliquid", 8453: "base", 42161: "arbitrum", 43114: "avax", 57073: "ink", 59144: "linea", 80094: "berachain", 81457: "blast", 534352: "scroll" };
 const NATIVE = "0x0000000000000000000000000000000000000000";
 /** CoinGecko's asset platforms (tokens by address) and coins (each chain's own coin). */
 const GECKO_PLATFORM = { 1: "ethereum", 10: "optimistic-ethereum", 56: "binance-smart-chain", 100: "xdai", 137: "polygon-pos", 324: "zksync", 8453: "base", 42161: "arbitrum-one", 43114: "avalanche", 59144: "linea", 81457: "blast", 534352: "scroll", solana: "solana" };
 const GECKO_COIN = { 1: "ethereum", 10: "ethereum", 324: "ethereum", 8453: "ethereum", 42161: "ethereum", 59144: "ethereum", 81457: "ethereum", 534352: "ethereum", 56: "binancecoin", 100: "xdai", 137: "polygon-ecosystem-token", 43114: "avalanche-2", solana: "solana" };
 const DAY = 86_400_000;
 /** Test networks: their tokens are worth what the real ones are (same symbol on the real chain). */
-const REAL = { 84532: 8453, 421614: 42161, 11155111: 1 };
+const REAL = { 84532: 8453, 421614: 42161, 11155111: 1, "solana-devnet": "solana" };
+const catalog = (chain) => (String(chain).startsWith("solana") ? SOLANA_TOKENS[chain] : TOKENS[chain]);
 
 /** A number as a plain decimal string (no exponent), twelve significant digits. */
 export function decimal(x) {
@@ -48,7 +50,7 @@ export class Prices {
   async gecko({ chainId, address, symbol }) {
     if (!this.coingecko) return null;
     if (REAL[chainId]) {
-      const real = address && TOKENS[REAL[chainId]]?.[symbol];
+      const real = address && catalog(REAL[chainId])?.[symbol];
       return !address || real ? this.gecko({ chainId: REAL[chainId], address: real?.address ?? null, symbol }) : null;
     }
     const pro = this.coingecko.plan === "pro";
@@ -69,12 +71,13 @@ export class Prices {
 
   async llama({ chainId, address, symbol }) {
     if (REAL[chainId]) {
-      const real = address && TOKENS[REAL[chainId]]?.[symbol];
+      const real = address && catalog(REAL[chainId])?.[symbol];
       return !address || real ? this.llama({ chainId: REAL[chainId], address: real?.address ?? null, symbol }) : null;
     }
     const chain = LLAMA[chainId];
     if (!chain) return null;
-    const key = `${chain}:${address ?? NATIVE}`;
+    // A chain's own coin: by its CoinGecko id where the chain has no address for it.
+    const key = !address && chain === "solana" ? "coingecko:solana" : `${chain}:${address ?? NATIVE}`;
     const res = await this.fetchFn(`https://coins.llama.fi/prices/current/${key}`, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) return null;
     const c = Object.values((await res.json()).coins ?? {})[0];

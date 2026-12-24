@@ -12,6 +12,7 @@
 import crypto from "node:crypto";
 import { ApiError, bad, conflict, forbidden, notFound } from "./http.mjs";
 import { newId } from "./store.mjs";
+import { isSolana } from "../protocols/solana.mjs";
 
 export const TEMPLATES = {
   payments: { kind: "role", label: "Payments" },
@@ -46,8 +47,10 @@ export class Pairings {
 
   /** What a role template makes: the role's spec (checked now, so the agent's claim cannot fail). */
   async specOf(doc, body) {
-    const chain = Number(body.chain ?? Object.keys(this.api.chains)[0]);
-    if (!this.api.chains[chain]) throw bad(`chain ${body.chain} is not served`);
+    const solana = isSolana(body.chain);
+    const chain = solana ? String(body.chain) : Number(body.chain ?? Object.keys(this.api.chains)[0]);
+    if (!solana && !this.api.chains[chain]) throw bad(`chain ${body.chain} is not served`);
+    if (solana && !this.api.solanaApi?.rpc?.[chain]) throw bad(`${chain} is not served`);
     const budget = String(body.budgetUsd ?? "");
     if (!/^\d+(\.\d+)?$/.test(budget) || Number(budget) <= 0) throw bad("budgetUsd: what the agent may spend per period, in USD (above 0)");
     const limits = { budget: { amountUsd: budget, periodDays: Number(body.periodDays ?? 1) }, ...(body.expiresAt ? { expiresAt: body.expiresAt } : {}) };
@@ -57,6 +60,10 @@ export class Pairings {
       const recipients = (Array.isArray(body.recipients) ? body.recipients : []).map(String);
       if (!recipients.length) throw bad("recipients: who it may pay (payees pay_… or addresses)");
       spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Payments`, permissions: [{ type: "transfer", chain, tokens: tokens ?? ["USDC"], recipients }], limits };
+    } else if (solana) {
+      // Trading on Solana: Jupiter (mainnet).
+      const list = tokens ?? ["USDC", "SOL"];
+      spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Trading`, permissions: [{ protocol: "jupiter", chain, params: { tokensIn: list, tokensOut: list } }], limits };
     } else {
       const list = tokens ?? ["USDC", "ETH"];
       spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Trading`, permissions: [{ protocol: "uniswap", chain, params: { tokensIn: list, tokensOut: list } }], limits };

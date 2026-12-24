@@ -24,6 +24,7 @@ import { Events } from "./events.mjs";
 import { Intents } from "./intents.mjs";
 import { Store } from "./store.mjs";
 import { VaultApi } from "./vault_api.mjs";
+import { SolanaService } from "./solana.mjs";
 import { Noah, VaultBank } from "./bank.mjs";
 import { EmailGuardians } from "./email_guardians.mjs";
 import { Prices } from "./prices.mjs";
@@ -57,7 +58,9 @@ const publishLane = serial((f) => f());
 const shieldedChain = { ...adapters.shielded, publish: (c, p) => publishLane(() => adapters.shielded.publish(c, p)), create: (c, b) => publishLane(() => adapters.shielded.create(c, b)) };
 const gateChain = { ...adapters.gate, publish: (c, p) => publishLane(() => adapters.gate.publish(c, p)) };
 
-const relayer = new Relayer({ ...adapters, hub: env.HUB, log });
+// Solana: each cluster's RPC (SOLANA_RPC_DEVNET, SOLANA_RPC_MAINNET), Jupiter's API for swaps.
+const solanaApi = new SolanaService({ rpc: { ...(env.SOLANA_RPC_DEVNET ? { "solana-devnet": env.SOLANA_RPC_DEVNET } : {}), ...(env.SOLANA_RPC_MAINNET ? { solana: env.SOLANA_RPC_MAINNET } : {}) }, ...(env.JUPITER_API ? { jupiter: env.JUPITER_API } : {}), log });
+const relayer = new Relayer({ ...adapters, solana: solanaApi, hub: env.HUB, log });
 const store = Store.open({ file: env.STORE_FILE, key: env.STORE_KEY });
 const shielded = new ShieldedService({ starknet: shieldedChain, prover, relayer, contract: env.SHIELDED_VAULTS, store: store.kv("shielded"), background: true, log });
 const bundler = new Bundler({ prover, starknet: gateChain, gate: env.SHARED_GATE, windowMs: Number(env.BATCH_WINDOW_MS ?? 300), log });
@@ -74,7 +77,7 @@ const intents = new Intents({ chains, payees: (vaultId, id) => api.usablePayee(v
 api = new VaultApi({
   store, events, intents, chains, shielded, relayer, boxKey, bank,
   // What tokens are worth when a role is made: Pragma's oracle, public prices, the chain's pools.
-  prices: new Prices({ quote: (asset) => poolPrice(intents, asset), ...(env.STARKNET_MAINNET_RPC ? { starknetRpc: env.STARKNET_MAINNET_RPC } : {}), ...(env.COINGECKO_API_KEY ? { coingecko: { key: env.COINGECKO_API_KEY, plan: env.COINGECKO_PLAN ?? "demo" } } : {}), log }), solana: env.SOLANA_CLUSTER ?? "solana-devnet", starknet: starknetWallets, log,
+  prices: new Prices({ quote: (asset) => poolPrice(intents, asset), ...(env.STARKNET_MAINNET_RPC ? { starknetRpc: env.STARKNET_MAINNET_RPC } : {}), ...(env.COINGECKO_API_KEY ? { coingecko: { key: env.COINGECKO_API_KEY, plan: env.COINGECKO_PLAN ?? "demo" } } : {}), log }), solana: env.SOLANA_CLUSTER ?? "solana-devnet", solanaApi, starknet: starknetWallets, log,
   wallets: { address: (path, domain) => adapters.near.wallet(path, domain) },
   gate: { address: BigInt(env.SHARED_GATE), chainId: gateChain.chainId, leafIndex: gateChain.leafIndex, roleTree: gateChain.roleTree, blockOf: gateChain.blockOf, submitMany: (build) => bundler.submitMany(build), prices: gateChain.prices, isBudgetNote: gateChain.isBudgetNote, refreshPrices: (rules) => publishLane(() => gateChain.refreshPrices(rules)) },
 });

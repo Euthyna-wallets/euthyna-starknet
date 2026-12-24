@@ -27,6 +27,7 @@
 import { parseUnits } from "viem";
 import * as b from "../permissions/builder.mjs";
 import * as evm from "../protocols/evm.mjs";
+import * as sol from "../protocols/solana.mjs";
 import { PriceBook, TOKENS } from "../protocols/tokens.mjs";
 import { bad } from "./errors.mjs";
 
@@ -44,6 +45,7 @@ export const PROTOCOLS = [
   { id: "ethena", logo: "ethena", name: "Ethena (sUSDe)", category: "yield", chains: [1], params: {}, functions: ["deposit", "cooldown", "unstake"] },
   { id: "across", logo: "across", name: "Across", category: "bridge", chains: [1, 8453, 42161], params: { tokens: "symbols", destinations: "chain ids" }, functions: ["deposit", "depositV3", "approve (spoke)"], note: "Delivers only to this account's own address on the destination chain." },
   { id: "cctp", logo: "circle-cctp", name: "CCTP (Circle)", category: "bridge", chains: [1, 8453, 42161], params: { destinations: "chain ids" }, functions: ["depositForBurn", "approve"], note: "USDC minted only to this account's own address." },
+  { id: "jupiter", logo: "jupiter", name: "Jupiter", category: "swap", chains: ["solana"], params: { tokensIn: "symbols or mints", tokensOut: "symbols or mints" }, functions: ["route", "shared accounts route", "create own token account", "wrap / unwrap SOL"], note: "Solana mainnet. The output lands in the role's own token accounts; no platform fee." },
   { id: "cow", logo: "cowswap", name: "CoW Swap", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, available: false, note: "Signed orders: typed-data requests come next." },
   { id: "hyperliquid", logo: "hyperliquid", name: "Hyperliquid", category: "perps", chains: ["hyperliquid"], params: { agents: "addresses" }, available: false, note: "Signed actions: typed-data requests come next." },
 ];
@@ -66,7 +68,7 @@ const isAddr = (x) => /^0x[0-9a-fA-F]{40}$/.test(String(x));
  *  the service found, by price key); each one used gets a place in the policy's price list (`book`).
  *  `tokens`: `{ [chainId]: { [address]: { symbol, decimals } } }`, tokens outside the catalog.
  *  `needs`: collects the prices missing instead of refusing. */
-export function makeContext({ self, chains, payee = () => null, prices = {}, reference = {}, tokens = {}, needs = null }) {
+export function makeContext({ self, chains, payee = () => null, prices = {}, reference = {}, tokens = {}, needs = null, solanaSelf = () => null }) {
   const book = new PriceBook();
   const tokensOf = (chainId) => ({ ...(TOKENS[chainId] ?? {}), ...Object.fromEntries(Object.entries(chains?.[chainId]?.tokens ?? {}).map(([s, t]) => [s, { ...(TOKENS[chainId]?.[s] ?? {}), ...t, ...(s === "WETH" ? { feed: "ETH/USD" } : {}) }])) });
   const find = (chainId, name) => {
@@ -100,7 +102,19 @@ export function makeContext({ self, chains, payee = () => null, prices = {}, ref
     const feed = symbol === "ETH" ? "ETH/USD" : null;
     return priceIndex({ key: feed ?? `${chainId}:native`, feed, chainId, address: null, decimals: 18 }, symbol);
   };
-  return { self, token, tokensOf, find, payee, native, book, symbolOf: (chainId) => chains?.[chainId]?.symbol ?? "ETH" };
+  /** A Solana token by symbol or mint (`tokens[cluster][mint]`: { symbol, decimals } read on chain). */
+  const solToken = (cluster, name) => {
+    const list = sol.SOLANA_TOKENS[cluster] ?? {};
+    const known = list[name] ? { symbol: name, ...list[name] } : Object.entries(list).map(([s, x]) => ({ symbol: s, ...x })).find((x) => x.address === name);
+    const other = !known && tokens?.[cluster]?.[name];
+    const t = known ?? (other ? { ...other, address: name } : null);
+    if (!t) throw bad(`token ${name} unknown on ${cluster}: give its mint address`);
+    const price = t.stable ? undefined : priceIndex({ key: t.feed ?? `solana:${t.address}`, feed: t.feed ?? null, chainId: cluster, address: t.native ? null : t.address, decimals: t.decimals }, t.symbol);
+    return { symbol: t.symbol, address: t.address, decimals: t.decimals, price, native: Boolean(t.native) };
+  };
+  /** SOL, the fees of every Solana transaction (and SOL sent). */
+  const solNative = (cluster) => priceIndex({ key: "SOL/USD", feed: "SOL/USD", chainId: cluster, address: null, decimals: 9 }, "SOL");
+  return { self, token, tokensOf, find, payee, native, book, symbolOf: (chainId) => chains?.[chainId]?.symbol ?? "ETH", solToken, solNative, solanaSelf };
 }
 
 /** Tokens a role names by address, outside the catalog: `[{ chainId, address }]`. */
@@ -203,8 +217,39 @@ const wei = (eth, what) => {
   return parseUnits(String(eth), 18);
 };
 
+/** A Solana permission: transfers of SOL and tokens to listed wallets, or Jupiter swaps (mainnet). */
+function compileSolana(p, ctx, source) {
+  const cluster = String(p.chain);
+  const me = ctx.solanaSelf(cluster);
+  if (!me) throw bad(`permissions[${source}]: this role has no wallet on ${cluster} yet`);
+  const tag = (list) => list.map((x) => ({ ...x, source }));
+  if (p.type === "transfer") {
+    const tokens = (p.tokens ?? []).map((s) => ctx.solToken(cluster, s));
+    const recipients = p.recipients ?? [];
+    if (!tokens.length || !recipients.length) throw bad("transfer: give tokens and recipients");
+    for (const r of recipients) if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(String(r))) throw bad(`transfer: ${r} is not a Solana wallet (base58)`);
+    return tag(sol.solanaTransfers({ cluster, self: me, tokens, recipients }));
+  }
+  if (p.protocol === "jupiter") {
+    if (cluster !== "solana") throw bad("Jupiter: on Solana mainnet only");
+    const list = (x, what) => {
+      if (!Array.isArray(x) || !x.length) throw bad(`jupiter.${what}: a list of token symbols or mints`);
+      return x;
+    };
+    const tokensIn = list(p.params?.tokensIn, "tokensIn").map((s) => ctx.solToken(cluster, s));
+    // Tokens only bought are never charged: no price needed.
+    const tokensOut = list(p.params?.tokensOut, "tokensOut").map((s) => {
+      const t = (sol.SOLANA_TOKENS[cluster] ?? {})[s] ?? { address: s, decimals: 0 };
+      return { symbol: s, address: t.address, decimals: t.decimals };
+    });
+    return tag(sol.jupiter({ cluster, self: me, tokensIn, tokensOut }));
+  }
+  throw bad(`permissions[${source}]: on Solana, a "transfer" or the "jupiter" protocol`);
+}
+
 /** One JSON permission -> permission leaves (each with `label` and `source`: its index). */
 export function compilePermission(p, ctx, source) {
+  if (sol.isSolana(p.chain)) return compileSolana(p, ctx, source);
   const chainId = Number(p.chain);
   if (!Number.isInteger(chainId)) throw bad(`permissions[${source}].chain: a chain id`);
   const tag = (list) => list.map((x) => ({ ...x, source }));
@@ -324,6 +369,9 @@ export function compileRole(spec, ctx, { now = Date.now(), checkBudget = true } 
   if (!spec.name) throw bad("name required");
   if (!Array.isArray(spec.permissions) || !spec.permissions.length) throw bad("permissions: at least one");
   const permissions = spec.permissions.flatMap((p, i) => compilePermission(p, ctx, i));
+  // Each Solana cluster used: the role's durable nonce (created once, advanced by each transaction).
+  const clusters = [...new Set(permissions.filter((x) => x.kind === "solana").map((x) => x.cluster))];
+  for (const c of clusters) permissions.push(...sol.nonceRights({ cluster: c, self: ctx.solanaSelf(c), sol: { price: ctx.solNative(c) } }).map((x) => ({ ...x, source: "nonce" })));
   if (permissions.length > 256) throw bad(`too many permission leaves (${permissions.length} > 256)`);
   const l = spec.limits ?? {};
   const expiresAt = l.expiresAt ? Date.parse(l.expiresAt) : now + 90 * 86_400_000;
@@ -338,7 +386,7 @@ export function compileRole(spec, ctx, { now = Date.now(), checkBudget = true } 
   const cap = (x, what) => (x === undefined || x === null || x === "" ? NO_CAP : wei(x, what));
   const policy = {
     expiresAt: BigInt(Math.floor(expiresAt / 1000)),
-    chains: chainIds.map((id) => ({ id, native: ctx.native(id) })),
+    chains: [...chainIds.filter((id) => Number.isFinite(id)).map((id) => ({ id, native: ctx.native(id) })), ...clusters.map((c) => ({ id: c, native: ctx.solNative(c) }))],
     maxValue: permissions.some((x) => (x.maxValue ?? 0n) > 0n) ? cap(l.maxValuePerTx, "limits.maxValuePerTx") : 0n,
     maxGasCost: cap(l.maxNetworkFee, "limits.maxNetworkFee"),
     allowedTargets: [], erc20Limits: [], erc20Recipients: [],
@@ -352,7 +400,7 @@ export function compileRole(spec, ctx, { now = Date.now(), checkBudget = true } 
 }
 
 /** Readable list of what a compiled role allows (for the console and agents). */
-export const describe = (permissions) => permissions.map((p, i) => ({ index: i, source: p.source, label: p.label, chain: p.chainId, kind: p.kind, target: p.target ?? null, selector: p.selector !== undefined ? `0x${Number(p.selector).toString(16).padStart(8, "0")}` : null, anyFunction: p.call === "any", nativeTransfer: p.call === "transfer" }));
+export const describe = (permissions) => permissions.map((p, i) => ({ index: i, source: p.source, label: p.label, chain: p.chainId ?? p.cluster, kind: p.kind, target: p.target ?? null, selector: p.selector !== undefined ? `0x${Number(p.selector).toString(16).padStart(8, "0")}` : null, anyFunction: p.call === "any", nativeTransfer: p.call === "transfer" }));
 
 // ------------------------------------------------------------------ describing presets (role editor)
 

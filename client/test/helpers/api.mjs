@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { keccak256, toHex } from "viem";
+import { hexToBytes, keccak256, toHex } from "viem";
+import { base58Encode } from "../../protocols/solana.mjs";
 import { ec as starkEc } from "starknet";
 import * as g from "../../gate.mjs";
 import * as sh from "../../shielded.mjs";
@@ -35,7 +36,7 @@ export const wait = async (fn, ms = 3000) => {
   }
 };
 
-export async function setup({ evm = {} } = {}) {
+export async function setup({ evm = {}, solanaApi = null } = {}) {
   const store = Store.memory();
   const published = Object.assign([], { states: new Set() });
   const created = [];
@@ -143,10 +144,11 @@ export async function setup({ evm = {} } = {}) {
   };
   const bank = new VaultBank({ noah: new Noah({ apiUrl: "https://api.sandbox.noah.com/v1", apiKey: "k", fetch: noahFetch }), store, events, verification: "reliance" });
   api = new VaultApi({
-    store, events, intents, chains, shielded, relayer, gate, bank, starknet: starknetWallets, boxKey: await randomBoxKey(), now: () => NOW * 1000,
-    // ETH is worth 3,000 USD; nobody knows what EURC is worth.
-    prices: { of: async (asset) => (asset.feed === "ETH/USD" ? { usd: "3000", source: "oracle", at: "2027-01-15T08:00:00.000Z" } : null) },
-    wallets: { address: async (path) => ({ address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
+    store, events, intents, chains, shielded, relayer, gate, bank, starknet: starknetWallets, boxKey: await randomBoxKey(), now: () => NOW * 1000, solanaApi,
+    // ETH is worth 3,000 USD, SOL 150; nobody knows what EURC is worth.
+    prices: { of: async (asset) => (asset.feed === "ETH/USD" ? { usd: "3000", source: "oracle", at: "2027-01-15T08:00:00.000Z" } : asset.feed === "SOL/USD" ? { usd: "150", source: "oracle", at: "2027-01-15T08:00:00.000Z" } : null) },
+    // MPC wallets, mocked: an EVM address or a Solana key (base58) per path.
+    wallets: { address: async (path, domain) => (BigInt(domain ?? 0) === 1n ? { address: base58Encode(hexToBytes(keccak256(toHex(BigInt(path))))) } : { address: `0x${keccak256(toHex(BigInt(path))).slice(-40)}` }) },
   });
   const guardians = new EmailGuardians({ store, events, api, fetchModulus: async () => testModulus() });
   const server = http.createServer(createApp({ api, auth, events, guardians, inboundSecret: "inbound-secret" })).listen(0);

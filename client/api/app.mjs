@@ -24,6 +24,7 @@ import { EVENT_TYPES, publicWebhook } from "./events.mjs";
 import { ApiError, Idempotency, Router, bad, forbidden, notFound, paginate, readBody, send, unauthorized } from "./http.mjs";
 import { NOT_OFFERED, PROTOCOLS, protocolFunctions } from "./roles.mjs";
 import { TOKENS } from "../protocols/tokens.mjs";
+import { SOLANA_TOKENS } from "../protocols/solana.mjs";
 import { recoveryHash } from "../shielded.mjs";
 import { toWire } from "../verify.mjs";
 
@@ -32,9 +33,11 @@ const catalogTokens = (chains) => {
   const out = {};
   for (const [id, list] of Object.entries(TOKENS)) out[id] = Object.entries(list).map(([symbol, t]) => ({ symbol, ...t }));
   for (const c of Object.values(chains)) out[c.id] ??= Object.values(c.tokens);
+  // Solana clusters: tokens by symbol, mints as addresses.
+  for (const [cluster, list] of Object.entries(SOLANA_TOKENS)) out[cluster] = Object.entries(list).map(([symbol, t]) => ({ symbol, ...t }));
   return out;
 };
-const CHAIN_NAMES = { 1: "Ethereum", 8453: "Base", 42161: "Arbitrum", 11155111: "Ethereum Sepolia", 84532: "Base Sepolia", 421614: "Arbitrum Sepolia" };
+const CHAIN_NAMES = { 1: "Ethereum", 8453: "Base", 42161: "Arbitrum", 11155111: "Ethereum Sepolia", 84532: "Base Sepolia", 421614: "Arbitrum Sepolia", solana: "Solana", "solana-devnet": "Solana devnet" };
 import { openapi } from "./openapi.mjs";
 import { contractAbi } from "./abi.mjs";
 
@@ -98,7 +101,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   // ---------- public
   r.add("GET", "/v1/health", () => ({ ok: true, version }), { auth: "public", tag: "Service", summary: "Health" });
   r.add("GET", "/v1/openapi.json", () => openapi(r.routes, version), { auth: "public", tag: "Service", summary: "This API's OpenAPI document" });
-  r.add("GET", "/v1/chains", () => ({ data: Object.values(api.chains).map(publicChain) }), { auth: "public", tag: "Service", summary: "Chains and tokens served" });
+  r.add("GET", "/v1/chains", () => ({ data: Object.values(api.chains).map(publicChain), solana: api.solanaApi ? Object.keys(api.solanaApi.rpc).map((id) => ({ id, name: CHAIN_NAMES[id] ?? id, symbol: "SOL", testnet: id !== "solana", tokens: Object.entries(SOLANA_TOKENS[id] ?? {}).map(([symbol, t]) => ({ symbol, address: t.address, decimals: t.decimals, ...(t.stable ? { stable: true } : {}) })) })) : [] }), { auth: "public", tag: "Service", summary: "Chains and tokens served (EVM chains, and Solana clusters)" });
   r.add("GET", "/v1/protocols", () => ({ data: PROTOCOLS, notOffered: NOT_OFFERED, tokens: catalogTokens(api.chains), chainNames: CHAIN_NAMES }), { auth: "public", tag: "Roles", summary: "Protocol catalog for role permissions" });
   r.add("POST", "/v1/protocols/:id/functions", (ctx) => protocolFunctions({ ...ctx.body, protocol: ctx.params.id }, { chains: api.chains }), { auth: "any", tag: "Roles", summary: "A protocol's functions for these parameters: what each enforces, its parameters", body: { chain: 8453, params: { tokensIn: ["USDC"], tokensOut: ["WETH"] }, functions: ["exactInputSingle"] } });
   r.add("GET", "/v1/abi/:chain/:address", async (ctx) => {
@@ -231,7 +234,7 @@ export function createApp({ api, auth, events, guardians = null, inboundSecret =
   r.add("GET", "/v1/member/roles", async (ctx) => ({ data: await Promise.all(membershipsOf(ctx).map((m) => memberRole(m))) }), { auth: "member", tag: "Member", summary: "Every role my key holds (one key, several roles): pick one with the `Euthyna-Member` header" });
   r.add("GET", "/v1/member/balances", async (ctx) => {
     const m = memberFor(ctx);
-    return { data: await api.balancesOf(store.get("roles", m.roleId).wallet.address, ctx.query.get("chain") ?? undefined) };
+    return { data: await api.memberBalances(m, ctx.query.get("chain") ?? undefined) };
   }, { auth: "member", tag: "Member", summary: "Balances of the wallet I act on" });
   r.add("POST", "/v1/member/requests", async (ctx) => ({ status: 201, body: await api.createRequest(memberFor(ctx), ctx.body) }), { auth: "member", tag: "Member", summary: "Ask for a transaction under my role (checked now; sign `signingHash`, or send `signature` with it)", body: { intent: { type: "transfer", chain: 8453, asset: "USDC", amount: "50", to: "pay_…" }, signature: "{ r, s } (optional)", dryRun: false, note: "…" } });
   r.add("GET", "/v1/member/requests", (ctx) => page(ctx, api.listRequests({ memberId: memberFor(ctx).id })), { auth: "member", tag: "Member", summary: "My requests" });
