@@ -139,7 +139,8 @@ test("Jupiter on Solana: the output lands in the role's own accounts, no platfor
     cluster.nonces.add(nonceAddress(wallet));
     const jupiter = PROGRAMS.jupiter;
     const route = (fee, feeAccount, dest) => {
-      const data = Buffer.concat([Buffer.from(anchorDiscriminator("route"), "hex"), Buffer.from([0, 0, 0, 0]), Buffer.from(new BigUint64Array([5_000_000n]).buffer), Buffer.from(new BigUint64Array([30_000_000n]).buffer), Buffer.from([50, 0]), Buffer.from([fee])]);
+      // One step on a Whirlpool (tag 17, a to b), as Jupiter's API builds it.
+      const data = Buffer.concat([Buffer.from(anchorDiscriminator("route"), "hex"), Buffer.from([1, 0, 0, 0, 17, 1, 100, 0, 1]), Buffer.from(new BigUint64Array([5_000_000n]).buffer), Buffer.from(new BigUint64Array([30_000_000n]).buffer), Buffer.from([50, 0]), Buffer.from([fee])]);
       const accounts = [PROGRAMS.token, wallet, ataAddress(wallet, MINTS.USDC), dest, jupiter, MINTS.SOL, feeAccount, ATTACKER, jupiter].map((pubkey, i) => ({ pubkey, isSigner: i === 1, isWritable: [2, 3].includes(i) }));
       return { programId: jupiter, accounts, data: data.toString("base64") };
     };
@@ -151,7 +152,9 @@ test("Jupiter on Solana: the output lands in the role's own accounts, no platfor
     assert.equal(ok.details.buy.minimum, "0.032835");
     assert.equal(ok.chargedUsd, "5.00075"); // 5 USDC and the fee: one signature, 5,000 lamports at 150
     // A share of the output for someone else, or the output sent elsewhere: refused.
-    cluster.jupiter.swap = () => ({ computeBudgetInstructions: [], setupInstructions: [], swapInstruction: route(50, ataAddress(ATTACKER, MINTS.SOL), ataAddress(wallet, MINTS.SOL)), cleanupInstruction: null, addressLookupTableAddresses: [] });
+    cluster.jupiter.swap = () => ({ computeBudgetInstructions: [], setupInstructions: [], swapInstruction: route(50, jupiter, ataAddress(wallet, MINTS.SOL)), cleanupInstruction: null, addressLookupTableAddresses: [] });
+    await assert.rejects(agent.post("/v1/member/requests", { intent: swap }), /takes a fee/);
+    cluster.jupiter.swap = () => ({ computeBudgetInstructions: [], setupInstructions: [], swapInstruction: route(0, ataAddress(ATTACKER, MINTS.SOL), ataAddress(wallet, MINTS.SOL)), cleanupInstruction: null, addressLookupTableAddresses: [] });
     assert.equal((await agent.post("/v1/member/requests", { intent: swap })).status, "refused");
     cluster.jupiter.swap = () => ({ computeBudgetInstructions: [], setupInstructions: [], swapInstruction: route(0, jupiter, ataAddress(ATTACKER, MINTS.SOL)), cleanupInstruction: null, addressLookupTableAddresses: [] });
     assert.equal((await agent.post("/v1/member/requests", { intent: swap })).status, "refused");

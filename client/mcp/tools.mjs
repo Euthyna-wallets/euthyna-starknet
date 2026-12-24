@@ -10,7 +10,7 @@ import { z } from "zod";
 import { generateMemberKey } from "../api/client.mjs";
 
 /** `memberConfig(privateKey)`: the MCP server entry a new member agent gets (euthyna_member_add). */
-export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
+export function euthynaServer({ baseUrl, version = "1.3.0", memberConfig }) {
   const server = new McpServer({ name: "euthyna", version }, { capabilities: { tools: { listChanged: true } } });
   const out = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
   const safe = (fn) => async (args) => {
@@ -115,7 +115,7 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
     };
     server.tool(
       "euthyna_swap",
-      'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: on EVM chains, Uniswap v3 (the approval, the swap, ETH wrapped or unwrapped); on Solana, Jupiter (one transaction). It must fit one of my roles. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
+      'Swap a token for another from my wallet, e.g. sell "100" USDC for ETH: on EVM chains, Uniswap v3 (the approval, the swap, ETH wrapped or unwrapped); on Solana, Jupiter on mainnet and Orca on devnet (one transaction). It must fit one of my roles. Returns within 45 s, done or running: then follow it with euthyna_swap_status.',
       {
         chain: z.union([z.number().int(), z.enum(["solana", "solana-devnet"])]).describe("EVM chain id, e.g. 8453 (Base), or solana (Jupiter)"),
         sell: z.string().describe("token sold: ETH, USDC, or an address"),
@@ -143,6 +143,18 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
         swaps.set(id, job);
         job.done = r.client.member.swap(defined(swap), { note, askOwners, onProgress: (s) => { job.state = s; } }).catch((e) => { job.error = e; });
         return follow(id);
+      }),
+    );
+    server.tool(
+      "euthyna_stake",
+      "Solana: stake SOL for mSOL with Marinade (liquid staking), or unstake mSOL back to SOL. It must fit one of my roles. Returns within 45 s, done or running.",
+      { chain: z.enum(["solana", "solana-devnet"]), amount: z.string().describe('SOL to stake, or mSOL to unstake, e.g. "0.5"'), unstake: z.boolean().optional(), note: z.string().optional(), ...roleArg },
+      safe(async ({ chain, amount, unstake, note, role }) => {
+        const asked = { type: unstake ? "unstake" : "stake", chain, protocol: "marinade", amount };
+        const r = await choose(role, allows(asked));
+        const sent = await r.client.member.send(asked, { note });
+        if (["refused", "failed"].includes(sent.status)) return { role: nameOf(r), ...sent };
+        return r.client.member.wait(sent.id, { timeoutMs: 45_000 }).then((x) => ({ role: nameOf(r), ...x })).catch(async () => ({ role: nameOf(r), ...(await r.client.member.get(sent.id)), hint: "still running: call euthyna_request with this id" }));
       }),
     );
     server.tool("euthyna_swap_status", "Where a swap is (waits up to 45 s for it to finish): the step running, then what was bought", { id: z.string().describe("swap_…") }, safe(({ id }) => follow(id)));
@@ -208,7 +220,7 @@ export function euthynaServer({ baseUrl, version = "1.2.0", memberConfig }) {
       name: z.string().optional(),
       description: z.string().optional(),
       permissions: z.array(z.record(z.string(), z.any())).optional().describe(
-        'What the role may do. A protocol: { "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC","ETH"], "tokensOut": ["USDC","ETH"] } } (see euthyna_protocols for ids and params); on Solana { "protocol": "jupiter", "chain": "solana", "params": { "tokensIn": ["USDC","SOL"], "tokensOut": ["USDC","SOL"] } }. Transfers: { "type": "transfer", "chain": 8453, "tokens": ["USDC"], "recipients": ["pay_…" or "0x…"] }, or on Solana { "type": "transfer", "chain": "solana-devnet", "tokens": ["SOL","USDC"], "recipients": ["<base58 wallet>"] }. Any contract: { "type": "call", "chain": 8453, "to": "0x…", "function": "deposit(address token,uint256 amount)", "where": { "token": { "oneOf": ["USDC"] }, "amount": { "lte": "100", "token": "USDC" } } }.',
+        'What the role may do. A protocol: { "protocol": "uniswap", "chain": 8453, "params": { "tokensIn": ["USDC","ETH"], "tokensOut": ["USDC","ETH"] } } (see euthyna_protocols for ids and params); on Solana { "protocol": "jupiter", "chain": "solana", "params": { "tokensIn": ["USDC","SOL"], "tokensOut": ["USDC","SOL"] } }, { "protocol": "orca", "chain": "solana-devnet", "params": { "tokensIn": ["SOL","devUSDC"] } }, { "protocol": "marinade", "chain": "solana-devnet" }. Transfers: { "type": "transfer", "chain": 8453, "tokens": ["USDC"], "recipients": ["pay_…" or "0x…"] }, or on Solana { "type": "transfer", "chain": "solana-devnet", "tokens": ["SOL","USDC"], "recipients": ["<base58 wallet>"] }. Any contract: { "type": "call", "chain": 8453, "to": "0x…", "function": "deposit(address token,uint256 amount)", "where": { "token": { "oneOf": ["USDC"] }, "amount": { "lte": "100", "token": "USDC" } } }.',
       ),
       limits: z.record(z.string(), z.any()).optional().describe('{ "budget": { "amountUsd": "500", "periodDays": 1 }, "prices": { "WETH": "3000" }, "maxValuePerTx": "0.1", "maxNetworkFee": "0.01", "expiresAt": "2027-03-18T00:00:00Z" }. prices: USD per token that is not a stablecoin (ETH uses WETH\'s). maxValuePerTx: ETH sent per transaction, needed to sell ETH.'),
       outsideRules: z.enum(["ask_owners", "refuse"]).optional().describe("what happens outside the rules (default: the owners are asked)"),

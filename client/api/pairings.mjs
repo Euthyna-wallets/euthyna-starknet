@@ -61,9 +61,10 @@ export class Pairings {
       if (!recipients.length) throw bad("recipients: who it may pay (payees pay_… or addresses)");
       spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Payments`, permissions: [{ type: "transfer", chain, tokens: tokens ?? ["USDC"], recipients }], limits };
     } else if (solana) {
-      // Trading on Solana: Jupiter (mainnet).
-      const list = tokens ?? ["USDC", "SOL"];
-      spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Trading`, permissions: [{ protocol: "jupiter", chain, params: { tokensIn: list, tokensOut: list } }], limits };
+      // Trading on Solana: Jupiter on mainnet, Orca's pools on devnet.
+      const list = tokens ?? (chain === "solana" ? ["USDC", "SOL"] : ["SOL", "devUSDC"]);
+      const permission = chain === "solana" ? { protocol: "jupiter", chain, params: { tokensIn: list, tokensOut: list } } : { protocol: "orca", chain, params: { tokensIn: list } };
+      spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Trading`, permissions: [permission], limits };
     } else {
       const list = tokens ?? ["USDC", "ETH"];
       spec = { name: body.roleName ?? `${body.name ?? "Agent"} · Trading`, permissions: [{ protocol: "uniswap", chain, params: { tokensIn: list, tokensOut: list } }], limits };

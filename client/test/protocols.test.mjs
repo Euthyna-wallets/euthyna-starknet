@@ -155,7 +155,7 @@ test("Hyperliquid: withdrawals only to the wallet; agents listed", () => {
   assert.equal(checkTyped(w, { domainSeparator: w.domainSeparator, encoded: enc(THIEF) }, CTX).ok, false);
 });
 
-test("Jupiter: output to the wallet's own token account, input charged by mint (from the end)", async () => {
+test("Jupiter: output to the wallet's own token account, input charged by mint (where the program reads it)", async () => {
   const me = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
   const [route] = P.solana.jupiter({ self: me, tokensIn: [{ mint: P.solana.MINTS.USDC, decimals: 6 }], tokensOut: [{ mint: P.solana.MINTS.SOL, decimals: 9 }] });
   const w = (b) => BigInt(`0x${bytesToHex(b)}`);
@@ -164,7 +164,8 @@ test("Jupiter: output to the wallet's own token account, input charged by mint (
   const inAta = w(P.solana.ata(me, P.solana.MINTS.USDC));
   const outAta = w(P.solana.ata(me, P.solana.MINTS.SOL));
   const tail = (amount) => { const b = new Uint8Array(19); new DataView(b.buffer).setBigUint64(0, amount, true); return bytesToHex(b); };
-  const data = (amount) => `${P.solana.anchorDiscriminator("route")}0100000002aabbcc${tail(amount)}`;
+  // One step on Raydium CLMM (tag 26), percent 100, from token 0 to token 1.
+  const data = (amount) => `${P.solana.anchorDiscriminator("route")}010000001a640001${tail(amount)}`;
   const accounts = (auth, dest) => [k(P.solana.PROGRAMS.token), auth, inAta, dest, k(P.solana.PROGRAMS.jupiter), k(P.solana.MINTS.SOL), k(P.solana.PROGRAMS.jupiter), 1n, k(P.solana.PROGRAMS.jupiter)];
   const ok = checkSolana(route, { program: k(P.solana.PROGRAMS.jupiter), accounts: accounts(k(me), outAta), data: data(5_000_000n) });
   assert.deepEqual([ok.ok, ok.charged], [true, 5_000_000n]);

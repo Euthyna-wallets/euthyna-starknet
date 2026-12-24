@@ -38,7 +38,12 @@ export const bytesEq = (hex) => node("bytesEq", { hex });
 export const maxLength = (n) => node("maxLength", { n });
 export const every = (cond) => node("every", { cond });
 export const some = (cond) => node("some", { cond });
-export const bitmask = ({ shift = 0, mask, expected }) => node("bitmask", { shift, mask, expected });
+/** `(value >> 8 * shift) & mask == expected`: `shift` in bytes (0 to 31), as the proof reads it. */
+export const bitmask = ({ shift = 0, mask, expected }) => {
+  if (!Number.isInteger(shift) || shift < 0 || shift > 31) throw new Error(`bitmask: shift is in bytes, 0 to 31 (${shift})`);
+  if (BigInt(mask) >= 1n << 120n || BigInt(expected) >= 1n << 120n || (BigInt(expected) & ~BigInt(mask)) !== 0n) throw new Error("bitmask: mask and expected below 2^120, expected within the mask");
+  return node("bitmask", { shift, mask, expected });
+};
 export const and = (...conds) => node("and", { conds });
 export const or = (...conds) => node("or", { conds });
 export const none = (...conds) => node("nor", { conds });

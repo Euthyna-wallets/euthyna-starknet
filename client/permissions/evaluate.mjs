@@ -103,6 +103,8 @@ function evalNode(cs, i, src, ctx, element, acc) {
     case OP.BITMASK: {
       const two120 = 1n << 120n;
       const shift = value >> 240n;
+      // As the proof: a shift past the word is malformed, not "zero".
+      if (shift >= 32n) throw new Error("bitmask: shift past the word");
       return ((w >> (8n * shift)) & ((value >> 120n) % two120)) === value % two120;
     }
     case OP.ALLOWANCE: acc.charged += toBudget(w, value); return true;

@@ -8,7 +8,7 @@
 //   Jupiter API for `asLegacyTransaction`.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { allowSolana, bitmask, budget, eq, oneOf, priced, self } from "../permissions/builder.mjs";
+import { allowSolana, and, bitmask, budget, eq, oneOf, priced, self } from "../permissions/builder.mjs";
 import { base58Decode } from "../mpc.mjs";
 import { bytesToHex, concatBytes } from "../bytes.mjs";
 
@@ -36,8 +36,23 @@ export const SOLANA_TOKENS = {
     SOL: { address: MINTS.SOL, decimals: 9, feed: "SOL/USD", native: true },
     // Circle's devnet USDC.
     USDC: { address: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", decimals: 6, stable: true },
+    // Orca's devnet USDC (its devnet pools trade it).
+    devUSDC: { address: "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k", decimals: 6, stable: true },
+    mSOL: { address: "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", decimals: 9 },
   },
 };
+SOLANA_TOKENS.solana.mSOL = { address: "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", decimals: 9 };
+
+/** Orca Whirlpools (the same program on mainnet and devnet) and the pools known on each cluster. */
+export const ORCA = {
+  program: "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  pools: {
+    solana: { "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE": { mintA: MINTS.SOL, mintB: MINTS.USDC, label: "SOL/USDC" } },
+    "solana-devnet": { "3KBZiL2g8C7tiJ32hTv5v3KM7aK9htpqTw4cTXz1HvPt": { mintA: MINTS.SOL, mintB: "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k", label: "SOL/devUSDC" } },
+  },
+};
+/** Marinade liquid staking (the same program and state on mainnet and devnet). */
+export const MARINADE = { program: "MarBmsSgKXdrN1egZf5sqe1TMai9K1rChYNDJgjq7aD", state: "8szGkuLTAux9XMgZ2vtY39jVSowEcpBfFfD8hXSEqdGC", msolMint: "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So" };
 /** The seed of a role wallet's durable nonce account (`createAccountWithSeed`, base: the wallet). */
 export const NONCE_SEED = "euthyna-nonce";
 export const NONCE_SPACE = 80;
@@ -135,32 +150,110 @@ export function solanaTransfers({ cluster, self: me, tokens, recipients }) {
   return out;
 }
 
+/** SOL in the role's own wrapped SOL account: in (not charged: the swap that sells it is), synced,
+ *  and closed back to the role's wallet; and the role's own token accounts created. */
+export function ownAccountRights({ cluster, self: me, sol = true }) {
+  const selfKey = word(keyBytes(me));
+  const wsol = word(ata(me, MINTS.SOL));
+  return [
+    allowSolana({ cluster, program: key(PROGRAMS.ata), prefix: "01", selfKey, label: "create own token account", accounts: { 0: self(), 2: self() } }),
+    ...(sol ? [
+      allowSolana({ cluster, program: key(PROGRAMS.system), prefix: "02000000", selfKey, label: "wrap SOL", accounts: { 0: self(), 1: eq(wsol) } }),
+      allowSolana({ cluster, program: key(PROGRAMS.token), prefix: "11", selfKey, label: "sync wrapped SOL", accounts: { 0: eq(wsol) } }),
+      allowSolana({ cluster, program: key(PROGRAMS.token), prefix: "09", selfKey, label: "unwrap SOL", accounts: { 0: eq(wsol), 1: self(), 2: self() } }),
+    ] : []),
+  ];
+}
+
+/** Orca Whirlpools swaps, exact input, on the listed pools: both token accounts are the role's own
+ *  (the output can only land there), the amount sold is charged at its token's price.
+ *  `pools: [{ address, mintA, mintB }]`; `tokensIn: [{ address (mint), decimals, price? }]`: what may
+ *  be sold. Data: [disc][amount u64][threshold u64][sqrt price limit u128][exact input][a to b]. */
+export function orca({ cluster, self: me, pools, tokensIn }) {
+  const selfKey = word(keyBytes(me));
+  const sells = (m) => tokensIn.find((t) => (t.mint ?? t.address) === m);
+  const branches = pools.flatMap((pl) => [[pl.mintA, true], [pl.mintB, false]].filter(([m]) => sells(m)).map(([m, aToB]) => ({
+    accounts: { 2: eq(key(pl.address)), 3: eq(word(ata(me, pl.mintA))), 5: eq(word(ata(me, pl.mintB))) },
+    // Bytes 40 and 41 (bytes 6 and 7 of the u64 at 34): exact input (1), and the direction. Read
+    // where the program reads them, from the start: bytes added at the end cannot move them.
+    data: { 8: charge(sells(m)), 34: and(bitmask({ shift: 6, mask: 0xff, expected: 1 }), bitmask({ shift: 7, mask: 0xff, expected: aToB ? 1 : 0 })) },
+  })));
+  if (!branches.length) throw new Error("orca: no pool sells these tokens");
+  return [
+    allowSolana({ cluster, program: key(ORCA.program), prefix: disc("swap"), selfKey, label: "Orca swap", accounts: { 1: self() }, $or: branches }),
+    ...ownAccountRights({ cluster, self: me, sol: pools.some((pl) => pl.mintA === MINTS.SOL || pl.mintB === MINTS.SOL) }),
+  ];
+}
+
+/** Marinade: SOL staked into mSOL in the role's own account (charged as it leaves), and mSOL unstaked
+ *  back to the role's wallet (the pool's fee aside). `sol`: the price of SOL. */
+export function marinade({ cluster, self: me, sol }) {
+  const selfKey = word(keyBytes(me));
+  const state = key(MARINADE.state);
+  const msol = word(ata(me, MARINADE.msolMint));
+  const program = key(MARINADE.program);
+  return [
+    allowSolana({ cluster, program, prefix: disc("deposit"), selfKey, label: "Marinade stake", accounts: { 0: eq(state), 6: self(), 7: eq(msol) }, data: { 8: priced({ price: sol.price, decimals: 9 }) } }),
+    allowSolana({ cluster, program, prefix: disc("liquid_unstake"), selfKey, label: "Marinade unstake", accounts: { 0: eq(state), 5: eq(msol), 6: self(), 7: self() } }),
+    ...ownAccountRights({ cluster, self: me, sol: false }),
+  ];
+}
+
+/** Jupiter (v6 `route`): direct routes (one AMM) on the AMMs listed here, so that every field the
+ *  rules read is where the program reads it, from the start of the data. (Its fields follow the
+ *  route plan, a vector: read from the end, bytes added after them would be read instead, while the
+ *  program ignores them.) `unit`: the AMMs whose step is its tag alone; `flagged`: one bool after
+ *  the tag (the direction). Tags: Jupiter's `Swap` enum, its IDL on chain. */
+export const JUPITER = {
+  dexes: "Raydium,Raydium CLMM,Raydium CP,Meteora DLMM,Meteora DAMM v2,Whirlpool",
+  unit: { Raydium: 7, RaydiumV2: 105, RaydiumCP: 46, RaydiumClmm: 26, RaydiumClmmV2: 40, MeteoraDlmm: 38, MeteoraDammV2: 77 },
+  flagged: { Whirlpool: 17 },
+};
+
+/** A Jupiter `route` instruction's data, read as the program reads it, or null: one step on a
+ *  listed AMM (percent 100, from token 0 to token 1), nothing after the fee byte. */
+export function jupiterRoute(data) {
+  const d = data instanceof Uint8Array ? data : Uint8Array.from(data);
+  const hex = Array.from(d.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+  if (hex !== disc("route") || d.length < 13) return null;
+  const u32 = d[8] | (d[9] << 8) | (d[10] << 16) | (d[11] << 24);
+  const tag = d[12];
+  const unit = Object.entries(JUPITER.unit).find(([, v]) => v === tag)?.[0];
+  const flagged = Object.entries(JUPITER.flagged).find(([, v]) => v === tag)?.[0];
+  if (u32 !== 1 || (!unit && !flagged)) return null;
+  const at = unit ? 13 : 14;
+  if (flagged && d[13] > 1) return null;
+  if (d.length !== at + 3 + 19 || d[at] !== 100 || d[at + 1] !== 0 || d[at + 2] !== 1) return null;
+  const le = (o, n) => { let v = 0n; for (let j = n - 1; j >= 0; j--) v = v * 256n + BigInt(d[o + j]); return v; };
+  const o = at + 3;
+  return { dex: unit ?? flagged, inAmount: le(o, 8), quotedOut: le(o + 8, 8), slippageBps: Number(le(o + 16, 2)), feeBps: d[o + 18], inAt: o };
+}
+
 /** `self`: the role's wallet (base58); `tokensIn` / `tokensOut`: `[{ address (mint), decimals,
  *  price? }]` (input amounts charged by mint; `price`: an index in the policy's prices). SOL sold or
  *  bought goes through the role's own wrapped SOL account (wrapped, synced, closed back to it). The
  *  compute budget instructions need no permission: their fee counts in the budget. No platform fee
- *  account: nobody takes a share of the output. */
+ *  account and a zero fee: nobody takes a share of the output. One permission per step layout. */
 export function jupiter({ cluster = "solana", self: me, tokensIn, tokensOut }) {
   const mint = (t) => t.mint ?? t.address;
   const selfKey = word(keyBytes(me));
   const inAta = (t) => word(ata(me, mint(t)));
   const outAtas = tokensOut.map((t) => word(ata(me, mint(t))));
   const program = key(PROGRAMS.jupiter);
-  const wsol = word(ata(me, MINTS.SOL));
   const usesSol = [...tokensIn, ...tokensOut].some((t) => mint(t) === MINTS.SOL);
-  // in_amount: 19 bytes from the end (in_amount u64, quoted_out u64, slippage u16, fee bps u8); the
-  // fee byte is the top byte of the last u64: zero.
-  const noFee = { [-8]: bitmask({ shift: 56, mask: 0xff, expected: 0 }) };
+  const accounts = { 1: self(), 3: oneOf(outAtas), 4: oneOf([...outAtas, program]), 6: eq(program) };
+  // The u64 at 8: the plan's length (1), the step's tag, then percent 100 from token 0 to token 1.
+  const pack = (bytes) => bytes.reduce((v, b, i) => v | (BigInt(b) << BigInt(8 * i)), 0n);
+  const fee = () => bitmask({ shift: 7, mask: 0xff, expected: 0 });
+  const tokens = (at) => tokensIn.map((t) => ({ accounts: { 2: eq(inAta(t)) }, data: { [at]: charge(t) } }));
+  const unit = Object.values(JUPITER.unit).map((tag) => pack([1, 0, 0, 0, tag, 100, 0, 1]));
+  const flagged = Object.values(JUPITER.flagged).flatMap((tag) => [0, 1].map((flag) => pack([1, 0, 0, 0, tag, flag, 100, 0])));
   return [
-    allowSolana({ cluster, program, prefix: disc("route"), selfKey, label: "Jupiter route", accounts: { 1: self(), 3: oneOf(outAtas), 4: oneOf([...outAtas, program]), 6: eq(program) }, data: noFee, $or: tokensIn.map((t) => ({ accounts: { 2: eq(inAta(t)) }, data: { [-19]: charge(t) } })) }),
-    allowSolana({ cluster, program, prefix: disc("shared_accounts_route"), selfKey, label: "Jupiter shared accounts route", accounts: { 2: self(), 6: oneOf(outAtas), 9: eq(program) }, data: noFee, $or: tokensIn.map((t) => ({ accounts: { 3: eq(inAta(t)) }, data: { [-19]: charge(t) } })) }),
-    allowSolana({ cluster, program: key(PROGRAMS.ata), prefix: "01", selfKey, label: "create own token account", accounts: { 0: self(), 2: self() } }),
-    ...(usesSol ? [
-      // SOL into its own wrapped SOL account (charged when the route sells it), synced, and closed back.
-      allowSolana({ cluster, program: key(PROGRAMS.system), prefix: "02000000", selfKey, label: "wrap SOL", accounts: { 0: self(), 1: eq(wsol) } }),
-      allowSolana({ cluster, program: key(PROGRAMS.token), prefix: "11", selfKey, label: "sync wrapped SOL", accounts: { 0: eq(wsol) } }),
-      allowSolana({ cluster, program: key(PROGRAMS.token), prefix: "09", selfKey, label: "unwrap SOL", accounts: { 0: eq(wsol), 1: self(), 2: self() } }),
-    ] : []),
+    // [disc][1 u32][tag][100][0][1] in_amount@16 quoted_out@24 slippage@32 fee@34 (top byte of the u64 at 27).
+    allowSolana({ cluster, program, prefix: disc("route"), selfKey, label: "Jupiter route", accounts, data: { 8: oneOf(unit), 27: fee() }, $or: tokens(16) }),
+    // [disc][1 u32][tag][flag][100][0] [1]@16 in_amount@17 quoted_out@25 slippage@33 fee@35.
+    allowSolana({ cluster, program, prefix: disc("route"), selfKey, label: "Jupiter route (Whirlpool)", accounts, data: { 8: oneOf(flagged), 16: bitmask({ shift: 0, mask: 0xff, expected: 1 }), 28: fee() }, $or: tokens(17) }),
+    ...ownAccountRights({ cluster, self: me, sol: usesSol }),
   ];
 }
 export { disc as anchorDiscriminator };

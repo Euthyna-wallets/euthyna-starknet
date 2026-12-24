@@ -18,7 +18,7 @@ import { roleRequestHash } from "../gate.mjs";
 import { payloadTargets } from "../role_payloads.mjs";
 import { checkApproval } from "../verify.mjs";
 import { decodeMessage } from "./solana.mjs";
-import { MINTS, PROGRAMS, SOLANA_TOKENS, ataAddress, nonceAddress } from "../protocols/solana.mjs";
+import { MARINADE, MINTS, ORCA, PROGRAMS, SOLANA_TOKENS, anchorDiscriminator, ataAddress, jupiterRoute, nonceAddress } from "../protocols/solana.mjs";
 import { hexToBytes } from "../bytes.mjs";
 
 export class EuthynaError extends Error {
@@ -83,6 +83,17 @@ export function requestHash(intent, r, about) {
   return `0x${digest.toString(16)}`;
 }
 
+const anchorHex = (data) => Array.from(data.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+/** An instruction that only touches the role's own accounts: its token accounts created, its SOL
+ *  wrapped in its own account, synced, closed back to it. */
+function ownSupport(i, me) {
+  const wsol = ataAddress(me, MINTS.SOL);
+  if (i.program === PROGRAMS.ata) return i.accounts[0] === me && i.accounts[2] === me && i.data[0] === 1;
+  if (i.program === PROGRAMS.system) return i.data[0] === 2 && i.accounts[0] === me && i.accounts[1] === wsol;
+  if (i.program === PROGRAMS.token) return (i.data[0] === 17 && i.accounts[0] === wsol) || (i.data[0] === 9 && i.accounts[0] === wsol && i.accounts[1] === me && i.accounts[2] === me);
+  return false;
+}
+
 /** The same, for a Solana request: the message the service built is read here, its instructions
  *  compared with the intent (the role's wallet pays and signs alone, its durable nonce comes first,
  *  the amount, the recipient's or its own token account), and the hash computed over it.
@@ -118,18 +129,42 @@ export function solanaRequestHash(intent, r, about) {
         if (t && le(last.data, 1) !== units(intent.amount, t.decimals)) wrong("the amount");
         if (before.some((i) => i.program !== PROGRAMS.ata || i.accounts[0] !== me || i.accounts[2] !== intent.to)) wrong("an extra instruction");
       }
-    } else if (intent.type === "swap") {
-      const route = rest.find((i) => i.program === PROGRAMS.jupiter);
-      if (!route) wrong("the swap");
-      const shared = route.accounts.length > 12;
-      const [authority, source, dest] = shared ? [route.accounts[2], route.accounts[3], route.accounts[6]] : [route.accounts[1], route.accounts[2], route.accounts[3]];
+    } else if (intent.type === "swap" && (intent.protocol === "orca" || cluster !== "solana")) {
+      // Orca: the role's own token accounts on both sides, exact input, the amount asked.
+      const swap = rest.find((i) => i.program === ORCA.program);
+      if (!swap || anchorHex(swap.data) !== anchorDiscriminator("swap")) wrong("the swap");
       const sell = mintOf(intent.sell);
       const buy = mintOf(intent.buy);
-      if (authority !== me || source !== ataAddress(me, sell) || dest !== ataAddress(me, buy)) wrong("the swap's accounts");
+      const [authority, ownA, ownB] = [swap.accounts[1], swap.accounts[3], swap.accounts[5]];
+      const mine = (a) => a === ataAddress(me, sell) || a === ataAddress(me, buy);
+      if (authority !== me || !mine(ownA) || !mine(ownB) || ownA === ownB) wrong("the swap's accounts");
+      const aToB = ownA === ataAddress(me, sell);
+      if (swap.data[40] !== 1 || swap.data[41] !== (aToB ? 1 : 0)) wrong("the swap's direction");
       const t = SOLANA_TOKENS[cluster]?.[intent.sell];
-      if (t && le(route.data, route.data.length - 19) !== units(intent.amount, t.decimals)) wrong("the amount sold");
-      if (route.data[route.data.length - 1] !== 0) wrong("a platform fee");
-      if (sell !== MINTS.SOL && buy !== MINTS.SOL && rest.some((i) => i.program === PROGRAMS.system)) wrong("SOL moved");
+      if (t && le(swap.data, 8) !== units(intent.amount, t.decimals)) wrong("the amount sold");
+      if (rest.some((i) => i !== swap && !ownSupport(i, me))) wrong("an extra instruction");
+    } else if (intent.type === "stake" || intent.type === "unstake") {
+      // Marinade: mSOL in the role's own account, SOL from (or back to) its wallet.
+      const m2 = rest.find((i) => i.program === MARINADE.program);
+      const own = ataAddress(me, MARINADE.msolMint);
+      const stake = intent.type === "stake";
+      if (!m2 || anchorHex(m2.data) !== anchorDiscriminator(stake ? "deposit" : "liquid_unstake") || m2.accounts[0] !== MARINADE.state) wrong(`the ${intent.type}`);
+      if (stake ? m2.accounts[6] !== me || m2.accounts[7] !== own : m2.accounts[5] !== own || m2.accounts[6] !== me || m2.accounts[7] !== me) wrong(`the ${intent.type}'s accounts`);
+      if (le(m2.data, 8) !== units(intent.amount, 9)) wrong("the amount");
+      if (rest.some((i) => i !== m2 && !ownSupport(i, me))) wrong("an extra instruction");
+    } else if (intent.type === "swap") {
+      // Jupiter: one route, read as its program reads it (one step, nothing after the fee byte).
+      const routes = rest.filter((i) => i.program === PROGRAMS.jupiter);
+      const plan = routes.length === 1 ? jupiterRoute(routes[0].data) : null;
+      if (!plan) wrong("the swap");
+      const route = routes[0];
+      const sell = mintOf(intent.sell);
+      const buy = mintOf(intent.buy);
+      if (route.accounts[1] !== me || route.accounts[2] !== ataAddress(me, sell) || route.accounts[3] !== ataAddress(me, buy) || ![ataAddress(me, buy), PROGRAMS.jupiter].includes(route.accounts[4])) wrong("the swap's accounts");
+      if (route.accounts[6] !== PROGRAMS.jupiter || plan.feeBps !== 0) wrong("a platform fee");
+      const t = SOLANA_TOKENS[cluster]?.[intent.sell];
+      if (t && plan.inAmount !== units(intent.amount, t.decimals)) wrong("the amount sold");
+      if (rest.some((i) => i !== route && !ownSupport(i, me))) wrong("an extra instruction");
     } else wrong(intent.type);
   }
   const hash = roleRequestHash({ chainId: about.chainId, gate: about.gate, leaf: about.leaf, payloadHash: BigInt(keccak256(r.solana.message)) });
