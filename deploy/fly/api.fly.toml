@@ -16,6 +16,9 @@ primary_region = "fra"
   EVM_RPC_84532 = "https://sepolia.base.org"
   EVM_RPC_421614 = "https://sepolia-rollup.arbitrum.io/rpc"
   BANK_VERIFICATION = "reliance"
+  # Solana: devnet served (mainnet once a live test with real SOL is done: SOLANA_RPC_MAINNET).
+  SOLANA_RPC_DEVNET = "https://api.devnet.solana.com"
+  SOLANA_CLUSTER = "solana-devnet"
 
 [mounts]
   source = "euthyna_data"
