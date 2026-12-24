@@ -235,6 +235,42 @@ MPC ed25519 key of the role's path; the role's `solanaWallets`). What it may do:
 - Not yet: Solana requests outside the rules are refused (no owners' approval), Token-2022 tokens,
   lending (Kamino) and perpetuals (Drift).
 
+## Outside the rules: the owners decide
+
+A member's request that its role does not allow is not lost: by default (`"outsideRules":
+"ask_owners"` in the role) it becomes an owners' proposal titled "<member> asks: …", with the checks
+that failed. The request waits in `awaiting_approval` (`proposalId`). It moves to `executed` when the
+owners approve it, and to `rejected` when they cancel it. A role with `"outsideRules": "refuse"`, or a
+request sent with `"escalate": false`, is refused at once instead. Events: `request.escalated`,
+`request.rejected`.
+
+## Bank account (Noah)
+
+The vault gets an IBAN at [Noah](https://docs.noah.com), the regulated partner that holds the euros.
+Euros sent to it arrive as EURC in the vault's own EVM wallet on Base (sandbox: `EURC_TEST` on Base
+Sepolia). Roles can then spend them like any token. Paying an IBAN is an intent like the others:
+
+```json
+{ "type": "bank_payout", "payee": "pay_… (a payee with an IBAN)", "amount": "500", "reference": "INV-12" }
+```
+
+Noah prices the payout and gives a single-use deposit address for exactly that amount from the
+vault's wallet. The proposal sends the EURC there, and Noah pays the euros to the IBAN. Members may
+ask for payouts too: since the deposit address changes each time, no role can allow it, so the
+owners approve each payout.
+
+| Endpoint | |
+|---|---|
+| `POST /v1/vaults/:vault/bank/onboarding { holder, companyName, country \| email }` | Noah's hosted KYB or KYC (`hostedUrl`); in the sandbox with `BANK_VERIFICATION=reliance`, a fictitious holder approved at once |
+| `POST /v1/vaults/:vault/bank/iban` | the IBAN, once the holder is approved; settles into the vault's wallet only (read from the vault, checked in Noah's answer) |
+| `GET /v1/vaults/:vault/bank` | verification, IBAN, transfers (`bank_deposit`, `settled_to_vault`, `received_from_vault`, `bank_payout`) |
+| `GET /v1/vaults/:vault/bank/rails` | payout rails: limits, delay, rate, fee on 100 |
+| `POST /v1/vaults/:vault/bank/simulate-deposit { amount }` | sandbox: a SEPA transfer arrives |
+| `POST /v1/vaults/:vault/payees { name, iban, holderType }` | a bank payee |
+
+Noah is a trusted third party for the euros, and a bank account ties the vault to its verified
+holder at Noah. It is opt-in, per vault.
+
 ## Owners and guardians: Ethereum, Bitcoin, Starknet, Solana, mailboxes
 
 | Kind | As an owner or guardian | Signs in | Approves |
@@ -372,7 +408,8 @@ transactions, with what it really brought. `status`: `waiting_owners`, `in_progr
    the agent runs: `POST /v1/vaults/:vault/pairings`.
    - `payments`: pays the `recipients` given, in the `tokens` given, within `budgetUsd` per
      `periodDays`.
-   - `trading`: swaps on Uniswap between the `tokens` given, within the budget.
+   - `trading`: swaps between the `tokens` given, within the budget: Uniswap on EVM chains, Jupiter
+     on Solana, Orca's pools on Solana devnet.
    - `role`: an existing `role`.
    - `assistant` (`read`, `propose`) and `admin` (`read`, `propose`, `manage`): an API key. Owners
      only.
@@ -407,7 +444,7 @@ address every 10 minutes.
 
 User tools:
 - `euthyna_role`, `euthyna_balances`;
-- `euthyna_swap`, `euthyna_swap_status`;
+- `euthyna_swap`, `euthyna_swap_status`, `euthyna_stake` (Solana: Marinade);
 - `euthyna_check`, `euthyna_send`, `euthyna_request`, `euthyna_requests`.
 
 Admin tools:
@@ -429,5 +466,6 @@ address (an owner confirms: `POST …/payees/:id/confirm` or `/reject`); resume 
 ## Not in this version
 
 - Typed-data requests by members (CoW orders, Hyperliquid actions). Owners can sign typed data.
-- Solana and Bitcoin intents. The SDK supports them; the API does not yet.
+- Owners' proposals on Solana and Bitcoin. The SDK supports them; the API does not yet. (Members'
+  requests on Solana are served: see "Roles on Solana".)
 - Passkey owners' sessions.
