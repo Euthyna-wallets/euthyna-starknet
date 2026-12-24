@@ -6,6 +6,7 @@
 //   status: waiting_owners | in_progress | done | refused | rejected | failed | reverted
 import { formatUnits } from "viem";
 import { UNISWAP } from "../protocols/evm.mjs";
+import { CLUSTER_NAMES, explorerOf } from "./solana.mjs";
 
 const lower = (x) => String(x ?? "").toLowerCase();
 const short = (a) => (a ? `${String(a).slice(0, 6)}…${String(a).slice(-4)}` : "?");
@@ -55,6 +56,9 @@ const stepLabel = (d, chain) => {
 
 function describe(steps, chain, nameOf = () => null) {
   const d = steps[0].details ?? {};
+  // A Solana swap (Jupiter) is one transaction: what it sold and the least it buys.
+  if (d.type === "swap" && d.sell && d.buy) return { kind: "swap", sell: { symbol: d.sell.symbol, amount: d.sell.amount }, buy: { symbol: d.buy.symbol, amount: null, minimum: d.buy.minimum }, title: `${readable(d.sell.amount)} ${d.sell.symbol} → ${d.buy.symbol}` };
+  if (d.type === "nonce_setup") return { kind: "call", title: "Durable nonce (set up once)", to: { address: d.nonce ?? null, name: null } };
   const swap = swapIn(steps, chain);
   if (swap) return { kind: "swap", ...swap, title: `${readable(swap.sell.amount ?? "?")} ${swap.sell.symbol} → ${swap.buy.amount ? `${readable(swap.buy.amount)} ` : ""}${swap.buy.symbol}` };
   if (steps.length > 1) return { kind: "batch", title: `${steps.length} transactions` };
@@ -89,10 +93,11 @@ export function transactionsOf({ requests, members, payments, chains, nameOf = (
   const out = [];
   for (const [id, list] of groups) {
     const steps = list.sort((a, b) => (a.batch?.index ?? 0) - (b.batch?.index ?? 0));
-    const chain = chains[Number(steps[0].transaction?.chainId)];
+    const cluster = steps[0].solana?.cluster ?? null;
+    const chain = cluster ? { id: cluster, name: CLUSTER_NAMES[cluster] ?? cluster } : chains[Number(steps[0].transaction?.chainId)];
     const status = statusOf(steps);
     const doneAt = steps.map((s) => s.settled?.at).filter(Boolean).sort().at(-1) ?? null;
-    const link = (s) => (s.transactionHash && chain?.explorer ? `${chain.explorer}/tx/${s.transactionHash}` : null);
+    const link = (s) => (!s.transactionHash ? null : cluster ? explorerOf(cluster, s.transactionHash) : chain?.explorer ? `${chain.explorer}/tx/${s.transactionHash}` : null);
     const what = describe(steps, chain);
     const main = steps.find((s) => LABEL[fnOf(s.details)] === "Swap") ?? steps.at(-1);
     out.push({

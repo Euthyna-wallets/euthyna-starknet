@@ -10,7 +10,10 @@ import { erc20Abi, formatUnits, keccak256, serializeTransaction } from "viem";
 import * as g from "../gate.mjs";
 import * as sh from "../shielded.mjs";
 import * as v from "../vault.mjs";
-import { checkCall, feeCharge } from "../permissions/evaluate.mjs";
+import { checkCall, checkSolana, feeCharge, priceIn } from "../permissions/evaluate.mjs";
+import { PROGRAMS as SOLANA_PROGRAMS, isSolana, keyBytes as solanaKey } from "../protocols/solana.mjs";
+import { decodeMessage, explorerOf, feeOf } from "./solana.mjs";
+import { bytesToHex, hexToBytes } from "../bytes.mjs";
 import { payloadTargets } from "../role_payloads.mjs";
 import { verifyStark, ownerIdentity } from "./auth.mjs";
 import * as btc from "../bitcoin_owner.mjs";
@@ -107,8 +110,9 @@ export class VaultApi {
    * `relayer`: { expect, done }; `boxKey`: the service's own box key (always a recipient, so the
    * service can rebuild a vault from the chain); `solana`: cluster name of the vaults' Solana wallet.
    */
-  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, prices = null, bank = null, solana = "solana-devnet", starknet = null, fetchAbi = (chain, address) => contractAbi(chain, address, { raw: true }), now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, prices, bank, solana, starknet, fetchAbi, now, log });
+  /** `solanaApi`: SolanaService (api/solana.mjs): roles on Solana clusters. */
+  constructor({ store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, prices = null, bank = null, solana = "solana-devnet", solanaApi = null, starknet = null, fetchAbi = (chain, address) => contractAbi(chain, address, { raw: true }), now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { store, events, intents, chains, shielded, wallets, gate, relayer, boxKey, prices, bank, solana, solanaApi, starknet, fetchAbi, now, log });
     shielded.onPublished = (p, next) => this.published(p, next);
     shielded.onFailed = (p) => this.failed(p);
     shielded.beforeExecute = (p) => this.nonceCheck(p);
@@ -210,8 +214,10 @@ export class VaultApi {
     const vaultId = state.id;
     const secret = this.walletSecretOf(state, index);
     const evm = await this.wallets.address(v.walletPath({ vault: vaultId, walletSecret: secret, domain: 0n, chain: 1 }), 0n);
+    // The same secret on every chain: the account's Solana wallet is the one its roles on the
+    // account's wallet act on.
     const sol = await this.wallets
-      .address(v.walletPath({ vault: vaultId, walletSecret: v.walletSecret({ seed: state.seed, chain: this.solana, index }), domain: 1n, chain: this.solana }), 1n)
+      .address(v.walletPath({ vault: vaultId, walletSecret: secret, domain: 1n, chain: this.solana }), 1n)
       .catch(() => null);
     return { evm: evm.address ?? evm, ...(sol ? { solana: sol.address ?? sol, solanaCluster: this.solana } : {}) };
   }
@@ -724,7 +730,7 @@ export class VaultApi {
   }
 
   contextOf(doc, role, spec) {
-    return { self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, reference: spec.limits?.reference ?? {}, tokens: spec.tokens ?? {}, payee: (id) => this.usablePayee(doc.id, id).address };
+    return { self: role.wallet.address, chains: this.chains, prices: spec.limits?.prices ?? {}, reference: spec.limits?.reference ?? {}, tokens: spec.tokens ?? {}, payee: (id) => this.usablePayee(doc.id, id).address, solanaSelf: (cluster) => role.wallet?.solana?.[cluster] ?? null };
   }
 
   compile(doc, role, spec) {
@@ -736,6 +742,16 @@ export class VaultApi {
    *  price the owners set stays theirs; none found is said when the role is compiled. */
   async priced(doc, role, spec) {
     const tokens = structuredClone(spec.tokens ?? {});
+    // Solana: the role's wallet on each cluster it uses, and the decimals of mints named by address.
+    for (const p of spec.permissions ?? []) {
+      if (!isSolana(p.chain)) continue;
+      if (!this.solanaApi) throw bad(`${p.chain}: no Solana on this service`);
+      await this.roleSolana(doc, role, String(p.chain));
+      for (const s of [p.tokens, p.params?.tokensIn, p.params?.tokensOut].flat().filter(Boolean)) {
+        const t = await this.solanaApi.token(String(p.chain), s).catch(() => null);
+        if (t && !t.native && !t.stable && t.symbol?.endsWith("…")) (tokens[p.chain] ??= {})[s] = { symbol: t.symbol, decimals: t.decimals };
+      }
+    }
     await Promise.all(foreignTokens(spec, this.chains).map(async ({ chainId, address }) => {
       (tokens[chainId] ??= {})[address.toLowerCase()] = await this.intents.tokenInfo(chainId, address);
     }));
@@ -805,7 +821,7 @@ export class VaultApi {
     const members = this.members(role.vaultId, { role: role.id });
     return {
       id: role.id, vaultId: role.vaultId, name: role.name, description: role.description, status: role.status, version: role.version, liveVersion: role.liveVersion,
-      wallet: role.wallet.address, separateWallet: role.wallet.index !== 0,
+      wallet: role.wallet.address, separateWallet: role.wallet.index !== 0, solanaWallets: role.wallet.solana ?? {},
       draft: role.draft, live: role.live, changes: diffSpecs(role.live, role.draft),
       permissions: compiled ? describe(compiled.permissions) : [], compileError: error,
       // null: no cap of its own, the budget is the limit (it counts network fees and coins sent too).
@@ -879,7 +895,7 @@ export class VaultApi {
     const inWindow = note && nowS < BigInt(note.windowStart) + period;
     return {
       id: m.id, vaultId: m.vaultId, roleId: m.roleId, role: role?.name ?? null, name: m.name, kind: m.kind, status: m.status, publicKey: hex(m.publicKey),
-      wallet: role?.wallet.address ?? null,
+      wallet: role?.wallet.address ?? null, solanaWallets: role?.wallet.solana ?? {},
       budget: m.leaf ? { limitUsd: usd(m.leaf.policy.budget.limit), spentUsd: inWindow ? usd(note.spent) : "0", periodDays: Number(period) / 86400, resetsAt: inWindow ? iso(BigInt(note.windowStart) + period) : null } : null,
       expiresAt: m.leaf ? iso(m.leaf.policy.expiresAt) : null, createdAt: m.createdAt, activatedAt: m.activatedAt ?? null, lastRequestAt: m.lastRequestAt ?? null,
     };
@@ -998,6 +1014,7 @@ export class VaultApi {
     if (m.status !== "active") throw unprocessable("member_inactive", `member ${m.status}`);
     const doc = this.vault(m.vaultId);
     const role = this.store.get("roles", m.roleId);
+    if (isSolana((body.intent ?? body).chain)) return this.createSolanaRequest(m, doc, role, body);
     const { intent, bank } = await this.bankIntent(doc, body.intent ?? body);
     const from = role.wallet.address;
     const { tx, view } = await this.intents.build(doc.id, intent, { from, minNonce: this.nextNonce(from, Number(intent.chain ?? intent.transaction?.chainId)) });
@@ -1068,6 +1085,7 @@ export class VaultApi {
   async runGroup(ids) {
     if (ids.length > (this.groupMax ?? Infinity)) return this.runHalves(ids);
     const reqs = ids.map((id) => this.request(id));
+    if (reqs[0].solana) return this.runSolana(reqs[0]);
     const m = this.store.get("members", reqs[0].memberId);
     const set = (id, patch) => this.store.update("requests", id, patch);
     const txs = reqs.map((r) => txFromJson(r.transaction));
@@ -1332,7 +1350,9 @@ export class VaultApi {
     await Promise.all(open.map(async (r) => {
       this.settling.add(r.id);
       try {
-        const { status, transfers } = await receiptOf(this.intents, { chainId: Number(r.transaction.chainId), hash: r.transactionHash, wallet: r.from });
+        const { status, transfers } = r.solana
+          ? await this.solanaApi.receipt(r.solana.cluster, r.transactionHash, r.from).then((x) => ({ ...x, status: x.status === "failed" ? "reverted" : x.status }))
+          : await receiptOf(this.intents, { chainId: Number(r.transaction.chainId), hash: r.transactionHash, wallet: r.from });
         if (status === "pending") return;
         this.store.update("requests", r.id, { settled: { status, transfers, at: new Date(this.now()).toISOString() } });
         if (status === "reverted") this.events.emit(r.vaultId, "transaction.reverted", { request: r.id, member: r.memberId, transactionHash: r.transactionHash });
@@ -1340,6 +1360,159 @@ export class VaultApi {
         this.settling.delete(r.id);
       }
     }));
+  }
+
+  // ------------------------------------------------------------------ Solana (roles)
+
+  /** The role's wallet on a Solana cluster (an MPC ed25519 key of its path), found once. */
+  async roleSolana(doc, role, cluster) {
+    const have = role.wallet?.solana?.[cluster];
+    if (have) return have;
+    const path = v.walletPath({ vault: doc.state.id, walletSecret: this.walletSecretOf(doc.state, role.wallet.index), domain: 1n, chain: cluster });
+    const w = await this.wallets.address(path, 1n);
+    const address = w.address ?? w;
+    role.wallet = { ...role.wallet, solana: { ...(role.wallet.solana ?? {}), [cluster]: address } };
+    if (this.store.get("roles", role.id)) this.store.update("roles", role.id, (r) => ({ wallet: { ...r.wallet, solana: { ...(r.wallet.solana ?? {}), [cluster]: address } } }));
+    return address;
+  }
+
+  /** Every check the proof makes on a Solana message: each instruction (compute budget aside) is
+   *  allowed by a permission of the role, in order; the fees and what leaves count in the budget. */
+  checkSolana(doc, role, { message, cluster, leaf, spec, prices, now }) {
+    const { permissions, policy } = leaf ? { permissions: leaf.permissions, policy: leaf.policy } : this.compile(doc, role, spec);
+    const checks = [];
+    const add = (ok, label, detail) => checks.push({ ok, label, detail: detail ?? null });
+    const nowS = BigInt(now ?? Math.floor(this.now() / 1000));
+    const worth = prices ?? policy.prices.map((p) => BigInt(p.reference));
+    add(nowS <= BigInt(policy.expiresAt), "Role valid", `until ${iso(policy.expiresAt)}`);
+    const rule = policy.chains.find((c) => String(c.id) === cluster);
+    add(Boolean(rule), "Network allowed", cluster);
+    const msg = decodeMessage(hexToBytes(message));
+    const keyHex = (b58) => `0x${bytesToHex(solanaKey(b58))}`;
+    const indexes = [];
+    let charged = 0n;
+    for (const ix of msg.instructions) {
+      if (ix.program === SOLANA_PROGRAMS.computeBudget) continue;
+      const one = { program: keyHex(ix.program), accounts: ix.accounts.map(keyHex), data: `0x${bytesToHex(ix.data)}` };
+      let found = null;
+      let why = null;
+      permissions.forEach((p, i) => {
+        if (found || p.kind !== "solana" || p.cluster !== cluster) return;
+        const r = checkSolana(p, one, { prices: worth });
+        if (r.ok) found = { i, p, charged: r.charged ?? 0n };
+        else if (r.reason !== "FUNCTION_NOT_ALLOWED" && !why) why = { p, reason: r.reason };
+      });
+      if (found) {
+        indexes.push(found.i);
+        charged += found.charged;
+        add(true, `Allowed by ${found.p.label}`);
+      } else add(false, why ? `Parameters allowed by ${why.p.label}` : "Instruction allowed", why?.reason ?? `${short(ix.program)} ${bytesToHex(ix.data.slice(0, 8))}`);
+    }
+    const coin = rule ? worth[Number(rule.native)] : 0n;
+    const fee = feeOf(msg);
+    charged += coin ? priceIn(fee, coin, 9) : 0n;
+    if (indexes.length && checks.every((c) => c.ok)) {
+      const note = leaf?.note;
+      const rolled = !note || nowS >= BigInt(note.windowStart) + BigInt(policy.budget.period);
+      const spent = rolled ? 0n : BigInt(note.spent);
+      add(spent + charged <= BigInt(policy.budget.limit), "Within the budget", `${note ? `$${usd(spent)} + ` : ""}$${usd(charged)} ≤ $${usd(policy.budget.limit)}`);
+    }
+    return { allowed: checks.every((c) => c.ok), checks, permissions: indexes, chargedUsd: usd(charged), charged };
+  }
+
+  /** A member's Solana request: the message its role's wallet signs (the wallet's durable nonce is
+   *  created first, once: then `setup`), checked as the proof will. */
+  async createSolanaRequest(m, doc, role, body) {
+    if (!this.solanaApi) throw new ApiError(404, "not_found", "no Solana on this service");
+    const intent = body.intent ?? body;
+    const cluster = this.solanaApi.cluster(String(intent.chain));
+    const wallet = await this.roleSolana(doc, role, cluster);
+    const nonce = await this.solanaApi.nonce(cluster, wallet);
+    if (!nonce.value) {
+      // Created already, not visible yet: the cluster confirms it in a few seconds.
+      const fresh = this.store.list("requests", (x) => x.from === wallet && x.solana?.setup && ["queued", "proving", "published", "executed"].includes(x.status) && Date.parse(x.createdAt) > this.now() - 180_000);
+      if (fresh.length) throw conflict("this wallet's durable nonce is being created: ask again in a few seconds");
+    }
+    const built = nonce.value ? await this.solanaApi.build(cluster, wallet, intent, nonce) : await this.solanaApi.nonceSetup(cluster, wallet);
+    const r = this.checkSolana(doc, role, { message: built.message, cluster, leaf: m.leaf, prices: await this.pricesOf(m.leaf.policy) });
+    const { digest } = payloadTargets({ solana: { cluster, message: built.message } });
+    const signingHash = g.roleRequestHash({ chainId: await this.gate.chainId(), gate: this.gate.address, leaf: m.leaf.leaf, payloadHash: digest });
+    const req = {
+      id: newId("req"), vaultId: doc.id, memberId: m.id, roleId: role.id, from: wallet,
+      solana: { cluster, message: built.message, permissions: r.permissions, setup: Boolean(built.setup) },
+      details: built.view, note: body.note ?? null, checks: r.checks, chargedUsd: r.chargedUsd, charged: r.charged,
+      status: r.allowed ? "awaiting_signature" : "refused", reason: r.allowed ? null : whyNot(r.checks) ?? "refused",
+      signingHash: hex(signingHash), createdAt: new Date(this.now()).toISOString(),
+      ...(built.setup ? { setup: true, next: "This wallet's durable nonce first (once): sign this request; once it is executed, ask again." } : {}),
+    };
+    if (body.dryRun) return requestView(req, this.chains);
+    this.store.put("requests", req);
+    this.store.update("members", m.id, { lastRequestAt: req.createdAt });
+    this.events.emit(doc.id, r.allowed ? "request.created" : "request.refused", { request: req.id, member: m.id, reason: req.reason });
+    if (r.allowed && body.signature && !built.setup) return this.signRequest(m, req.id, body.signature);
+    return requestView(req, this.chains);
+  }
+
+  /** A Solana request, proved alone: its budget note, its permissions (one per instruction), then
+   *  NEAR signs the message and the relayer sends it. */
+  async runSolana(r) {
+    const set = (patch) => this.store.update("requests", r.id, patch);
+    const m = this.store.get("members", r.memberId);
+    let key = null;
+    let ran = null;
+    const refuse = (step) => {
+      set({ status: "refused", reason: whyNot(step.checks) ?? "refused", checks: step.checks });
+      this.events.emit(m.vaultId, "request.refused", { request: r.id, member: m.id });
+      return false;
+    };
+    const published = async (transactionHash) => {
+      this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, note: ran.note, next: null } }));
+      const starknetBlock = transactionHash ? (await this.gate.blockOf?.(transactionHash).catch(() => null)) ?? null : null;
+      set({ status: "published", starknetTransaction: transactionHash, starknetBlock, requestKey: key, chargedUsd: ran.step.chargedUsd });
+      this.relayer.poll?.({ background: true })?.catch?.(() => {});
+      return true;
+    };
+    try {
+      if (m.status !== "active") throw new Error(`member ${m.status}`);
+      const leaf = await this.settledLeaf(m);
+      const doc = this.vault(m.vaultId);
+      const role = this.store.get("roles", m.roleId);
+      const { cluster, message } = r.solana;
+      const first = this.checkSolana(doc, role, { message, cluster, leaf, prices: await this.pricesOf(leaf.policy) });
+      if (!first.allowed) return refuse(first);
+      set({ status: "proving" });
+      const tree = g.permissionTree(leaf.permissions);
+      const chainId = await this.gate.chainId();
+      const salt = g.randomSalt();
+      const path = v.walletPath({ vault: doc.state.id, walletSecret: leaf.walletSecret, domain: 1n, chain: cluster });
+      key = this.relayer.expect({ path, domain: 1n, foreign: { solanaMessage: hexToBytes(message), cluster } }).key;
+      const build = async ({ now: at, block }) => {
+        const [roles, prices] = await Promise.all([this.gate.roleTree(), this.pricesOf(leaf.policy, block)]);
+        const step = this.checkSolana(doc, role, { message, cluster, leaf, prices, now: at });
+        if (!step.allowed) throw Object.assign(new Error("refused"), { solanaStep: step });
+        const note = g.nextBudgetNote({ note: leaf.note, period: leaf.policy.budget.period, limit: leaf.policy.budget.limit, amount: step.charged, now: at, newSalt: salt });
+        ran = { step, note };
+        this.store.update("members", m.id, (x) => ({ leaf: { ...x.leaf, next: note } }));
+        return [g.roleRequest({ chainId, gate: this.gate.address, role: { vault: doc.state.id, publicKey: leaf.publicKey, policy: leaf.policy, walletSecret: leaf.walletSecret, roleSecret: leaf.roleSecret, epoch: leaf.epoch }, index: leaf.index, tree: roles, payload: { solana: { cluster, message } }, note: leaf.note, newSalt: salt, permission: step.permissions.map((i) => tree.witness(i)), signature: r.signature })];
+      };
+      const { transactionHash } = await this.gate.submitMany(build);
+      return await published(transactionHash);
+    } catch (e) {
+      if (key) this.relayer.pending?.delete(key);
+      if (e.solanaStep) return refuse(e.solanaStep);
+      if (ran && !e.fromProver && (await this.noteOnChain(m.leaf, ran.note))) return published(null);
+      set({ status: "failed", reason: String(e.message).slice(0, 300) });
+      this.events.emit(m.vaultId, "request.failed", { request: r.id, member: m.id, reason: String(e.message).slice(0, 200) });
+      return false;
+    }
+  }
+
+  /** A member's balances: its wallet on each EVM chain, and on each Solana cluster its role uses. */
+  async memberBalances(m, chain) {
+    const role = this.store.get("roles", m.roleId);
+    const evm = chain && isSolana(chain) ? [] : await this.balancesOf(role.wallet.address, chain);
+    const sol = this.solanaApi ? await Promise.all(Object.entries(role.wallet.solana ?? {}).filter(([c]) => !chain || c === chain).map(([c, a]) => this.solanaApi.balances(c, a).catch(() => null))) : [];
+    return [...evm, ...sol.filter(Boolean)];
   }
 
   // ------------------------------------------------------------------ swaps
@@ -1351,6 +1524,7 @@ export class VaultApi {
 
   requestReceipt(member, id) {
     const r = this.request(id, { memberId: member.id });
+    if (r.solana) return this.solanaApi.receipt(r.solana.cluster, r.transactionHash, r.from).then((x) => ({ ...x, status: x.status === "failed" ? "reverted" : x.status }));
     return receiptOf(this.intents, { chainId: Number(r.transaction.chainId), hash: r.transactionHash, wallet: r.from });
   }
 
@@ -1371,9 +1545,14 @@ export class VaultApi {
       const m = this.store.get("members", r.memberId);
       const doc = this.store.get("vaults", r.vaultId);
       if (!m?.leaf || !doc) continue;
-      const tx = txFromJson(r.transaction);
-      const path = v.walletPath({ vault: doc.state.id, walletSecret: m.leaf.walletSecret, domain: 0n, chain: tx.chainId });
-      this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx }, after: r.after });
+      if (r.solana) {
+        const path = v.walletPath({ vault: doc.state.id, walletSecret: m.leaf.walletSecret, domain: 1n, chain: r.solana.cluster });
+        this.relayer.expect({ path, domain: 1n, foreign: { solanaMessage: hexToBytes(r.solana.message), cluster: r.solana.cluster } });
+      } else {
+        const tx = txFromJson(r.transaction);
+        const path = v.walletPath({ vault: doc.state.id, walletSecret: m.leaf.walletSecret, domain: 0n, chain: tx.chainId });
+        this.relayer.expect({ path, domain: 0n, foreign: { evmTx: tx }, after: r.after });
+      }
       // The relayer looks again from the request's block.
       const block = r.starknetBlock ?? (await this.gate.blockOf?.(r.starknetTransaction).catch(() => null));
       if (block !== null && block !== undefined) this.relayer.cursor = Math.min(this.relayer.cursor ?? block, block);
@@ -1444,6 +1623,7 @@ const txFromJson = (t) => ({ chainId: t.chainId, nonce: t.nonce, to: t.to, value
 function requestView(r, chains) {
   const chain = chains[Number(r.transaction?.chainId)];
   const { charged: _c, requestKey: _k, signature: _s, ...rest } = r;
+  if (r.solana) return { ...rest, explorer: r.transactionHash ? explorerOf(r.solana.cluster, r.transactionHash) : null };
   return { ...rest, explorer: r.transactionHash && chain?.explorer ? `${chain.explorer}/tx/${r.transactionHash}` : null };
 }
 
