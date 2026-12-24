@@ -10,6 +10,7 @@ import { erc20Abi, formatUnits, keccak256, serializeTransaction } from "viem";
 import * as g from "../gate.mjs";
 import * as sh from "../shielded.mjs";
 import * as v from "../vault.mjs";
+import * as box from "../state_box.mjs";
 import { checkCall, checkSolana, feeCharge, priceIn } from "../permissions/evaluate.mjs";
 import { PROGRAMS as SOLANA_PROGRAMS, isSolana, keyBytes as solanaKey } from "../protocols/solana.mjs";
 import { decodeMessage, explorerOf, feeOf } from "./solana.mjs";
@@ -443,6 +444,8 @@ export class VaultApi {
   }
 
   async propose(vaultId, { action, foreign, meta, after }) {
+    // Never on a state used up elsewhere: the chain's newest first.
+    if (!after) await this.catchUp(vaultId).catch((e) => { if (e instanceof ApiError) throw e; this.log(`catch-up of ${vaultId}: ${e.message}`); });
     const doc = this.vault(vaultId);
     const state = after ? meta.predictedState : doc.state;
     const out = await this.shielded.propose({ state, action, foreign, after, meta: { ...meta, predictedState: undefined } });
@@ -604,8 +607,12 @@ export class VaultApi {
     if (applied) this.events.emit(vaultId, "owners.changed", { proposal: p.id, ...(p.action.ApplyRecovery ? { recovery: true } : {}) });
     if (p.action.ProposeRecovery) this.events.emit(vaultId, "recovery.started", { proposal: p.id, appliesAt: iso(next.recoveryAfter) });
     // Other proposals on the old state can no longer run: they come back on the new one, to approve again.
+    await this.rebase(vaultId, old, next, p.id);
+  }
+
+  async rebase(vaultId, old, next, except = null) {
     for (const q of [...this.shielded.proposals.values()]) {
-      if (q.id === p.id || q.commitment !== old || !["pending", "approved", "failed"].includes(q.status)) continue;
+      if (q.id === except || q.commitment !== old || !["pending", "approved", "failed"].includes(q.status)) continue;
       const chained = q.after !== undefined;
       this.shielded.drop(q.id, "stale", { reason: "the vault changed since: approve the new proposal" });
       if (chained || q.action.ApplyConfig || q.action.ApplyRecovery || !this.stillMakesSense(q.action, next)) continue;
@@ -631,6 +638,32 @@ export class VaultApi {
   failed(p) {
     const vaultId = hex(p.state.id);
     this.events.emit(vaultId, "proposal.failed", { proposal: p.id, error: p.error });
+    // Its state was used up elsewhere (an owner acting alone): catch up, it comes back on the new one.
+    if (/STATE_SPENT/.test(String(p.error ?? ""))) this.catchUp(vaultId).catch((e) => this.log(`catch-up of ${vaultId}: ${e.message}`));
+  }
+
+  /** The account moved on outside this service (an owner acting alone, exit/ in docs/EXIT.md): the
+   *  newest state sealed for the service's key, read from the chain, becomes the vault's, and the
+   *  proposals on the old one come back on it, to approve again. Nothing while the vault's state is
+   *  still the chain's. */
+  async catchUp(vaultId) {
+    const chain = this.shielded.starknet;
+    const doc = this.store.get("vaults", vaultId);
+    if (!doc?.state || !chain?.isSpent || !chain.stateEvents || !this.boxKey) return null;
+    if (!(await chain.isSpent(sh.stateNullifier(doc.state)))) return null;
+    const { events } = await chain.stateEvents();
+    const opened = await box.syncVault({ events, boxKey: this.boxKey, isSpent: (nf) => chain.isSpent(nf), isState: (c) => chain.isState(c) });
+    const found = opened.find((s) => BigInt(s.state.id) === BigInt(doc.state.id));
+    if (!found || BigInt(found.state.nonce) <= BigInt(doc.state.nonce)) throw conflict("this account moved on outside the service, in a state not sealed for it: the owner who acted alone must keep the service among its readers (docs/EXIT.md)");
+    const next = found.state;
+    const old = doc.commitment;
+    const patch = { state: next, commitment: sh.stateCommitment(next) };
+    if (BigInt(next.change) === 0n) patch.pendingChange = null;
+    if (BigInt(next.recovery) === 0n) patch.pendingRecovery = null;
+    this.store.update("vaults", vaultId, patch);
+    this.log(`vault ${vaultId}: moved on outside the service, now at change #${next.nonce}`);
+    await this.rebase(vaultId, old, next);
+    return next;
   }
 
   async applyEffects(p) {
