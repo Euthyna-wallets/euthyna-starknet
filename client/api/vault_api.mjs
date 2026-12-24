@@ -751,6 +751,11 @@ export class VaultApi {
         const t = await this.solanaApi.token(String(p.chain), s).catch(() => null);
         if (t && !t.native && !t.stable && t.symbol?.endsWith("…")) (tokens[p.chain] ??= {})[s] = { symbol: t.symbol, decimals: t.decimals };
       }
+      // Orca pools given by address: their mints, read on chain.
+      for (const a of p.protocol === "orca" ? p.params?.pools ?? [] : []) {
+        const pool = await this.solanaApi.whirlpool(String(p.chain), a);
+        (tokens[p.chain] ??= {})[a] = { mintA: pool.mintA, mintB: pool.mintB };
+      }
     }
     await Promise.all(foreignTokens(spec, this.chains).map(async ({ chainId, address }) => {
       (tokens[chainId] ??= {})[address.toLowerCase()] = await this.intents.tokenInfo(chainId, address);

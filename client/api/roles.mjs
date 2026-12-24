@@ -45,7 +45,9 @@ export const PROTOCOLS = [
   { id: "ethena", logo: "ethena", name: "Ethena (sUSDe)", category: "yield", chains: [1], params: {}, functions: ["deposit", "cooldown", "unstake"] },
   { id: "across", logo: "across", name: "Across", category: "bridge", chains: [1, 8453, 42161], params: { tokens: "symbols", destinations: "chain ids" }, functions: ["deposit", "depositV3", "approve (spoke)"], note: "Delivers only to this account's own address on the destination chain." },
   { id: "cctp", logo: "circle-cctp", name: "CCTP (Circle)", category: "bridge", chains: [1, 8453, 42161], params: { destinations: "chain ids" }, functions: ["depositForBurn", "approve"], note: "USDC minted only to this account's own address." },
-  { id: "jupiter", logo: "jupiter", name: "Jupiter", category: "swap", chains: ["solana"], params: { tokensIn: "symbols or mints", tokensOut: "symbols or mints" }, functions: ["route", "shared accounts route", "create own token account", "wrap / unwrap SOL"], note: "Solana mainnet. The output lands in the role's own token accounts; no platform fee." },
+  { id: "orca", logo: "orca", name: "Orca Whirlpools", category: "swap", chains: ["solana", "solana-devnet"], params: { tokensIn: "symbols or mints" }, functions: ["swap (exact input)", "create own token account", "wrap / unwrap SOL"], note: "On the cluster's known pools (SOL/USDC; on devnet SOL/devUSDC). Both token accounts are the role's own: the output can only land there." },
+  { id: "marinade", logo: "marinade", name: "Marinade", category: "staking", chains: ["solana", "solana-devnet"], params: {}, functions: ["stake SOL for mSOL", "liquid unstake mSOL"], note: "mSOL in the role's own account; SOL staked counts in the budget." },
+  { id: "jupiter", logo: "jupiter", name: "Jupiter", category: "swap", chains: ["solana"], params: { tokensIn: "symbols or mints", tokensOut: "symbols or mints" }, functions: ["route (direct, on Raydium, Meteora or Orca)", "create own token account", "wrap / unwrap SOL"], note: "Solana mainnet. Direct routes, read where Jupiter reads them; the output lands in the role's own token accounts; no platform fee." },
   { id: "cow", logo: "cowswap", name: "CoW Swap", category: "swap", chains: [1, 8453, 42161], params: { tokensIn: "symbols", tokensOut: "symbols" }, available: false, note: "Signed orders: typed-data requests come next." },
   { id: "hyperliquid", logo: "hyperliquid", name: "Hyperliquid", category: "perps", chains: ["hyperliquid"], params: { agents: "addresses" }, available: false, note: "Signed actions: typed-data requests come next." },
 ];
@@ -114,7 +116,9 @@ export function makeContext({ self, chains, payee = () => null, prices = {}, ref
   };
   /** SOL, the fees of every Solana transaction (and SOL sent). */
   const solNative = (cluster) => priceIndex({ key: "SOL/USD", feed: "SOL/USD", chainId: cluster, address: null, decimals: 9 }, "SOL");
-  return { self, token, tokensOf, find, payee, native, book, symbolOf: (chainId) => chains?.[chainId]?.symbol ?? "ETH", solToken, solNative, solanaSelf };
+  /** An Orca pool given by address: its mints, read on chain when the role was made. */
+  const solanaPool = (cluster, address) => (tokens?.[cluster]?.[address]?.mintA ? tokens[cluster][address] : null);
+  return { self, token, tokensOf, find, payee, native, book, symbolOf: (chainId) => chains?.[chainId]?.symbol ?? "ETH", solToken, solNative, solanaSelf, solanaPool };
 }
 
 /** Tokens a role names by address, outside the catalog: `[{ chainId, address }]`. */
@@ -230,6 +234,19 @@ function compileSolana(p, ctx, source) {
     for (const r of recipients) if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(String(r))) throw bad(`transfer: ${r} is not a Solana wallet (base58)`);
     return tag(sol.solanaTransfers({ cluster, self: me, tokens, recipients }));
   }
+  if (p.protocol === "orca") {
+    // The pools: the cluster's known ones, or by address (read on chain when the role is made).
+    const addresses = p.params?.pools?.length ? p.params.pools : Object.keys(sol.ORCA.pools[cluster] ?? {});
+    const pools = addresses.map((a) => {
+      const known = sol.ORCA.pools[cluster]?.[a] ?? ctx.solanaPool(cluster, a);
+      if (!known) throw bad(`orca: pool ${a} unknown on ${cluster}`);
+      return { address: a, mintA: known.mintA, mintB: known.mintB };
+    });
+    const tokensIn = (p.params?.tokensIn ?? []).map((s) => ctx.solToken(cluster, s));
+    if (!tokensIn.length) throw bad("orca.tokensIn: the tokens it may sell");
+    return tag(sol.orca({ cluster, self: me, pools, tokensIn }));
+  }
+  if (p.protocol === "marinade") return tag(sol.marinade({ cluster, self: me, sol: { price: ctx.solNative(cluster) } }));
   if (p.protocol === "jupiter") {
     if (cluster !== "solana") throw bad("Jupiter: on Solana mainnet only");
     const list = (x, what) => {
@@ -244,7 +261,7 @@ function compileSolana(p, ctx, source) {
     });
     return tag(sol.jupiter({ cluster, self: me, tokensIn, tokensOut }));
   }
-  throw bad(`permissions[${source}]: on Solana, a "transfer" or the "jupiter" protocol`);
+  throw bad(`permissions[${source}]: on Solana, a "transfer", or the "jupiter", "orca" or "marinade" protocol`);
 }
 
 /** One JSON permission -> permission leaves (each with `label` and `source`: its index). */

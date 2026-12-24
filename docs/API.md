@@ -202,59 +202,38 @@ MPC ed25519 key of the role's path; the role's `solanaWallets`). What it may do:
 ```json
 { "type": "transfer", "chain": "solana-devnet", "tokens": ["SOL", "USDC"], "recipients": ["<base58 wallet>"] }
 { "protocol": "jupiter", "chain": "solana", "params": { "tokensIn": ["USDC", "SOL"], "tokensOut": ["USDC", "SOL"] } }
+{ "protocol": "orca", "chain": "solana-devnet", "params": { "tokensIn": ["SOL", "devUSDC"], "pools": ["<pool address> (default: the cluster's known pools)"] } }
+{ "protocol": "marinade", "chain": "solana-devnet" }
 ```
+
+| Protocol | Clusters | What the role may do |
+|---|---|---|
+| Jupiter | mainnet | direct routes (one AMM: Raydium, Raydium CLMM / CP, Meteora DLMM / DAMM v2, Orca Whirlpool), into its own token accounts, no platform fee |
+| Orca Whirlpools | mainnet, devnet | exact-input swaps on the listed pools, both token accounts its own |
+| Marinade | mainnet, devnet | stake SOL for mSOL into its own account, liquid unstake mSOL back to its wallet |
 
 - The proof reads each instruction: its program, its data, its accounts by position. SOL goes by
   system transfers to the listed wallets; tokens by `TransferChecked` from the role's own token
-  account to theirs (created by the role when missing). A Jupiter route's output lands in the role's
-  own token accounts, its user is the role's wallet, and no platform fee account takes a share; SOL
-  is wrapped and unwrapped in the role's own account.
+  account to theirs (created by the role when missing). Swaps and staking keep everything in the
+  role's own accounts: its wallet signs, the output lands in its own token accounts, SOL is wrapped
+  and unwrapped in its own account, no fee account takes a share.
+- Every field is read where its program reads it, from the start of the data: bytes added at the
+  end cannot change what is checked or charged. This is why Jupiter takes direct routes on the AMMs
+  listed: their amounts sit at fixed positions. The service and the agent's client also refuse a
+  route with anything after its fee byte.
 - Every transaction advances the wallet's durable nonce first (a proof takes longer than a blockhash
   lives). The first request of a wallet is the nonce's setup (`setup: true`): sign it, then ask
   again; the client and the MCP server do it by themselves.
-- What leaves counts in the budget, the fees too (each signature and the priority fee, at most).
+- What leaves counts in the budget, the fees too (each signature and the priority fee, at most):
+  the amount sold in a swap, the SOL staked.
 - Requests: the same intents, `{ "type": "transfer", "chain": "solana-devnet", "asset": "SOL",
-  "amount": "0.01", "to": "<base58>" }` or `{ "type": "swap", "chain": "solana", "sell": "USDC",
-  "buy": "SOL", "amount": "5", "slippagePercent": 0.5 }` (Jupiter, mainnet). The agent's client reads
-  the message the service built before signing it (`solanaRequestHash`).
+  "amount": "0.01", "to": "<base58>" }`, `{ "type": "swap", "chain": "solana", "sell": "USDC",
+  "buy": "SOL", "amount": "5", "slippagePercent": 0.5 }` (Jupiter on mainnet, Orca on devnet or with
+  `"protocol": "orca"`), `{ "type": "stake" | "unstake", "chain": "solana-devnet", "amount": "0.1" }`
+  (Marinade). The agent's client reads the message the service built before signing it
+  (`solanaRequestHash`). MCP: `euthyna_send`, `euthyna_swap`, `euthyna_stake`.
 - Not yet: Solana requests outside the rules are refused (no owners' approval), Token-2022 tokens,
-  other Solana protocols.
-
-## Outside the rules: the owners decide
-
-A member's request that its role does not allow is not lost: by default (`"outsideRules":
-"ask_owners"` in the role) it becomes an owners' proposal titled "<member> asks: …", with the checks
-that failed. The request waits in `awaiting_approval` (`proposalId`). It moves to `executed` when the
-owners approve it, and to `rejected` when they cancel it. A role with `"outsideRules": "refuse"`, or a
-request sent with `"escalate": false`, is refused at once instead. Events: `request.escalated`,
-`request.rejected`.
-
-## Bank account (Noah)
-
-The vault gets an IBAN at [Noah](https://docs.noah.com), the regulated partner that holds the euros.
-Euros sent to it arrive as EURC in the vault's own EVM wallet on Base (sandbox: `EURC_TEST` on Base
-Sepolia). Roles can then spend them like any token. Paying an IBAN is an intent like the others:
-
-```json
-{ "type": "bank_payout", "payee": "pay_… (a payee with an IBAN)", "amount": "500", "reference": "INV-12" }
-```
-
-Noah prices the payout and gives a single-use deposit address for exactly that amount from the
-vault's wallet. The proposal sends the EURC there, and Noah pays the euros to the IBAN. Members may
-ask for payouts too: since the deposit address changes each time, no role can allow it, so the
-owners approve each payout.
-
-| Endpoint | |
-|---|---|
-| `POST /v1/vaults/:vault/bank/onboarding { holder, companyName, country \| email }` | Noah's hosted KYB or KYC (`hostedUrl`); in the sandbox with `BANK_VERIFICATION=reliance`, a fictitious holder approved at once |
-| `POST /v1/vaults/:vault/bank/iban` | the IBAN, once the holder is approved; settles into the vault's wallet only (read from the vault, checked in Noah's answer) |
-| `GET /v1/vaults/:vault/bank` | verification, IBAN, transfers (`bank_deposit`, `settled_to_vault`, `received_from_vault`, `bank_payout`) |
-| `GET /v1/vaults/:vault/bank/rails` | payout rails: limits, delay, rate, fee on 100 |
-| `POST /v1/vaults/:vault/bank/simulate-deposit { amount }` | sandbox: a SEPA transfer arrives |
-| `POST /v1/vaults/:vault/payees { name, iban, holderType }` | a bank payee |
-
-Noah is a trusted third party for the euros, and a bank account ties the vault to its verified
-holder at Noah. It is opt-in, per vault.
+  lending (Kamino) and perpetuals (Drift).
 
 ## Owners and guardians: Ethereum, Bitcoin, Starknet, Solana, mailboxes
 
