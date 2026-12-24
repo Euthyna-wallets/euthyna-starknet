@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // The way out without Euthyna's service: what an owner runs with their own means (docs/EXIT.md).
 //   node exit/cli.mjs state                 the accounts your key opens, read from the chain
-//   node exit/cli.mjs send --chain 84532 --to 0x… --amount 0.01|all [--token 0x… --decimals 6] [--vault 0x…] [--dry]
+//   node exit/cli.mjs send --chain 84532 --to 0x… --amount 0.01|all [--token 0x… --decimals 6] [--vault 0x…] [--readers mine|<keys>] [--dry]
+// The next state is sealed for everyone who could read the current one (the other owners, the
+// guardians, the service) and for you: `--readers mine` seals it for your key alone (the others,
+// the service included, then no longer read the account); `--readers k1,k2` adds box keys.
 // Settings, from the environment (or --env file):
 //   OWNER_KEY (OWNER_KEYS=k1,k2… for a threshold above one)        your Ethereum owner key(s)
 //   STARKNET_RPC, SHIELDED_VAULTS, HUB, FROM_BLOCK                  the chain and the contracts
@@ -13,7 +16,7 @@ import fs from "node:fs";
 import { privateKeyToAccount } from "viem/accounts";
 import * as sh from "../shielded.mjs";
 import { makeAdapters } from "../relayer/adapters.mjs";
-import { ownerBoxKey, readAccounts, run, transferTx, walletOf } from "./exit.mjs";
+import { ownerBoxKey, readAccounts, readersFor, run, transferTx, walletOf } from "./exit.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name) => { const i = argv.indexOf(`--${name}`); return i < 0 ? undefined : argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : true; };
@@ -61,10 +64,12 @@ async function main() {
     const tx = await transferTx({ rpcUrl: need(`EVM_RPC_${chainId}`), chainId, from: wallet.address, to: flag("to"), amount: flag("amount") ?? "all", token: flag("token") ?? null, decimals: Number(flag("decimals") ?? 18) });
     say(`From ${wallet.address} on chain ${chainId}: ${tx.shown} to ${flag("to")}`);
     const { shown: _s, ...evmTx } = tx;
+    const readers = readersFor(chosen, boxKey, flag("readers"));
+    say(readers.length === 1 ? "The next state is sealed for your key alone: the other owners and the service no longer read the account." : `The next state is sealed for the ${readers.length} keys that read this one (yours included).`);
     const action = { SignEvm: { walletSecret: wallet.walletSecret, tx: evmTx } };
     if (flag("dry")) return say(`action ${sh.actionHash(action)}: not sent (--dry)`);
     const adapters = await makeAdapters(env);
-    const out = await run({ adapters, contract: need("SHIELDED_VAULTS"), hub: need("HUB"), state, action, foreign: { evmTx }, owners, boxKeys: [boxKey.publicKey], log });
+    const out = await run({ adapters, contract: need("SHIELDED_VAULTS"), hub: need("HUB"), state, action, foreign: { evmTx }, owners, boxKeys: readers, log });
     say(`Starknet: ${out.starknetTransaction}`);
     say(typeof out.broadcast === "string" ? `Sent: ${out.broadcast}` : `Signed, not sent (${JSON.stringify(out.broadcast)}): the signed transaction is ${out.signed}`);
     return;

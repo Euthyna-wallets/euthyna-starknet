@@ -8,7 +8,7 @@ import { EuthynaClient } from "../api/client.mjs";
 import * as sh from "../shielded.mjs";
 import * as v from "../vault.mjs";
 import { openState } from "../state_box.mjs";
-import { ownerBoxKey, readAccounts, run, walletOf } from "../exit/exit.mjs";
+import { ownerBoxKey, readAccounts, readersFor, run, walletOf } from "../exit/exit.mjs";
 import { NOW, idle, setup } from "./helpers/api.mjs";
 
 const hex = (x) => num.toHex(x);
@@ -73,3 +73,14 @@ test("an owner reads the account from the chain with their own key, and changes 
     t.server.close();
   }
 });
+
+test("acting alone keeps every reader of the account by default: the other owners, the service", () => {
+  const key = (n) => new Uint8Array(32).fill(n);
+  const b64 = (k) => Buffer.from(k).toString("base64");
+  const chosen = { extra: { boxKeys: [b64(key(1)), b64(key(2)), b64(key(9))] } };
+  const me = { publicKey: key(9) };
+  assert.deepEqual(readersFor(chosen, me).map((k) => k[0]), [9, 1, 2]);
+  assert.deepEqual(readersFor(chosen, me, "mine").map((k) => k[0]), [9]);
+  assert.deepEqual(readersFor(chosen, me, `0x${"07".repeat(32)},${b64(key(1))}`).map((k) => k[0]), [9, 1, 2, 7]);
+});
+

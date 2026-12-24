@@ -47,6 +47,18 @@ export async function readAccounts({ rpc, provider: given, contract, fromBlock =
   return box.syncVault({ events, boxKey, isSpent: (nf) => view("is_spent", nf), isState: (c) => view("is_state", c) });
 }
 
+/** Who the next state is sealed for: by default every key the current one is sealed for (the other
+ *  owners, the guardians, the service) and mine; `"mine"`: mine alone; `"k1,k2"` (hex or base64):
+ *  those too. `chosen`: an account from readAccounts (`extra.boxKeys`: who reads it now). */
+export function readersFor(chosen, boxKey, option) {
+  const mine = Uint8Array.from(boxKey.publicKey);
+  if (option === "mine") return [mine];
+  const key = (s) => Uint8Array.from(/^(0x)?[0-9a-fA-F]{64}$/.test(s) ? Buffer.from(s.replace(/^0x/, ""), "hex") : Buffer.from(s, "base64"));
+  const given = typeof option === "string" ? option.split(",").map((s) => key(s.trim())).filter((k) => k.length === 32) : [];
+  const all = [mine, ...(chosen.extra?.boxKeys ?? []).map(key), ...given];
+  return [...new Map(all.map((k) => [Buffer.from(k).toString("hex"), k])).values()];
+}
+
 /** The account's EVM wallet (one address on every EVM chain), computed from the MPC network's key. */
 export function walletOf(state, { mpc, signer, index = 0 }) {
   const walletSecret = v.walletSecret({ seed: state.seed, chain: 1, index });

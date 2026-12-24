@@ -35,6 +35,12 @@ node exit/cli.mjs send --env my.env --chain 8453 --to 0xYourAddress --token 0x83
 - `send` moves funds from the account's EVM wallet: the action is built here, approved with your
   key (typed data), proved by your prover, published with your Starknet account; NEAR signs it and
   the transaction is sent. `--dry` stops before anything is proved.
+- The next state is sealed for everyone who reads the current one (the other owners, the
+  guardians, the service) and for you, so nobody loses sight of the account. `--readers mine` seals
+  it for your key alone: the others, Euthyna's service included, then no longer read it.
+- When the service runs again, it catches up from the chain with its own key: what waited comes
+  back on the new state, to approve again. If you sealed for yourself alone, it cannot read the
+  account and says so.
 
 Every step is what the service does, run by you: the same contracts accept it.
 

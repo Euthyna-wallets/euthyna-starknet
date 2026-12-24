@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Account, RpcProvider, num, shortString } from "starknet";
+import { Account, RpcProvider, hash, num, shortString } from "starknet";
 import { Account as NearAccount, JsonRpcProvider, KeyPair, KeyPairSigner } from "near-api-js";
 import { createPublicClient, http } from "viem";
 import { vaultWallet } from "../vault.mjs";
@@ -102,6 +102,20 @@ export async function makeAdapters(env) {
     blockTimestamp: async (b) => (await provider.getBlockWithTxHashes(b)).timestamp,
     /** A state out of a proven action, on chain (an answer lost on the way is checked here). */
     isState: async (commitment) => BigInt((await provider.callContract({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "is_state", calldata: [num.toHex(commitment)] }))[0]) === 1n,
+    /** A state used up: the vault moved on (here, or by an owner acting alone). */
+    isSpent: async (nullifier) => BigInt((await provider.callContract({ contractAddress: env.SHIELDED_VAULTS, entrypoint: "is_spent", calldata: [num.toHex(nullifier)] }))[0]) === 1n,
+    /** Every sealed state published since the contracts were deployed (`StatePublished`). */
+    async stateEvents() {
+      const key = num.toHex(hash.getSelectorFromName("StatePublished"));
+      const events = [];
+      let token;
+      do {
+        const page = await provider.getEvents({ address: env.SHIELDED_VAULTS, keys: [[key]], from_block: { block_number: Number(env.SHIELDED_FROM_BLOCK ?? env.GATE_FROM_BLOCK ?? 0) }, to_block: "latest", chunk_size: 1000, ...(token ? { continuation_token: token } : {}) });
+        for (const e of page.events) events.push({ commitment: BigInt(e.keys[1]), blob: e.data.slice(1).map(BigInt) });
+        token = page.continuation_token;
+      } while (token);
+      return { events };
+    },
     async publish(calldata, { proof, proofFacts }) {
       const { transactionHash } = await execute("shielded:publish_batch", { contractAddress: env.SHIELDED_VAULTS, entrypoint: "publish_batch", calldata: calldata.map((x) => num.toHex(x)) }, { tip: 0n, proof, proofFacts });
       lastBlock = (await minedIn(transactionHash)).block_number;
